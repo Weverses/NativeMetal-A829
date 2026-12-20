@@ -657,6 +657,11 @@ impl CommandPlan {
             && self.active_pass_desc.is_none()
     }
 
+    #[inline]
+    pub fn active_pass_id(&self) -> u32 {
+        self.active_pass_id
+    }
+
     /// Readies a used (frozen or abandoned) plan for the next command buffer, keeping the
     /// capacity of its op list and side arenas so a pooled plan records without allocating.
     /// Chip ID and IB limits are kept; everything recorded is dropped.
