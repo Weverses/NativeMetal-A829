@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT
+// Shaders that once stopped the compiler or made it hand malformed code to Mesa. Every one of them has to compile:
+// tools/test-a829 turns this file into a library and gives it to test_air_a8xx_gen2 as --own. x and x_same calculate the
+// same in two ways and have to become the same machine code.
+#include <metal_stdlib>
+using namespace metal;
+
+// Arithmetic on the elements of a SIMD-group matrix. In LLVM the matrix has 64 places, and each thread holds the first two.
+kernel void matrix_times_scalar(const device float *a [[buffer(0)]], device float *o [[buffer(1)]], constant float &s [[buffer(2)]],
+                                uint g [[threadgroup_position_in_grid]]) {
+    simdgroup_float8x8 m; simdgroup_load(m, a + 64 * g);
+    m.thread_elements() = m.thread_elements() * s;
+    simdgroup_store(m, o + 64 * g);
+}
+kernel void matrix_times_constant(const device half *a [[buffer(0)]], device half *o [[buffer(1)]], uint g [[threadgroup_position_in_grid]]) {
+    simdgroup_half8x8 m; simdgroup_load(m, a + 64 * g);
+    m.thread_elements() = m.thread_elements() * 0.5h + 3.0h;
+    simdgroup_store(m, o + 64 * g);
+}
+kernel void matrix_times_constant_same(const device half *a [[buffer(0)]], device half *o [[buffer(1)]],
+                                       uint g [[threadgroup_position_in_grid]]) {
+    simdgroup_half8x8 m; simdgroup_load(m, a + 64 * g);
+    m.thread_elements()[0] = m.thread_elements()[0] * 0.5h + 3.0h;
+    m.thread_elements()[1] = m.thread_elements()[1] * 0.5h + 3.0h;
+    simdgroup_store(m, o + 64 * g);
+}
+kernel void matrix_terms(const device float *a [[buffer(0)]], device float *o [[buffer(1)]], constant float2 &s [[buffer(2)]],
+                         uint g [[threadgroup_position_in_grid]]) {
+    simdgroup_float8x8 m, n; simdgroup_load(m, a + 64 * g); simdgroup_load(n, a + 64 * g + 64);
+    m.thread_elements() = m.thread_elements() * (s.x + s.y) - n.thread_elements() * s.y + s.y;
+    simdgroup_store(m, o + 64 * g);
+}
+kernel void matrix_in_a_loop(const device float *a [[buffer(0)]], device float *o [[buffer(1)]], constant float2 &s [[buffer(2)]],
+                             constant uint &k [[buffer(3)]], uint g [[threadgroup_position_in_grid]]) {
+    simdgroup_float8x8 m; simdgroup_load(m, a + 64 * g);
+    for (uint i = 0; i < k; ++i) m.thread_elements() = (i & 1) ? m.thread_elements() * s.x : -m.thread_elements() / s.y;
+    simdgroup_store(m, o + 64 * g);
+}
+// As MPS applies its activation functions: one element after the other.
+kernel void matrix_elements(const device float *a [[buffer(0)]], device float *o [[buffer(1)]], constant float &s [[buffer(2)]],
+                            uint g [[threadgroup_position_in_grid]]) {
+    simdgroup_float8x8 m; simdgroup_load(m, a + 64 * g);
+    auto e = m.thread_elements() * s;
+    for (uint i = 0; i < 2; ++i) e[i] = e[i] > 0.0f ? log(1.0f + e[i]) : tanh(e[i]);
+    m.thread_elements() = e;
+    simdgroup_store(m, o + 64 * g);
+}
+
+// A loop whose step and stride are components of vectors: the running product is a scalar all the same.
+struct Walk { int3 step, stride, offset; int count; };
+kernel void walk(const device float *a [[buffer(0)]], device float *o [[buffer(1)]], constant Walk &w [[buffer(2)]],
+                 uint3 g [[thread_position_in_grid]]) {
+    const int3 step = w.step, stride = w.stride * 3, offset = w.offset + int3(g);
+    float sum = 0.0f;
+    for (int i = int(g.x); i < w.count; i += step.x) sum += a[i * stride.x + offset.y] * a[(i + offset.x) * stride.x + step.y] + float(stride.z);
+    o[g.x] = sum;
+}

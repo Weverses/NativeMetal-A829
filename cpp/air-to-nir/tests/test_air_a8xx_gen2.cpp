@@ -6,7 +6,9 @@
 //   - cache keys are per chip;
 //   - every resource is where the Metal front end writes its descriptor (NM_AIR_FRONT_FIXED_SLOTS in air_to_nir.cpp).
 // Function constants are all given the value 1. A function that needs linked functions this tool does not have fails
-// alike on every chip and is only counted. usage: test_air_a8xx_gen2 <library.metallib>...
+// alike on every chip and is only counted. In the library after --own (a8xx_gen2_cases.metal) every function has to
+// compile, and x_same to the machine code of x.
+// usage: test_air_a8xx_gen2 [--own <library.metallib>] <library.metallib>...
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/air_to_nir_cabi.h"
 
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -55,14 +58,18 @@ int main(int argc, char **argv) {
         }
     }
     unsigned failures = 0, total = 0, total_ok = 0, total_bad = 0, total_gen1_diff = 0;
-    for (int ai = 1; ai < argc; ++ai) {
+    const bool has_own = argc > 2 && !std::strcmp(argv[1], "--own");
+    for (int ai = has_own ? 2 : 1; ai < argc; ++ai) {
+        const bool own = has_own && ai == 2;
+        std::map<std::string, std::string> code;
         std::ifstream f(argv[ai], std::ios::binary);
         const std::vector<uint8_t> lib((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         NmAirFunctionDesc *fns = nullptr;
         uint32_t count = 0;
         const NmAirStatus ls = nm_air_metallib_list_functions(lib.data(), lib.size(), 0, &fns, &count);
         if (ls != NM_AIR_OK) {
-            std::printf("skip %s: list rc=%d\n", argv[ai], ls);
+            std::printf("%s %s: list rc=%d\n", own ? "FAIL" : "skip", argv[ai], ls);
+            failures += own;
             continue;
         }
         unsigned ok = 0, bad = 0, gen1_diff = 0;
@@ -99,6 +106,8 @@ int main(int argc, char **argv) {
                 if (++failures <= 20) std::fprintf(stderr, "FAIL %s %s: %s (rc %d / %d / %d)\n", argv[ai], d.name, why, st[0], st[1], st[2]);
             };
             if (st[0] != st[1]) fail("A829 and A840 disagree");
+            if (own && st[0] != NM_AIR_OK) fail(s[0].error_detail_utf8 ? s[0].error_detail_utf8 : "has to compile");
+            if (own && st[0] == NM_AIR_OK) code[d.name].assign(reinterpret_cast<const char *>(s[0].ir3_bytes), s[0].ir3_byte_count);
             if (st[0] == NM_AIR_OK && st[1] == NM_AIR_OK) {
                 ++ok;
                 const auto &a = s[0], &b = s[1];
@@ -130,6 +139,14 @@ int main(int argc, char **argv) {
             for (auto &x : s) nm_air_shader_free(&x);
         }
         nm_air_metallib_free_functions(fns);
+        for (const auto &[name, bytes] : code) {
+            const size_t base_len = name.size() > 5 ? name.size() - 5 : 0;
+            if (name.compare(base_len, std::string::npos, "_same") != 0) continue;
+            const auto other_way = code.find(name.substr(0, base_len));
+            if (other_way != code.end() && other_way->second == bytes) continue;
+            ++failures;
+            std::fprintf(stderr, "FAIL %s: not the machine code of %s\n", name.c_str(), name.substr(0, base_len).c_str());
+        }
         const char *base = std::strrchr(argv[ai], '/');
         std::printf("%5u compiled, %4u refused alike, %5u differ on the A830  %s\n", ok, bad, gen1_diff, base ? base + 1 : argv[ai]);
         std::fflush(stdout);

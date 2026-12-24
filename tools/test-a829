@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # The host tests for the Adreno 829, on a Mac with Xcode. No tablet and no GPU is used.
 #   emitter   the command stream emitter under ASan and UBSan, and its numbers against Mesa's own for this chip
-#   shaders   shader libraries of this Mac's macOS compiled for the chip
+#   shaders   shader libraries of this Mac's macOS compiled for the chip, with the checks of Mesa on: the plug-in's own
+#             Mesa has them off, and turns a mistake of the compiler into wrong code
 #   front     the Metal front end on a mocked kernel, as A829, A840 and A740
 #   rust      the unit tests of the planner, the kernel transport and their C interface
 # Needs the same tools as tools/build-bundle-a829, and downloads Mesa (50 MB) into the work directory the first time.
@@ -18,7 +19,7 @@ for t in meson ninja flex bison python3 cargo; do command -v "$t" > /dev/null ||
 python3 -c 'import mako, yaml, packaging' 2> /dev/null || missing+=("the Python modules mako, pyyaml and packaging")
 if [ ${#missing[@]} -gt 0 ]; then printf 'missing: %s\n' "${missing[@]}" >&2; exit 1; fi
 mkdir -p "${1:-build/test-a829}"; W=$(cd "${1:-build/test-a829}" && pwd)
-MESA="$W/mesa"; MB="$W/mesa-host"
+MESA="$W/mesa"; MB="$W/mesa-checked"
 export ASAN_OPTIONS=detect_leaks=0
 
 if [ ! -s "$MB/${MESA_TARGETS[0]}" ]; then
@@ -30,7 +31,7 @@ if [ ! -s "$MB/${MESA_TARGETS[0]}" ]; then
       done
       git -C "$MESA" checkout -qf FETCH_HEAD
       [ "$(git -C "$MESA" rev-parse 'HEAD^{tree}')" = "$MESA_TREE" ]
-      prepare_mesa "$MESA" "$MB" -Dlibunwind=disabled -Dspirv-tools=disabled
+      prepare_mesa "$MESA" "$MB" -Dbuildtype=debugoptimized -Db_ndebug=false -Dlibunwind=disabled -Dspirv-tools=disabled
       ninja -C "$MB" $(ninja -C "$MB" -t targets all | sed -n 's#^\(src/freedreno/registers/adreno/[a-z0-9_]*\.xml\.h\):.*#\1#p'); } > "$W/mesa.log" 2>&1 || { tail -30 "$W/mesa.log"; exit 1; }
 fi
 all() { local p; for p in "$@"; do wait "$p"; done; }
@@ -78,11 +79,11 @@ emitter() {
 }
 
 shaders() {
-    local o="$W/shaders" s f pids=() libs=() S=/System/Library found=()
-    rm -rf "${o:?}"; mkdir -p "$o/obj" "$o/cache"
+    local o="$W/shaders" s f n i rc=0 pids=() libs=() S=/System/Library found=() sdk
+    rm -rf "${o:?}"; mkdir -p "$o/obj" "$o/cache"; sdk=$(xcrun --sdk macosx --show-sdk-path)
     compiler_flags "$MESA" "$MB" "$(cat "${AIR_SOURCES[@]}" | shasum -a 256 | cut -c1-12)"
     for s in "${MESA_TARGETS[@]}"; do libs+=("$MB/$s"); done
-    local cxx=(clang++ -std=c++20 -O1 -g -Wno-deprecated-declarations "${AIR_FLAGS[@]}")
+    local cxx=(clang++ -std=c++20 -O1 -g -Wno-deprecated-declarations "${AIR_FLAGS[@]/#-DNDEBUG/-UNDEBUG}")
     for s in "${AIR_SOURCES[@]}"; do "${cxx[@]}" -c "$s" -o "$o/obj/${s##*/}.o" & pids+=($!); done
     all "${pids[@]}"
     "${cxx[@]}" cpp/air-to-nir/tests/test_a830_backend.cpp "$o"/obj/*.o "${libs[@]}" "${libs[@]}" -lz -o "$o/backend"
@@ -100,8 +101,19 @@ shaders() {
              Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSFunctions.framework/Versions/A/Resources/default.metallib; do
         if [ -r "$S/$f" ]; then found+=("$S/$f"); fi
     done
+    xcrun clang++ -isysroot "$sdk" -fobjc-arc -std=c++20 -O1 cpp/air-to-nir/tests/source_to_metallib.mm \
+        -framework Metal -framework Foundation -o "$o/source_to_metallib"
+    "$o/source_to_metallib" cpp/air-to-nir/tests/a8xx_gen2_cases.metal "$o/cases.metallib"
     "$o/backend" "$o/cache"
-    "$o/gen2" "${found[@]}"
+    # A process for each library: one that stops the compiler does not hide the others.
+    pids=(); "$o/gen2" --own "$o/cases.metallib" > "$o/0.txt" 2>&1 & pids+=($!)
+    for f in "${found[@]}"; do "$o/gen2" "$f" > "$o/${#pids[@]}.txt" 2>&1 & pids+=($!); done
+    for i in "${!pids[@]}"; do
+        n=0; wait "${pids[$i]}" || n=$?
+        [ $n = 0 ] || { rc=1; [ "$i" = 0 ] && f=a8xx_gen2_cases.metal || f=${found[$((i - 1))]}; echo "FAIL $f: exit $n"; tail -5 "$o/$i.txt"; }
+        cat "$o/$i.txt"
+    done
+    [ $rc = 0 ]
 }
 
 front() {
