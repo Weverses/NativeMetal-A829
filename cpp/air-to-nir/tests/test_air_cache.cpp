@@ -1,6 +1,7 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/air_cache_cabi.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -59,7 +61,10 @@ bool compare_shaders_exact(const NmAirCompiledShader &a, const NmAirCompiledShad
         ra.vs_driver_param_dwords != rb.vs_driver_param_dwords ||
         ra.vs_clip_dist0_regid != rb.vs_clip_dist0_regid ||
         ra.vs_clip_dist1_regid != rb.vs_clip_dist1_regid ||
-        ra.vs_clip_mask != rb.vs_clip_mask) {
+        ra.vs_clip_mask != rb.vs_clip_mask ||
+        ra.idiv_ubo_count != rb.idiv_ubo_count ||
+        std::memcmp(ra.idiv_ubo_slots, rb.idiv_ubo_slots, sizeof(ra.idiv_ubo_slots)) != 0 ||
+        std::memcmp(ra.idiv_ubo_offsets, rb.idiv_ubo_offsets, sizeof(ra.idiv_ubo_offsets)) != 0) {
         std::fprintf(stderr, "[FAIL] %s: reflection scalar mismatch!\n", tag);
         return false;
     }
@@ -681,6 +686,95 @@ int main(int argc, char **argv) {
         }
         std::printf("[PASS] Atomic no-fsync cache store left 0 .tmp files and %zu readable entry(ies)\n",
                     entry_count);
+    // 10. Deep-copy nm_air_shader_clone() + 8-thread concurrent nm_air_compile() & cache store/load
+    //     sharing the single NmAirCompiler* (Mesa Turnip immutable ir3_compiler contract).
+    {
+        NmAirCompileRequest creq{};
+        creq.metallib_bytes = mtlb.data();
+        creq.metallib_size = mtlb.size();
+        creq.function_name = fn_name;
+        creq.flags = 0u;
+
+        NmAirCompiledShader ref_sh{};
+        if (nm_air_compile(comp, &creq, &ref_sh) != NM_AIR_OK || ref_sh.ir3_byte_count == 0) {
+            std::fprintf(stderr, "FAIL: reference compile for concurrent test failed\n");
+            return 1;
+        }
+        // Deep-copy independence check.
+        NmAirCompiledShader cloned{};
+        if (nm_air_shader_clone(&ref_sh, &cloned) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: nm_air_shader_clone failed\n");
+            nm_air_shader_free(&ref_sh);
+            return 1;
+        }
+        if (!compare_shaders_exact(ref_sh, cloned, "shader_clone")) {
+            nm_air_shader_free(&cloned);
+            nm_air_shader_free(&ref_sh);
+            return 1;
+        }
+        if (nm_air_shader_clone(nullptr, &cloned) != NM_AIR_ERR_INVALID_ARGUMENT ||
+            nm_air_shader_clone(&ref_sh, nullptr) != NM_AIR_ERR_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "FAIL: nm_air_shader_clone null guard failed\n");
+            nm_air_shader_free(&cloned);
+            nm_air_shader_free(&ref_sh);
+            return 1;
+        }
+        // Mutating a clone must not alias ref_sh.
+        cloned.ir3_bytes[0] ^= 0xFFu;
+        if (cloned.ir3_bytes[0] == ref_sh.ir3_bytes[0]) {
+            std::fprintf(stderr, "FAIL: nm_air_shader_clone aliased ir3_bytes\n");
+            nm_air_shader_free(&cloned);
+            nm_air_shader_free(&ref_sh);
+            return 1;
+        }
+        nm_air_shader_free(&cloned);
+
+        // Concurrent 8-thread compile + atomic cache store/load sharing `comp`.
+        constexpr int kThreads = 8;
+        const std::string par_dir = cache_dir + "/parallel_8t";
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                for (int iter = 0; iter < 3; ++iter) {
+                    NmAirCompiledShader out{};
+                    const NmAirStatus st = nm_air_compile(comp, &creq, &out);
+                    if (st != NM_AIR_OK || !compare_shaders_exact(ref_sh, out, "concurrent_compile")) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        nm_air_shader_free(&out);
+                        return;
+                    }
+                    NmAirCacheKey k{};
+                    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &creq, &k) != NM_AIR_OK) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        nm_air_shader_free(&out);
+                        return;
+                    }
+                    const NmAirCacheStatus cst = nm_air_cache_store(par_dir.c_str(), &k, &out);
+                    if (cst != NM_AIR_CACHE_STORED && cst != NM_AIR_CACHE_HIT) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        nm_air_shader_free(&out);
+                        return;
+                    }
+                    NmAirCompiledShader loaded{};
+                    if (nm_air_cache_load(par_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &k, &loaded) != NM_AIR_CACHE_HIT ||
+                        !compare_shaders_exact(ref_sh, loaded, "concurrent_cache_load")) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    nm_air_shader_free(&loaded);
+                    nm_air_shader_free(&out);
+                }
+                (void)t;
+            });
+        }
+        for (auto &th : threads) th.join();
+        nm_air_shader_free(&ref_sh);
+        if (failures.load() != 0) {
+            std::fprintf(stderr, "FAIL: concurrent 8-thread compile/cache had %d failures\n", failures.load());
+            return 1;
+        }
+        std::printf("[PASS] nm_air_shader_clone + 8-thread concurrent nm_air_compile & atomic cache I/O verified\n");
     }
 
     nm_air_compiler_destroy(comp);
