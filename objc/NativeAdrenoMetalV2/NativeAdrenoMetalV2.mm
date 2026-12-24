@@ -2280,6 +2280,17 @@ static inline BOOL nm_v2_is_replayd_proc(void) {
     });
     return sIsReplayd;
 }
+// WebKit's GPU and content processes pass on the IOSurfaces they drew into as soon as the drawing is committed. On the
+// Adreno 829 tablet a page's background was copied while the GPU was still drawing it, and stayed half white.
+static inline BOOL nm_v2_is_webkit_proc(void) {
+    static BOOL sIsWebKit = NO;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *prog = getprogname();
+        sIsWebKit = (prog != nullptr && strncmp(prog, "com.apple.WebKit.", 17) == 0);
+    });
+    return sIsWebKit;
+}
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
     return 64ULL * 1024ULL * 1024ULL;
 }
@@ -2581,7 +2592,8 @@ struct NMV2CmdPhysAccess {
     NMV2PhysRange range;                 // always valid (byteExtent > 0)
     NmV2ResourceInfo directToken;        // valid when shadowRoot == nil
     BOOL isWrite;
-    BOOL syncDirectWrite = NO;           // S18 F160: capture write, wait GPU fence before IPC return (WindowServer / replayd)
+    BOOL syncDirectWrite = NO;           // S18 F160: capture write, wait GPU fence before IPC return (WindowServer / replayd / WebKit)
+    BOOL surfaceWrite = NO;              // writes an IOSurface outside WindowServer: -waitUntilScheduled waits for the GPU
 };
 
 @interface NMV2ShadowSyncEntry : NSObject {
@@ -11073,7 +11085,9 @@ struct NMV2RenderSlotTable {
     BOOL _hasGpuCommands;
     BOOL _curBatchHasGpuBufferWrite;
     BOOL _hasEventWaits;
-    BOOL _hasDirectCaptureWrite;   // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
+    BOOL _hasDirectCaptureWrite;   // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd / WebKit)
+    BOOL _wroteSurface;            // this CB writes an IOSurface, and this is not WindowServer
+    uint64_t _lastFence;           // the fence of its last submission, known before it reports scheduled
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
     uint32_t _diagDispatchCount;
@@ -11599,7 +11613,7 @@ static uint32_t nm_v2_capsync_extra_skip_fourcc(void) {
     return sSkip;
 }
 static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
-    if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
+    if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc() && !nm_v2_is_webkit_proc(), 1)) return NO;
     static const bool sCapSyncOn = []() {
         const char *old = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
         if (old && old[0] != '\0' && old[0] != '0') return false;
@@ -11609,6 +11623,7 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
     NMV2Texture *base = tex;
     while (base->_parentTexture) base = base->_parentTexture;
     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
+    if (nm_v2_is_webkit_proc()) return YES;   // no swapchains there: every surface goes to another reader
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
@@ -11634,6 +11649,21 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
     return YES;
 }
 
+// Metal lets a caller read an IOSurface once the command buffer that wrote it is scheduled: Apple's IOSurface lock waits for
+// the GPU. This kernel's does not, so outside WindowServer -waitUntilScheduled waits instead, as the metal2vulkan front end
+// of UniXNU does (drivers/AdrenoMetal NativeBridgeMetalFrontend.mm, "3D-5"). NATIVE_METAL_DISABLE_SURFACE_SYNC=1 turns it off.
+static inline BOOL nm_v2_is_client_iosurface_write(NMV2Texture *tex) {
+    if (nm_v2_is_window_server_proc() || !tex) return NO;
+    static const bool sOff = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_SURFACE_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (sOff) return NO;
+    NMV2Texture *base = tex;
+    while (base->_parentTexture) base = base->_parentTexture;
+    return base->_iosurface != nullptr;
+}
+
 static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
                                                  NMV2Texture *tex,
                                                  BOOL isWrite) {
@@ -11642,14 +11672,15 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         nm_v2_sync_buffer_shadow_tex(tex);
     }
     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
+    const BOOL surfaceWrite = isWrite && nm_v2_is_client_iosurface_write(tex);
     // Plane 0 (shadow OR direct)
     if (tex->_iosurfaceShadowRoot) {
         out.push_back(NMV2CmdPhysAccess{
-            tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite});
+            tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite, NO, surfaceWrite});
     } else {
         NMV2PhysRange pr{};
         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
-            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect});
+            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect, surfaceWrite});
         }
     }
     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
@@ -11659,7 +11690,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     } else if (tex->_plane1Res.token_id != 0) {
         NMV2PhysRange p1Pr{};
         if (nm_v2_texture_effective_plane1_phys_range(tex, &p1Pr)) {
-            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect});
+            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect, surfaceWrite});
         }
     }
 }
@@ -21382,14 +21413,16 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
 
     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
     BOOL anyShadow = NO;
-    BOOL anySyncDirect = NO;
+    BOOL anySyncDirect = NO, anySurfaceWrite = NO;
     for (const NMV2CmdPhysAccess &a : accesses) {
         if (a.shadowRoot != nil) anyShadow = YES;
         if (a.syncDirectWrite) anySyncDirect = YES;
+        if (a.surfaceWrite) anySurfaceWrite = YES;
     }
-    if (__builtin_expect(anySyncDirect, 0)) {
+    if (__builtin_expect(anySyncDirect || anySurfaceWrite, 0)) {
         NMV2_LOCK(self) {
-            _hasDirectCaptureWrite = YES;   // S18 F160
+            if (anySyncDirect) _hasDirectCaptureWrite = YES;   // S18 F160
+            if (anySurfaceWrite) _wroteSurface = YES;
         }
     }
     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
@@ -23099,6 +23132,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 
+    NMV2_LOCK(self) {
+        _lastFence = submittedFence ? submittedFence : lastAsyncSegFence;
+    }
+
     // Fix one immutable callback queue per CB for both scheduled and completed phases so
     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
@@ -23499,6 +23536,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _waitCondWaiters -= 1u;
     }
     [_waitCond unlock];
+    BOOL wroteSurface = NO;
+    uint64_t fence = 0;
+    NMV2_LOCK(self) {
+        wroteSurface = _wroteSurface;
+        fence = _lastFence;
+    }
+    if (wroteSurface && fence != 0ULL && st && st->_dev) {
+        (void)nm_v2_wait_fence(st->_dev, fence, nm_v2_fence_wait_timeout_ns());
+    }
 }
 - (void)waitUntilCompleted {
     if ([self status] < MTLCommandBufferStatusCommitted) {

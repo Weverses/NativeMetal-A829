@@ -3423,6 +3423,63 @@ static void test_small_multisample_targets_lowered_to_one_sample(id<MTLDevice> d
     printf("PASS: small 2x / 4x targets lowered to one sample report it and share a pass\n");
 }
 
+// Metal lets a caller read an IOSurface once the command buffer that wrote it is scheduled. Where the kernel's IOSurface
+// lock does not wait for the GPU, -waitUntilScheduled has to: until the GPU is done if the buffer wrote a surface, and
+// not at all otherwise.
+static void test_wait_until_scheduled_covers_iosurface_writes(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(64),
+        (id)kIOSurfaceHeight: @(64),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow: @(256),
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> own = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> shared = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+    assert(own != nil && shared != nil);
+    for (id<MTLTexture> target : {own, shared}) {
+        const BOOL surface = (target == shared);
+        nm_v2_host_mock_hold_fences(1);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+        [cb commit];
+        dispatch_semaphore_t back = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [cb waitUntilScheduled];
+            dispatch_semaphore_signal(back);
+        });
+        // The GPU is held: a buffer that wrote no surface still comes back, one that did must not.
+        const int64_t patience = surface ? 200 * (int64_t)NSEC_PER_MSEC : 3 * (int64_t)NSEC_PER_SEC;
+        const BOOL cameBack = dispatch_semaphore_wait(back, dispatch_time(DISPATCH_TIME_NOW, patience)) == 0;
+        nm_v2_host_mock_hold_fences(0);
+        if (cameBack == surface) {
+            fprintf(stderr, "%s: -waitUntilScheduled %s\n", surface ? "surface write" : "no surface write",
+                    cameBack ? "came back before the GPU was done" : "waited although nothing was shared");
+        }
+        assert(cameBack != surface);
+        if (surface) {
+            assert(dispatch_semaphore_wait(back, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC)) == 0);
+        }
+        [cb waitUntilCompleted];
+        assert(cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+    }
+    CFRelease(surf);
+    printf("PASS: -waitUntilScheduled waits for the GPU after IOSurface writes, and only then\n");
+}
+
 static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
     const char *offEnv = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
     const bool trimOff = (offEnv != nullptr && offEnv[0] == '1');
@@ -5202,6 +5259,7 @@ int main() {
         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
         NMV2_RUN_TEST(test_small_multisample_targets_lowered_to_one_sample, dev);
+        NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);

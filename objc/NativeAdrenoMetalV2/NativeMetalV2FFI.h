@@ -113,7 +113,7 @@ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_press
 
 /* iceland NMNEXT 0017: the kernel's GPU status, asked outside a fence wait. A failed restart is reported once
  * (NM_V2_ERR_FAULT, NM_V2_DEVICE_STATE_LOST) after the reset the fence wait runs; a restart that worked only moves
- * `suspends`. nm_v2_host_mock_set_status exists in host-mock builds of the FFI only. */
+ * `suspends`. The nm_v2_host_mock_* functions exist in host-mock builds of the FFI only. */
 enum {
     NM_V2_DEVICE_STATE_OK        = 0,
     NM_V2_DEVICE_STATE_LOST      = 1,
@@ -128,6 +128,8 @@ typedef struct NmV2DeviceStatus {
 } NmV2DeviceStatus;
 int32_t nm_v2_device_poll_status(NmV2Device *dev, NmV2DeviceStatus *out_status);
 int32_t nm_v2_host_mock_set_status(NmV2Device *dev, uint64_t faults, uint64_t suspends);
+/* While `hold` is set, submitted work does not finish and nm_v2_wait_fence does not return (up to its timeout). */
+void nm_v2_host_mock_hold_fences(int32_t hold);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,

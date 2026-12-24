@@ -1595,6 +1595,16 @@ pub extern "C" fn nm_v2_host_mock_set_status(dev: *mut NmV2Device, faults: u64, 
     })
 }
 
+/// Host mock only: while set, submitted work does not finish, so that a test can tell who waits for the GPU.
+#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+static HOST_MOCK_HOLD_FENCES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_mock_hold_fences(hold: i32) {
+    HOST_MOCK_HOLD_FENCES.store(hold != 0, Ordering::Release);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) -> i32 {
     guard_ffi(|| {
@@ -9559,6 +9569,14 @@ pub extern "C" fn nm_v2_wait_fence(
 
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         {
+            let start = std::time::Instant::now();
+            while HOST_MOCK_HOLD_FENCES.load(Ordering::Acquire) {
+                let rem = std::time::Duration::from_nanos(timeout_ns).saturating_sub(start.elapsed());
+                if rem.is_zero() {
+                    return NM_V2_ERR_TIMEOUT;
+                }
+                std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
+            }
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
