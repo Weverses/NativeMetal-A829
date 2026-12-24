@@ -70,6 +70,11 @@ kernel void argument_buffer(constant Table &a [[buffer(3)]], uint i [[thread_pos
     a.inner->out[i] = c;
     a.w.write(c, uint2(i % 8, i / 8));
 }
+// The content of one texture chooses the next: both differ between the threads of a group.
+kernel void argument_buffer_chain(constant Table &a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    const uint k = uint(a.t[i].sample(a.s, float2(0.5), level(0)).x * 64.0f + 0.5f) - 1;
+    a.inner->out[i] = a.t[63 - k].sample(a.s, float2(0.5), level(0));
+}
 struct Few { texture2d<float> t [[id(0)]]; device float4 *out [[id(1)]]; sampler s [[id(2)]]; };
 kernel void argument_buffer_small(constant Few &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     a.out[i] = a.t.sample(a.s, float2(0.5), level(0));
