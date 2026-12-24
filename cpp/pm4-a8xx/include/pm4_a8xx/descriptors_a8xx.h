@@ -25,10 +25,10 @@
 extern "C" {
 #endif
 
-/* Gen8 chips (mirrors schema/rust is_gen8_adreno_chip): A830, A830 (KGSL id), A840. */
+/* Gen8 chips (mirrors schema/rust is_gen8_adreno_chip): A830, A830 (KGSL id), A840, A829. */
 static inline int nm_chip_is_gen8(uint32_t chip_id) {
     return chip_id == NM_ADRENO830_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID_KGSL ||
-           chip_id == NM_ADRENO840_CHIP_ID;
+           nm_chip_is_a8xx_gen2(chip_id);
 }
 
 /* Re-encode a 64-byte A6XX/A7XX texture descriptor (as packed by nm_a740_pack_texture_descriptor*) in the

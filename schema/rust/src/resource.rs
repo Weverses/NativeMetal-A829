@@ -5,19 +5,30 @@ pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
 /// Adreno 840 (SM8850, `a8xx_gen2`): Mesa 85fda3b `freedreno_devices.py:1397` `0xffff44050A31`,
 /// the chip id our kernel's GetDeviceInfo answers (AGXAccelerator.cpp `agx_soft_facts`, msm's).
 pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
+/// Adreno 829 (SM8845, `a8xx_gen2` with two slices): Mesa 1b7dfc3d `freedreno_devices.py:1604-1605`
+/// `0x44030a20`, the chip id the OPD2515 kernel's GetDeviceInfo answers (the device tree's 0x44030a00 with
+/// the slice count in bits 7:4). Another slice count is another id and stays refused.
+pub const ADRENO829_CHIP_ID: u32 = 0x4403_0A20;
 
-/// Chips the planner and the XNU backend accept. A840 is accepted for planning, compiling and
-/// host decode; live PM4 submission on it is gated by `AdrenoChipProfile::pm4_backend_ready`.
+/// Chips the planner and the XNU backend accept. A840 and A829 are accepted for planning, compiling and
+/// host decode; live PM4 submission on them is gated by `AdrenoChipProfile::pm4_backend_ready`.
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO840_CHIP_ID
+    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || is_a8xx_gen2_chip(chip_id)
         || (cfg!(feature = "a830") && matches!(chip_id, ADRENO830_CHIP_ID | ADRENO830_CHIP_ID_KGSL))
 }
 
-/// Gen8 (A8XX) chips: A830 (Elden's delta) and A840 (ours). Selects the A8XX PM4 emitter.
+/// Gen8 (A8XX) chips: A830 (Elden's delta), A840 (ours) and A829. Selects the A8XX PM4 emitter.
 #[inline]
 pub const fn is_gen8_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO830_CHIP_ID || chip_id == ADRENO830_CHIP_ID_KGSL || chip_id == ADRENO840_CHIP_ID
+    chip_id == ADRENO830_CHIP_ID || chip_id == ADRENO830_CHIP_ID_KGSL || is_a8xx_gen2_chip(chip_id)
+}
+
+/// The `a8xx_gen2` chips: the A840 and its two-slice form, the A829. What holds for the A840 because of its
+/// generation holds for both; sizes and counts are per chip.
+#[inline]
+pub const fn is_a8xx_gen2_chip(chip_id: u32) -> bool {
+    chip_id == ADRENO840_CHIP_ID || chip_id == ADRENO829_CHIP_ID
 }
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
@@ -85,6 +96,31 @@ pub const ADRENO840_UBWC_SWIZZLE: u32 = 6;
 pub const ADRENO840_MACROTILE_MODE: u32 = 1;
 pub const ADRENO840_REG_SIZE_VEC4: u32 = 128;
 pub const ADRENO840_PAGE_BYTES: u32 = 4096;
+
+// OPPO Pad Mini (OPD2515) / SM8845 / Adreno 829 (`a8xx_gen2`, two slices) hardware constants: Mesa 1b7dfc3d
+// `freedreno_devices.py:1603-1626` (a8xx_gen2 + a8xx_vpc_cache_med) and the OPD2515 kernel's GetDeviceInfo
+// answer (Opd2515AgxAccelerator.cpp mGetDeviceInfo; Opd2515GpuProbe.cpp opd2515_gpu_agx_facts: GMEM_RANGE_MIN,
+// UCHE_TRAP_BASE, the [4 GB, 8 GB) window).
+pub const ADRENO829_GMEM_BASE: u64 = 0x0000_0000_0400_0000;
+pub const ADRENO829_GMEM_BYTES: u32 = 2432 * 1024; // 2,432 KiB (`0x0026_0000`)
+/// GMEM below the per-CCU carve-out in GMEM mode (Mesa `fd6_gmem_cache.h` `__calc_gmem_cache_offsets`,
+/// chip 8: 4 CCUs x (bv_pos 24 KiB + attr 48 KiB + pos 24 KiB + color 16 KiB + depth 256 KiB)).
+pub const ADRENO829_GMEM_USABLE_BYTES: u32 = 0x000F_0000; // 983,040 B (960 KiB)
+pub const ADRENO829_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
+pub const ADRENO829_VA_START_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO829_VA_SIZE_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO829_NUM_CCU: u32 = 4;
+pub const ADRENO829_NUM_SLICES: u32 = 2;
+pub const ADRENO829_TILE_ALIGN_W: u32 = 64;
+pub const ADRENO829_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO829_TILE_MAX_W: u32 = 16_384;
+pub const ADRENO829_TILE_MAX_H: u32 = 16_384;
+pub const ADRENO829_UBWC_VERSION: u32 = 6;
+pub const ADRENO829_HIGHEST_BANK_BIT: u32 = 16;
+pub const ADRENO829_UBWC_SWIZZLE: u32 = 6;
+pub const ADRENO829_MACROTILE_MODE: u32 = 1;
+pub const ADRENO829_REG_SIZE_VEC4: u32 = 128;
+pub const ADRENO829_PAGE_BYTES: u32 = 4096;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

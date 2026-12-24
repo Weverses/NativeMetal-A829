@@ -48,55 +48,60 @@
 #error "nmv2_objc_runtime_test relies on assert(); build without -DNDEBUG"
 #endif
 
-// M3b: the host mock answers the A840 kernel's DeviceInfo when NM_V2_MOCK_DEVICE=a840 (ffi host-mock);
-// identity checks expect that chip's names, every other run the upstream A740 ones.
-static bool nmv2_mock_is_a840(void) {
+// M3b: the host mock answers the A840 kernel's DeviceInfo when NM_V2_MOCK_DEVICE=a840 and the OPD2515 kernel's (A829)
+// when it is a829 (ffi host-mock); identity checks expect that chip's names, every other run the upstream A740 ones.
+// Both are a8xx_gen2: whatever is expected of the A840 below, names aside, is expected of the A829.
+static bool nmv2_mock_is_a829(void) {
     const char *m = getenv("NM_V2_MOCK_DEVICE");
-    return m != nullptr && strcmp(m, "a840") == 0;
+    return m != nullptr && strcmp(m, "a829") == 0;
+}
+static bool nmv2_mock_is_gen2(void) {
+    const char *m = getenv("NM_V2_MOCK_DEVICE");
+    return nmv2_mock_is_a829() || (m != nullptr && strcmp(m, "a840") == 0);
 }
 // iceland NMUP7 (0052): upstream bd92010 made the Volatile / Empty backing purge opt-in
 // (NATIVE_METAL_ENABLE_VOLATILE_PURGE=1); gen8 (the A840 mock) keeps f884d7e's built-in purge, =0 turns it off.
 static bool nmv2_backing_purge_on(void) {
     const char *e = getenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
     if (e != nullptr && e[0] != '\0') return e[0] != '0';
-    return nmv2_mock_is_a840();
+    return nmv2_mock_is_gen2();
 }
 // iceland NMF1 (0054): gen8 answers Depth24Stencil8 (NM_A840_D24S8, built in; =0 turns it off); A7XX has none.
 static bool nmv2_d24s8_expected(void) {
     const char *e = getenv("NM_A840_D24S8");
     if (e != nullptr && e[0] == '0') return false;
-    return nmv2_mock_is_a840();
+    return nmv2_mock_is_gen2();
 }
 // iceland NMF2: gen8 answers 8x MSAA (NM_A840_MSAA8, built in; =0 turns it off); A7XX has none.
 static bool nmv2_msaa8_expected(void) {
     const char *e = getenv("NM_A840_MSAA8");
     if (e != nullptr && e[0] == '0') return false;
-    return nmv2_mock_is_a840();
+    return nmv2_mock_is_gen2();
 }
 // iceland NMF3: gen8 answers YCbCr / extended YUV (NM_A840_YUV, built in; =0 off); A7XX keeps
 // the 24f03b2 answers (YCBCR NO, extended YES from upstream bd92010).
 static bool nmv2_yuv_expected(void) {
     const char *e = getenv("NM_A840_YUV");
     if (e != nullptr && e[0] == '0') return false;
-    return nmv2_mock_is_a840();
+    return nmv2_mock_is_gen2();
 }
 // iceland NMF3: gen8 answers custom border colour (NM_A840_BORDER, built in; =0 off); A7XX NO.
 static bool nmv2_border_expected(void) {
     const char *e = getenv("NM_A840_BORDER");
     if (e != nullptr && e[0] == '0') return false;
-    return nmv2_mock_is_a840();
+    return nmv2_mock_is_gen2();
 }
 // iceland NMF3: the raised gen8 working-set cap (NM_A840_WORKINGSET, built in; =0 keeps 2 GiB).
 static bool nmv2_workingset_raised(void) {
     const char *e = getenv("NM_A840_WORKINGSET");
     if (e != nullptr && e[0] == '0') return false;
-    return nmv2_mock_is_a840();
+    return nmv2_mock_is_gen2();
 }
 static const char *nmv2_expected_product_name(void) {
-    return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+    return nmv2_mock_is_a829() ? "Qualcomm Adreno 829" : nmv2_mock_is_gen2() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
 }
 static const char *nmv2_expected_family_name(void) {
-    return nmv2_mock_is_a840() ? "Adreno840" : "Adreno740";
+    return nmv2_mock_is_a829() ? "Adreno829" : nmv2_mock_is_gen2() ? "Adreno840" : "Adreno740";
 }
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
@@ -370,7 +375,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     }
     // iceland NMUP7 (0051): upstream bd92010 (NativeMetal pull request 69) answers argument buffers Tier 2 and
     // shader barycentric coordinates YES; gen8 (the A840 mock) keeps the f884d7e answers checked here before.
-    const bool gen8 = nmv2_mock_is_a840();
+    const bool gen8 = nmv2_mock_is_gen2();
     const char *const chipAnswered[] = {
         "supportsArgumentBuffers", "areBarycentricCoordsSupported", "supportsShaderBarycentricCoordinates",
     };
@@ -2458,7 +2463,7 @@ static void test_cpu_error_preserves_shared_desc_arena(id<MTLDevice> dev) {
 static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     // 1. Chrome 158: Metal3 defaults to NO, shared texture handles + GL caps advertised honestly.
     // iceland NMUP7 (0051): upstream bd92010 answers Metal3 YES by default; gen8 (the A840 mock) keeps NO.
-    assert([dev supportsFamily:MTLGPUFamilyMetal3] == (nmv2_mock_is_a840() ? NO : YES));
+    assert([dev supportsFamily:MTLGPUFamilyMetal3] == (nmv2_mock_is_gen2() ? NO : YES));
     assert([dev supportsFamily:MTLGPUFamilyMac2]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPrimitiveRestartOverride")));
@@ -2474,7 +2479,7 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     // 2. Working set cap. iceland NMUP7 (0051): gen8 kept 2 GiB. iceland NMF3
     // (NM_A840_WORKINGSET): gen8 raises toward phys/2 capped at the 4 GiB VA window; =0 keeps 2 GiB.
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
-    assert(ws > 0ULL && ws <= (nmv2_mock_is_a840() ? (nmv2_workingset_raised() ? 4096ULL : 2048ULL) : 5632ULL) * 1024ULL * 1024ULL);
+    assert(ws > 0ULL && ws <= (nmv2_mock_is_gen2() ? (nmv2_workingset_raised() ? 4096ULL : 2048ULL) : 5632ULL) * 1024ULL * 1024ULL);
 
     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
@@ -2989,9 +2994,9 @@ static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
         unsetenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
     }
 
-    // 3. Owned tex pool (R9: 32 MiB single / 32 MiB total cap with 1.0s idle TTL):
+    // 3. Owned tex pool (kNMV2OwnedTexPoolMaxSingleBytes: 96 MiB for one RT):
     //    6 MiB RT AND 20 MiB Chrome-sized RT both pool without evicting each other, while a
-    //    40 MiB (>32 MiB single-RT cap) RT MUST NOT enter or evict existing pooled RTs!
+    //    144 MiB (above the single-RT cap) RT MUST NOT enter or evict existing pooled RTs!
     MTLTextureDescriptor *medTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                      width:1536
                                                                                     height:1024
@@ -3021,8 +3026,8 @@ static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
     assert(poolCountAfterChromeRt == poolCountAfterMed + 1);
 
     MTLTextureDescriptor *hugeTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:3200
-                                                                                     height:3200
+                                                                                      width:6144
+                                                                                     height:6144
                                                                                   mipmapped:NO];
     hugeTd.storageMode = MTLStorageModePrivate;
     hugeTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -3053,7 +3058,7 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
     // iceland NMUP7 (0053): the default since bd92010 is off; gen8 (the A840 mock) keeps f884d7e's built-in
     // lowering, so the A840 run checks the default and other chips check the switch set to 1.
-    if (nmv2_mock_is_a840()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    if (nmv2_mock_is_gen2()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
     else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
     assert([dev supportsTextureSampleCount:1]);
     assert([dev supportsTextureSampleCount:2]);
@@ -3091,7 +3096,7 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     uint32_t msDw[16]{}, resDw[16]{};
     assert(nm_v2_host_test_texture_pack_a740_desc(msTex, msDw));
     assert(nm_v2_host_test_texture_pack_a740_desc(resTex, resDw));
-    if (nmv2_mock_is_a840()) {
+    if (nmv2_mock_is_gen2()) {
         // gen8 (A8XX_TEX_MEMOBJ, Mesa a8xx_descriptors.xml): the VA is in words 0 / 1 (BASE_LO, then BASE_HI in
         // bits 0..16 of word 1), where the A6XX layout has format / size / type; two textures never share those.
         // Compare what the A6XX check compares, at its gen8 place: TYPE + DEPTH (word 1 without BASE_HI),
@@ -3561,13 +3566,13 @@ static void test_nmx_rb_drain_counts_render_barriers(id<MTLDevice> dev) {
     assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
     uint64_t b1 = 0, r1 = 0;
     nm_v2_host_test_rb_drain_stats(&b1, &r1, nullptr);
-    if (nmv2_mock_is_a840()) {
+    if (nmv2_mock_is_gen2()) {
         assert(b1 == b0 + 3 && r1 == r0 + 2);
     } else {
         assert(b1 == b0 && r1 == r0);
     }
     printf("PASS: test_nmx_rb_drain_counts_render_barriers (%s, %s: barriers %llu, rt %llu)\n",
-           nmv2_mock_is_a840() ? "a840" : "a740", off ? "NATIVE_METAL_DISABLE_RB_DRAIN=1" : "built-in",
+           nmv2_mock_is_gen2() ? "a8xx_gen2" : "a740", off ? "NATIVE_METAL_DISABLE_RB_DRAIN=1" : "built-in",
            (unsigned long long)(b1 - b0), (unsigned long long)(r1 - r0));
 }
 

@@ -742,11 +742,30 @@ impl MockXnuTransport {
         }
     }
 
-    /// Host-mock device selection by name (`a840` = [`Self::iceland_a840`]); anything else = default.
+    /// The answers of the OPPO Pad Mini (OPD2515) v0.5.2 kernel, a descendant of the iceland AGXAccelerator:
+    /// GetDeviceInfo = chip 0x44030a20, GMEM 2,432 KiB, UBWC 6, ClientIova; Query flags HostImport |
+    /// OwnedCoherent | SubmitManifest | ManifestSeed | StatusPage | ManifestFlex (its `kfp=3`, 39 / 36 bits).
+    #[must_use]
+    pub fn opd2515_a829() -> Self {
+        Self {
+            params_flags: params_flags::HOST_IMPORT
+                | params_flags::OWNED_COHERENT
+                | params_flags::SUBMIT_MANIFEST
+                | params_flags::SUBMIT_MANIFEST_SEED
+                | params_flags::STATUS_PAGE
+                | params_flags::SUBMIT_MANIFEST_FLEX,
+            device_info_override: Some(crate::chip::a829_device_info_stub()),
+            ..Self::default()
+        }
+    }
+
+    /// Host-mock device selection by name (`a840` = [`Self::iceland_a840`], `a829` = [`Self::opd2515_a829`]);
+    /// anything else = default.
     #[must_use]
     pub fn for_mock_device(name: Option<&str>) -> Self {
         match name {
             Some("a840") | Some("0x44050a31") => Self::iceland_a840(),
+            Some("a829") | Some("0x44030a20") => Self::opd2515_a829(),
             _ => Self::default(),
         }
     }

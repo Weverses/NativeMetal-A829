@@ -7676,7 +7676,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
         // chip or the reverse).
         const bool chip_gen8 = limits.chip_id == NM_ADRENO830_CHIP_ID ||
                                limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL ||
-                               limits.chip_id == NM_ADRENO840_CHIP_ID;
+                               nm_chip_is_a8xx_gen2(limits.chip_id) != 0;
         const bool chip_gen7 = limits.chip_id == NM_ADRENO740_CHIP_ID ||
                                limits.chip_id == NM_ADRENO750_CHIP_ID;
         // Exact ids only: never the 2-slice A840 (0x...a21) or the Linux-reported 0x44050a01.
@@ -7685,8 +7685,8 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
         }
         if constexpr (nm::kPm4Gen8) {
             nm::pm4::g_rd_chip_id.store(limits.chip_id, std::memory_order_relaxed);
-            // Both A830 (a8xx_gen1) and A840 (a8xx_gen2) are 3-slice gen8 chips sharing the
-            // A8XX LRZ layout in emit_sysmem_lrz_begin (NATIVE_METAL_DISABLE_LRZ=1 disables).
+            // emit_sysmem_lrz_begin lays the LRZ image out for the chip's slice count: three on the A830 and
+            // A840, two on the A829 (NATIVE_METAL_DISABLE_LRZ=1 disables).
         }
 
         nm::pm4::SegmentedBatch &batch = g_tls_emit_batch;

@@ -227,8 +227,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     *out_compiler = nullptr;
     const bool is_a7xx = (chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_750);
     const bool is_a830 = (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
-    const bool is_a840 = (chip_id == NM_AIR_CHIP_ADRENO_840);
-    const bool is_a8xx = is_a830 || is_a840;
+    const bool is_a8xx_gen2 = (chip_id == NM_AIR_CHIP_ADRENO_840 || chip_id == NM_AIR_CHIP_ADRENO_829);
+    const bool is_a8xx = is_a830 || is_a8xx_gen2;
     if (!is_a7xx && !is_a8xx) return NM_AIR_ERR_UNSUPPORTED_CHIP;
 
     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
@@ -277,12 +277,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
-    // iceland RENDER (0044): on the Adreno 840 the shader's immediates are stored to their const registers by the
+    // iceland RENDER (0044): on a8xx_gen2 (A840, A829) the shader's immediates are stored to their const registers by the
     // preamble (Mesa ir3_imm_const_to_preamble, through nm/patches/0005's imm_consts_via_preamble) instead of a
     // CP_LOAD_STATE6 ST6_CONSTANTS upload. Turnip never uploads shader consts with ST6_CONSTANTS on gen8 (a7xx_gen3
     // props, inherited by a8xx: load_shader_consts_via_preamble), so the packet path above is one no reference
     // driver exercises on this GPU. Driver params and the other consts keep NativeMetal's own upload.
-    if (is_a840 && nm_air_a840_imm_preamble_enabled()) {
+    if (is_a8xx_gen2 && nm_air_a840_imm_preamble_enabled()) {
         opts.imm_consts_via_preamble = true;
     }
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);

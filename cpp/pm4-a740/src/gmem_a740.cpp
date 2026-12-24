@@ -1413,7 +1413,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // iceland NMF2 (NM_A840_MSAA8): accept 8 only on gen8 chips with the switch on.
     const bool chip_gen8 = nm::kPm4Gen8 || chip_id == NM_ADRENO830_CHIP_ID ||
                            chip_id == NM_ADRENO830_CHIP_ID_KGSL ||
-                           chip_id == NM_ADRENO840_CHIP_ID;
+                           nm_chip_is_a8xx_gen2(chip_id) != 0;
     if (samples != 1u && samples != 2u && samples != 4u &&
         !(samples == 8u && chip_gen8 && a840_msaa8_env_on())) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -1546,15 +1546,17 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM layout math:
     // tile_align_w = 96 (192 if 1bpp), tile_align_h = 32, gmem_align = 8 * 96 * 32 = 24576 B (0x6000).
-    uint32_t tile_align_w = NM_A740_TILE_ALIGN_W;
+    // The gen8 chips carry their own alignment and maximum: 96 x 32 on the A830 / A840, 64 x 32 on the A829.
+    const nm::A8xxChipParams gen8_chip = nm::a8xx_chip_params(chip_id);
+    uint32_t tile_align_w = nm::kPm4Gen8 ? gen8_chip.tile_align_w : NM_A740_TILE_ALIGN_W;
     uint32_t block_align_shift = 3u;
     if (min_cpp == 1u && (tile_align_w % 64u) != 0u) {
         tile_align_w *= 2u;
         block_align_shift -= 1u;
     }
-    const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+    const uint32_t tile_align_h = nm::kPm4Gen8 ? gen8_chip.tile_align_h : NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    // gen8: GMEM below the A8XX GMEM-mode carve-out (A840 0xFCC000 of 18 MiB; A830 of 12 MiB).
+    // gen8: GMEM below the A8XX GMEM-mode carve-out (A840 0xFCC000 of 18 MiB; A830 of 12 MiB; A829 960 of 2432 KiB).
     const uint32_t usable_gmem_bytes =
         nm::kPm4Gen8 ? nm::a8xx_ccu_config(chip_id, true).usable_gmem_bytes
         : (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
@@ -1594,9 +1596,9 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
-    // gen8 (A830 / A840, freedreno_devices.py): tile_max 16416 x 16384, same 96 x 32 alignment.
-    const uint32_t tile_max_w = nm::kPm4Gen8 ? NM_ADRENO840_TILE_MAX_W : NM_A740_TILE_MAX_W;
-    const uint32_t tile_max_h = nm::kPm4Gen8 ? NM_ADRENO840_TILE_MAX_H : NM_A740_TILE_MAX_H;
+    // gen8 (freedreno_devices.py): tile_max 16416 x 16384 on the A830 / A840, 16384 x 16384 on the A829.
+    const uint32_t tile_max_w = nm::kPm4Gen8 ? gen8_chip.tile_max_w : NM_A740_TILE_MAX_W;
+    const uint32_t tile_max_h = nm::kPm4Gen8 ? gen8_chip.tile_max_h : NM_A740_TILE_MAX_H;
     const uint32_t max_w =
         (std::min(tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;

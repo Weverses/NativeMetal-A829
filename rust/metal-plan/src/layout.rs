@@ -24,26 +24,33 @@ pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
         // NM0: A840 GMEM below the gen8 GMEM-mode carve-out (Mesa fd6_gmem_cache.h, chip 8),
         // the value the A8XX pm4 instantiation plans tiles with (pm4_chip.hpp a8xx_ccu_config).
         native_metal_schema::ADRENO840_GMEM_USABLE_BYTES
+    } else if chip_id == native_metal_schema::ADRENO829_CHIP_ID {
+        native_metal_schema::ADRENO829_GMEM_USABLE_BYTES
     } else {
         ADRENO740_GMEM_USABLE_BYTES
     }
 }
 
-/// NM0: GMEM tile maximum per chip (A740 2016 x 2032; gen8 A830 / A840 16416 x 16384, Mesa
-/// freedreno_devices.py), mirroring the C++ planner's chip-instantiated limits.
+/// NM0: GMEM tile maximum per chip (A740 2016 x 2032; gen8 A830 / A840 16416 x 16384, A829 16384 x 16384, Mesa
+/// freedreno_devices.py), mirroring the C++ planner's per-chip limits.
 #[inline]
 pub const fn tile_max_for_chip(chip_id: u32) -> (u32, u32) {
-    if native_metal_schema::is_gen8_adreno_chip(chip_id) {
+    if chip_id == native_metal_schema::ADRENO829_CHIP_ID {
+        (native_metal_schema::ADRENO829_TILE_MAX_W, native_metal_schema::ADRENO829_TILE_MAX_H)
+    } else if native_metal_schema::is_gen8_adreno_chip(chip_id) {
         (native_metal_schema::ADRENO840_TILE_MAX_W, native_metal_schema::ADRENO840_TILE_MAX_H)
     } else {
         (ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
     }
 }
 /// GMEM tile alignment per chip (Mesa freedreno_devices.py tile_align_w / tile_align_h: A740 and
-/// the 3-slice A840 are both 96 x 32; the 2-slice A840 0x...a21, 64 x 32, is not a supported chip).
+/// the 3-slice A840 are both 96 x 32, the 2-slice A829 is 64 x 32; the 2-slice A840 0x...a21 is not a
+/// supported chip).
 #[inline]
 pub const fn tile_align_for_chip(chip_id: u32) -> (u32, u32) {
-    if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+    if chip_id == native_metal_schema::ADRENO829_CHIP_ID {
+        (native_metal_schema::ADRENO829_TILE_ALIGN_W, native_metal_schema::ADRENO829_TILE_ALIGN_H)
+    } else if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
         (native_metal_schema::ADRENO840_TILE_ALIGN_W, native_metal_schema::ADRENO840_TILE_ALIGN_H)
     } else {
         (ADRENO740_TILE_ALIGN_W, ADRENO740_TILE_ALIGN_H)

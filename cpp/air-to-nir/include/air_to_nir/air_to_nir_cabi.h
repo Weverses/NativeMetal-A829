@@ -17,6 +17,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050000)
 #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
+#define NM_AIR_CHIP_ADRENO_829      UINT32_C(0x44030a20) /* a8xx_gen2, two slices; Mesa 0x44030a20 */
 #define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)

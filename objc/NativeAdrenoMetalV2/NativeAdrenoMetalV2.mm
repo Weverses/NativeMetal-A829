@@ -1537,6 +1537,11 @@ static inline BOOL nm_v2_chip_is_a830_gen1(void) {
     const uint32_t c = nm_v2_desc_chip();
     return c == NM_ADRENO830_CHIP_ID || c == NM_ADRENO830_CHIP_ID_KGSL;
 }
+// Shader cores the private-memory BO is shared out to: Mesa's num_sp_cores, "always equal" to the CCU count
+// (freedreno_dev_info.h, num_ccu): 6 on the A740 / A750 / A830 / A840, 4 on the A829.
+static inline uint32_t nm_v2_num_sp_cores(void) {
+    return nm_v2_desc_chip() == NM_ADRENO829_CHIP_ID ? NM_ADRENO829_NUM_CCU : 6u;
+}
 static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
                                                     BOOL perWave,
                                                     uint32_t *outPerItem,
@@ -1569,7 +1574,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
         return NO;
     }
     const uint32_t perSp = (uint32_t)perSp64;
-    const uint64_t totalBo = 6ULL * (uint64_t)perSp; // A740 num_sp_cores = 6
+    const uint64_t totalBo = (uint64_t)nm_v2_num_sp_cores() * (uint64_t)perSp;
     // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
     // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
     // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
@@ -3150,10 +3155,11 @@ static bool nm_v2_rb_drain_enabled(void) {
 // and the emitter's rules decide). NATIVE_METAL_FORCE_SYSMEM=1 keeps its upstream meaning in every process. The
 // default is off for one process with NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM=1, for every process with the boot word
 // nm-force-sysmem=0 (both give the build before 0045 exactly). Pure decision, kept apart for the host reader test.
+// The A829 (the same generation, with 960 KiB of tile memory against the A840's 15.8 MiB) takes the same default.
 static BOOL nm_v2_force_sysmem_decide(uint32_t chip_id, const char *prog) {
     const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
     if (env != nullptr && env[0] == '1') return YES;
-    if (chip_id != NM_ADRENO840_CHIP_ID) return NO;
+    if (nm_chip_is_a8xx_gen2(chip_id) == 0) return NO;
     if (prog == nullptr || strcmp(prog, "WindowServer") != 0) return NO;
     return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM", "nm-force-sysmem=0") ? YES : NO;
 }
@@ -3290,16 +3296,17 @@ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
 // Owned textures may pick the UBWC layout on A7XX (0 = host mock default A740) and on the A840. The layout
 // (NM_LAYOUT_UBWC_4, nm_a740_compute_ubwc4_layout) is Mesa's fdl6 one, the same for a6xx..a8xx; the A840's
 // UBWC 6.0 / highest bank bit 16 are mode-register values our kernel programs (hakios_iceland_gpu.c, from
-// Linux a8xx_set_ubwc_config for kaanapali). The A830 stays linear + TILED_6_3.
+// Linux a8xx_set_ubwc_config for kaanapali). The A829 is the same: UBWC 6.0, highest bank bit 16, programmed by the
+// OPD2515 kernel (Opd2515GpuProbe.cpp). The A830 stays linear + TILED_6_3.
 static inline BOOL nm_v2_chip_uses_ubwc4(uint32_t chip_id) {
     return chip_id == 0u || chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID ||
-           chip_id == NM_ADRENO840_CHIP_ID;
+           nm_chip_is_a8xx_gen2(chip_id) != 0;
 }
-// On the A840 only colour render targets are UBWC by default: depth keeps TILED_6_3 and a colour
+// On a8xx_gen2 (A840, A829) only colour render targets are UBWC by default: depth keeps TILED_6_3 and a colour
 // texture that is not a render target keeps LINEAR, the layouts they have run with on the tablet.
 // NM_A840_UBWC_DEPTH / NM_A840_UBWC_TEX (default on gen8) lift exactly those two restrictions.
 static inline BOOL nm_v2_chip_ubwc_color_targets_only(uint32_t chip_id) {
-    return chip_id == NM_ADRENO840_CHIP_ID;
+    return nm_chip_is_a8xx_gen2(chip_id) != 0;
 }
 
 // MTLDevice identity strings keyed on the chip id from GetDeviceInfo (A740 when unknown / host mock).
@@ -3318,6 +3325,9 @@ static inline BOOL nm_v2_chip_has_a7xx_gen3_consts(uint32_t chip_id) {
 static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
     if (chip_id == NM_ADRENO840_CHIP_ID) {
         return {@"Qualcomm Adreno 840 (NativeMetal V2)", @"Qualcomm Adreno 840", @"Adreno840"};
+    }
+    if (chip_id == NM_ADRENO829_CHIP_ID) {
+        return {@"Qualcomm Adreno 829 (NativeMetal V2)", @"Qualcomm Adreno 829", @"Adreno829"};
     }
     if (chip_id == NM_ADRENO750_CHIP_ID) {
         return {@"Qualcomm Adreno 750 (NativeMetal V2)", @"Qualcomm Adreno 750", @"Adreno750"};
@@ -7884,8 +7894,8 @@ nmv2_ios_root_unlocked:
                    (unsigned long long)g_nmv2SignalFifoRouted.load(std::memory_order_relaxed),
                    (unsigned long long)g_nmv2SignalFifoDirect.load(std::memory_order_relaxed),
                    g_nmv2SignalFifoRt.load(std::memory_order_relaxed));
-            // iceland I76S (0045): whether this process's render passes are asked for in sysmem (A840 only).
-            if (self->_devInfo.chip_id == NM_ADRENO840_CHIP_ID) {
+            // iceland I76S (0045): whether this process's render passes are asked for in sysmem (a8xx_gen2 only).
+            if (nm_chip_is_a8xx_gen2(self->_devInfo.chip_id) != 0) {
                 os_log(nm_v2_os_log(), "nmv2-force-sysmem on=%u (A840 WindowServer default; off: nm-force-sysmem=0)",
                        nm_v2_force_sysmem() ? 1u : 0u);
                 // iceland I76S (0046): FastSync barriers on the A840 (ib_writer.cpp a840_fast_sync_enabled).
@@ -29367,11 +29377,11 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
             (after == MTLRenderStageFragment) &&
             (before == MTLRenderStageFragment);
         if (![self _flushPendingIndexedDraws]) return;
-        // iceland NMX (0039): on the Adreno 840 every render-encoder barrier is a full drain (see
+        // iceland NMX (0039): on a8xx_gen2 (A840, A829) every render-encoder barrier is a full drain (see
         // nm_v2_rb_drain_enabled). Counted, and logged at the 1st, 8th, 64th, 512th, then every 1024th barrier as
         //   nmv2-rb-drain on=<0|1> barriers=<render-encoder barriers> rt=<of them fragment -> fragment RT barriers>
         bool drain = false;
-        if (nm_v2_desc_chip() == NM_ADRENO840_CHIP_ID) {
+        if (nm_chip_is_a8xx_gen2(nm_v2_desc_chip()) != 0) {
             drain = nm_v2_rb_drain_enabled();
             const uint64_t nb = g_nmv2RbBarriers.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
             const uint64_t nrt = fbFetchOnly ? (g_nmv2RbRtBarriers.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL)

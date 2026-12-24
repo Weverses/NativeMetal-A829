@@ -1,22 +1,28 @@
-//! Adreno hardware chip profiles: `A740` (Gen7), `A830` (Gen8 `a8xx_gen1`, Elden's delta) and
-//! `A840` (Gen8 `a8xx_gen2`, SM8850 / OnePlus Pad 4).
+//! Adreno hardware chip profiles: `A740` (Gen7), `A830` (Gen8 `a8xx_gen1`, Elden's delta),
+//! `A840` (Gen8 `a8xx_gen2`, SM8850 / OnePlus Pad 4) and `A829` (Gen8 `a8xx_gen2` with two slices,
+//! SM8845 / OPPO Pad Mini OPD2515).
 //!
 //! Values are pinned directly to Mesa `85fda3b36405` (`src/freedreno/common/freedreno_devices.py`,
 //! `fd6_gmem_cache.h`), the Elden SM8750 / Adreno 830 KMD (`A830Regs.h`, `Adreno830Start.cpp`) for
 //! A830, and our kernel's GetDeviceInfo answer for A840 (kit2-all1 642f4b87 `AGXAccelerator.cpp`
 //! :1506-1516, `hakios_iceland_gpu.c` `hakios_iceland_gpu_agx_facts`).
 //!
-//! Live PM4 submission is allowed only where `pm4_backend_ready` is true: A740, A830 and A840.
+//! Live PM4 submission is allowed only where `pm4_backend_ready` is true: A740, A830, A840 and A829.
 //! A840's A8XX emitter output passed its first device run (M4-lite on Arch / drm-msm: fence, A2D
 //! clear / fill, CP_MEMCPY, CP_BLIT on the tablet). A830's emitter was proven on this device with
 //! the compute/triangle smoke (`out[0]=cafebabe`, `faults=0`; green triangle, `faults=0`), so the
 //! Route 3 dev branch enables it here; the check is deliberately a single profile bit so turning
-//! it back off restores the old refusal without touching the emitter.
+//! it back off restores the old refusal without touching the emitter. The A829 shares the A840's
+//! generation; the whole macOS desktop ran on it on an OPPO Pad Mini (OPD2515) on 2026-12-24.
 
 use native_metal_schema::{
     ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
     ADRENO740_MACROTILE_MODE, ADRENO740_UBWC_SWIZZLE, ADRENO740_UBWC_VERSION,
-    ADRENO740_UCHE_TRAP_BASE, ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO830_GMEM_BASE,
+    ADRENO740_UCHE_TRAP_BASE, ADRENO829_CHIP_ID, ADRENO829_GMEM_BASE, ADRENO829_GMEM_BYTES,
+    ADRENO829_GMEM_USABLE_BYTES, ADRENO829_HIGHEST_BANK_BIT, ADRENO829_MACROTILE_MODE, ADRENO829_NUM_CCU,
+    ADRENO829_NUM_SLICES, ADRENO829_REG_SIZE_VEC4, ADRENO829_TILE_ALIGN_H, ADRENO829_TILE_ALIGN_W,
+    ADRENO829_TILE_MAX_H, ADRENO829_TILE_MAX_W, ADRENO829_UBWC_SWIZZLE, ADRENO829_UBWC_VERSION,
+    ADRENO829_UCHE_TRAP_BASE, ADRENO829_VA_SIZE_DEFAULT, ADRENO829_VA_START_DEFAULT, ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO830_GMEM_BASE,
     ADRENO830_GMEM_BYTES, ADRENO830_HIGHEST_BANK_BIT, ADRENO830_MACROTILE_MODE, ADRENO830_NUM_CCU,
     ADRENO830_NUM_SLICES, ADRENO830_TILE_ALIGN_H, ADRENO830_TILE_ALIGN_W, ADRENO830_TILE_MAX_H,
     ADRENO830_TILE_MAX_W, ADRENO830_UBWC_SWIZZLE, ADRENO830_UBWC_VERSION,
@@ -198,6 +204,17 @@ const A8XX_GEN2_SYSMEM: Gen8CcuLayout = Gen8CcuLayout {
     depth_cache_size: 192 * 1024,
 };
 
+/// Mesa `a8xx_gen2` + `a8xx_vpc_cache_med` (1b7dfc3d `freedreno_devices.py`: the A829 entry).
+const A8XX_GEN2_VPC_MED_SYSMEM: Gen8CcuLayout = Gen8CcuLayout {
+    vpc_pos_buf_size: 48 * 1024,
+    vpc_bv_pos_buf_size: 24 * 1024,
+    ..A8XX_GEN2_SYSMEM
+};
+const A8XX_VPC_MED_GMEM_MODE: Gen8CcuLayout = Gen8CcuLayout {
+    vpc_bv_pos_buf_size: 24 * 1024,
+    ..A8XX_GMEM_MODE
+};
+
 pub const ADRENO830_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
     name: "Adreno 830",
     chip_id: ADRENO830_CHIP_ID,
@@ -266,6 +283,42 @@ pub const ADRENO840_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
     pm4_backend_ready: true,
 };
 
+/// SM8845 / OPPO Pad Mini (OPD2515) Adreno 829: Mesa `a8xx_gen2` + the A829 entry (1b7dfc3d
+/// `freedreno_devices.py:1603-1626`: 4 CCUs, 2 slices, tile align 64 x 32, tile max 16384 x 16384, VPC cache
+/// "med"); GMEM 2,432 KiB, UBWC 6, highest bank bit 16 and the [4 GB, 8 GB) window from the OPD2515 kernel.
+pub const ADRENO829_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
+    name: "Adreno 829",
+    chip_id: ADRENO829_CHIP_ID,
+    generation: AdrenoGeneration::Gen8,
+    gmem_base: ADRENO829_GMEM_BASE,
+    gmem_bytes: ADRENO829_GMEM_BYTES,
+    gmem_usable_bytes: ADRENO829_GMEM_USABLE_BYTES,
+    uche_trap_base: ADRENO829_UCHE_TRAP_BASE,
+    num_ccu: ADRENO829_NUM_CCU,
+    num_slices: ADRENO829_NUM_SLICES,
+    tile_align_w: ADRENO829_TILE_ALIGN_W,
+    tile_align_h: ADRENO829_TILE_ALIGN_H,
+    tile_max_w: ADRENO829_TILE_MAX_W,
+    tile_max_h: ADRENO829_TILE_MAX_H,
+    ubwc_version: ADRENO829_UBWC_VERSION,
+    highest_bank_bit: ADRENO829_HIGHEST_BANK_BIT,
+    ubwc_swizzle: ADRENO829_UBWC_SWIZZLE,
+    macrotile_mode: ADRENO829_MACROTILE_MODE,
+    reg_size_vec4: ADRENO829_REG_SIZE_VEC4,
+    load_shader_consts_via_preamble: true,
+    supports_double_threadsize: false,
+    qctdd10982019_double_pvtmem_size: false,
+    has_salu_int_narrowing_quirk: true,
+    gen8: Some(Gen8Props {
+        sub_gen: 2,
+        sysmem: A8XX_GEN2_VPC_MED_SYSMEM,
+        gmem: A8XX_VPC_MED_GMEM_MODE,
+        has_fs_tex_prefetch: false,
+    }),
+    // The emitter is the A840's with this chip's sizes; proven on the OPD2515.
+    pm4_backend_ready: true,
+};
+
 #[inline]
 pub const fn is_adreno830_chip_id(chip_id: u32) -> bool {
     chip_id == ADRENO830_CHIP_ID || chip_id == ADRENO830_CHIP_ID_KGSL
@@ -279,6 +332,8 @@ pub const fn lookup_chip_profile(chip_id: u32) -> Option<&'static AdrenoChipProf
         Some(&ADRENO830_PROFILE)
     } else if chip_id == ADRENO840_CHIP_ID {
         Some(&ADRENO840_PROFILE)
+    } else if chip_id == ADRENO829_CHIP_ID {
+        Some(&ADRENO829_PROFILE)
     } else {
         None
     }
@@ -320,6 +375,26 @@ pub const fn a840_device_info_stub() -> NativeAdrenoAbiDeviceInfo {
         ubwc_swizzle: ADRENO840_UBWC_SWIZZLE,
         macrotile_mode: ADRENO840_MACROTILE_MODE,
         ubwc_version: ADRENO840_UBWC_VERSION,
+        flags: device_flags::CLIENT_IOVA,
+        reserved: 0,
+    }
+}
+
+/// The `NativeAdrenoAbiDeviceInfo` the OPD2515 kernel (v0.5.2) answers on the A829 (Opd2515AgxAccelerator.cpp
+/// mGetDeviceInfo, Opd2515GpuProbe.cpp opd2515_gpu_agx_facts).
+#[must_use]
+pub const fn a829_device_info_stub() -> NativeAdrenoAbiDeviceInfo {
+    NativeAdrenoAbiDeviceInfo {
+        chip_id: ADRENO829_CHIP_ID,
+        gmem_bytes: ADRENO829_GMEM_BYTES,
+        gmem_base: ADRENO829_GMEM_BASE,
+        uche_trap_base: ADRENO829_UCHE_TRAP_BASE,
+        va_start: ADRENO829_VA_START_DEFAULT,
+        va_size: ADRENO829_VA_SIZE_DEFAULT,
+        highest_bank_bit: ADRENO829_HIGHEST_BANK_BIT,
+        ubwc_swizzle: ADRENO829_UBWC_SWIZZLE,
+        macrotile_mode: ADRENO829_MACROTILE_MODE,
+        ubwc_version: ADRENO829_UBWC_VERSION,
         flags: device_flags::CLIENT_IOVA,
         reserved: 0,
     }
@@ -405,5 +480,39 @@ mod tests {
         assert_eq!((info.va_start, info.va_size), (0x1_0000_0000, 0x1_0000_0000));
         assert!(info.gmem_base + u64::from(info.gmem_bytes) <= info.va_start);
         assert_eq!(info.flags, device_flags::CLIENT_IOVA);
+    }
+
+    #[test]
+    fn a829_two_slice_gen2_profile_matches_mesa_and_the_opd2515_kernel() {
+        let p = lookup_chip_profile(0x4403_0A20).expect("A829 profile");
+        assert_eq!(p.name, "Adreno 829");
+        assert_eq!((p.gmem_bytes, p.gmem_base), (2432 * 1024, 0x0400_0000));
+        assert_eq!((p.num_ccu, p.num_slices), (4, 2));
+        assert_eq!((p.tile_align_w, p.tile_align_h, p.tile_max_w, p.tile_max_h), (64, 32, 16384, 16384));
+        assert_eq!((p.ubwc_version, p.highest_bank_bit, p.reg_size_vec4), (6, 16, 128));
+        assert!(!p.qctdd10982019_double_pvtmem_size && !p.supports_double_threadsize);
+        let g = p.gen8.expect("gen8 props");
+        assert_eq!(g.sub_gen, 2);
+        assert!(!g.has_fs_tex_prefetch);
+        // Mesa fd6_calc_gmem_cache_offsets (chip 8) on 2,432 KiB with 4 CCUs: GMEM mode leaves 960 KiB, sysmem fits.
+        let (o, usable) = g.gmem.offsets(p.gmem_bytes, p.num_ccu);
+        assert_eq!(usable, 960 * 1024);
+        assert_eq!(usable, p.gmem_usable_bytes);
+        assert_eq!(metal_plan::layout::gmem_usable_bytes_for_chip(p.chip_id), usable);
+        assert_eq!(o.color_ccu_offset - o.depth_ccu_offset, 4 * 256 * 1024);
+        let (s, low) = g.sysmem.offsets(p.gmem_bytes, p.num_ccu);
+        assert_eq!(s.color_ccu_offset - s.depth_ccu_offset, 4 * 192 * 1024);
+        assert_eq!(low, (2432 - 4 * (24 + 128 + 48 + 128 + 192)) * 1024);
+        // The planner's per-chip limits are the profile's.
+        assert_eq!(metal_plan::layout::tile_align_for_chip(p.chip_id), (64, 32));
+        assert_eq!(metal_plan::layout::tile_max_for_chip(p.chip_id), (16384, 16384));
+        // Another slice count is another chip id: refused.
+        for id in [0x4403_0A00, 0x4403_0A10, 0x4403_0A30] {
+            assert_eq!(lookup_chip_profile(id), None);
+            assert!(!native_metal_schema::is_supported_adreno_chip(id));
+        }
+        let info = a829_device_info_stub();
+        assert_eq!((info.va_start, info.va_size), (0x1_0000_0000, 0x1_0000_0000));
+        assert!(info.gmem_base + u64::from(info.gmem_bytes) <= info.va_start);
     }
 }

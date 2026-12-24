@@ -670,12 +670,12 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
     | native_metal_schema::batch_flags::ALLOW_UBWC;
 
-/// Batch flags for a chip. A7XX keeps the upstream flags unchanged, and so does the A840: its owned
+/// Batch flags for a chip. A7XX keeps the upstream flags unchanged, and so do the A840 and A829: their owned
 /// render targets may be UBWC (the fdl6 UBWC layout is the same for a6xx..a8xx; UBWC 6.0, highest bank
 /// bit 16 are mode-register values our kernel programs). A830 enables UBWC only through its device policy.
 #[must_use]
 pub const fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
-    if native_metal_schema::is_gen8_adreno_chip(chip_id) && chip_id != native_metal_schema::ADRENO840_CHIP_ID {
+    if native_metal_schema::is_gen8_adreno_chip(chip_id) && !native_metal_schema::is_a8xx_gen2_chip(chip_id) {
         XNU_BATCH_FLAGS & !native_metal_schema::batch_flags::ALLOW_UBWC
     } else {
         XNU_BATCH_FLAGS
@@ -693,8 +693,12 @@ fn a830_color_batch_flags(chip_id: u32, enabled: bool) -> u32 {
 
 #[test]
 fn a830_color_batch_flags_are_policy_and_chip_scoped() {
-    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID};
-    for chip in [ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID, 0x4403_0000] {
+    use native_metal_schema::{ADRENO829_CHIP_ID, ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID};
+    // a8xx_gen2 keeps UBWC allowed by the chip alone, with no A830 policy.
+    for chip in [ADRENO829_CHIP_ID, ADRENO840_CHIP_ID] {
+        assert_eq!(xnu_batch_flags_for_chip(chip), XNU_BATCH_FLAGS);
+    }
+    for chip in [ADRENO829_CHIP_ID, ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL, ADRENO840_CHIP_ID, 0x4403_0000] {
         assert_eq!(a830_color_batch_flags(chip, false), xnu_batch_flags_for_chip(chip));
     }
     assert_eq!(a830_color_batch_flags(ADRENO830_CHIP_ID, true), XNU_BATCH_FLAGS);
@@ -1582,6 +1586,11 @@ pub extern "C" fn nm_v2_host_mock_set_status(dev: *mut NmV2Device, faults: u64, 
         let t = g.backend.transport_mut();
         t.faults = faults;
         t.suspends = suspends;
+        // The kernels that offer the shared status page keep it equal to GetStatus's counts.
+        let page = *t.status_page_box;
+        t.publish_mock_status_page(
+            page.flags, page.submitted, page.global_retired, page.ring_retired, faults as u32, suspends as u32,
+        );
         NM_V2_OK
     })
 }
@@ -9929,6 +9938,8 @@ mod tests {
         let a840 = digest(0x4405_0A31u64 | (1 << 32));
         assert_ne!(a740, a840);
         assert_ne!(digest(0x4405_0A21u64 | (1 << 32)), a840, "the 2-slice A840 never shares A840 keys");
+        let a829 = digest(0x4403_0A20u64 | (1 << 32));
+        assert!(a829 != a840 && a829 != a740, "A829 pipelines key on their own chip");
     }
 
     #[test]
@@ -9941,6 +9952,8 @@ mod tests {
         assert_eq!(pm4_route_for_chip(0x4405_0A31), Pm4Route::A8xx);
         assert_eq!(pm4_route_for_chip(0x4405_0000), Pm4Route::A8xx);
         assert_eq!(pm4_route_for_chip(0x4405_0001), Pm4Route::A8xx);
+        assert_eq!(pm4_route_for_chip(0x4403_0A20), Pm4Route::A8xx);
+        assert_eq!(pm4_route_for_chip(0x4403_0A00), Pm4Route::Refuse);
         assert!(backend_xnu_adreno::chip::ADRENO840_PROFILE.pm4_backend_ready);
         assert!(backend_xnu_adreno::chip::ADRENO830_PROFILE.pm4_backend_ready);
         // Never the 2-slice A840 (0x...a21) or the Linux-reported id (0x44050a01).
@@ -9957,6 +9970,7 @@ mod tests {
         for (mock, chip, route) in [
             (Some("a840"), 0x4405_0A31u32, Pm4Route::A8xx),
             (Some("0x44050a31"), 0x4405_0A31u32, Pm4Route::A8xx),
+            (Some("a829"), 0x4403_0A20u32, Pm4Route::A8xx),
             (None, ADRENO740_CHIP_ID, Pm4Route::A7xx),
             (Some("a740"), ADRENO740_CHIP_ID, Pm4Route::A7xx),
         ] {
@@ -9968,8 +9982,8 @@ mod tests {
             assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
             assert_eq!(info.chip_id, chip, "{mock:?}");
             assert_eq!(pm4_route_for_chip(d.chip_id), route, "{mock:?}");
-            // Of the gen8 chips only the A840 plans with UBWC and carries LRZ in its live config, in a
-            // scratch whose slots hold a depth target the size of its panel.
+            // Of the gen8 chips a8xx_gen2 (A840, A829) plans with UBWC, and every one carries LRZ in its live
+            // config, in a scratch whose slots hold a depth target the size of its panel.
             assert_eq!(
                 pm4_lrz_for_chip(chip),
                 matches!(route, Pm4Route::A7xx | Pm4Route::A8xx),
@@ -9984,7 +9998,7 @@ mod tests {
             let ubwc = xnu_batch_flags_for_chip(chip) & native_metal_schema::batch_flags::ALLOW_UBWC;
             assert_eq!(
                 ubwc == 0,
-                route == Pm4Route::A8xx && chip != native_metal_schema::ADRENO840_CHIP_ID,
+                route == Pm4Route::A8xx && !native_metal_schema::is_a8xx_gen2_chip(chip),
                 "{mock:?}"
             );
             nm_v2_device_destroy(dev);

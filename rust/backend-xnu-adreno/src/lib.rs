@@ -2947,13 +2947,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             } else {
                 // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
                 // BEFORE allocating kernel BO (#228.2).
-                // For gen8, A840 keeps its existing policy. The A830
+                // For gen8, a8xx_gen2 (A840, A829) keeps its existing policy. The A830
                 // experiment requires the device-reported UBWC mode and exactly
                 // the owned single-sample RGBA8 geometry used by the client.
                 if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                     let info = self.device_info();
                     if native_metal_schema::is_gen8_adreno_chip(info.chip_id)
-                        && info.chip_id != native_metal_schema::ADRENO840_CHIP_ID
+                        && !native_metal_schema::is_a8xx_gen2_chip(info.chip_id)
                         && !a830_ubwc_owned_request(info.chip_id, info.ubwc_version, req, a830_color_policy(info.chip_id, info.ubwc_version).ubwc)
                     {
                         return Err(XnuAdrenoError::InvalidArgument(
@@ -4715,6 +4715,49 @@ mod tests {
                 XnuAdrenoBackend::new(t, 1),
                 Err(XnuAdrenoError::UnsupportedChip(c)) if c == bad
             ));
+        }
+    }
+
+    #[test]
+    fn opd2515_a829_mock_opens_with_every_fast_path_and_takes_owned_ubwc() {
+        // The OPD2515 v0.5.2 kernel: chip 0x44030a20, 2,432 KiB GMEM, UBWC 6, all fast-path Query flags.
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::opd2515_a829(), 1).unwrap();
+        let di = backend.device_info();
+        assert_eq!((di.chip_id, di.gmem_bytes, di.gmem_base), (0x4403_0A20, 2432 << 10, 0x0400_0000));
+        assert_eq!((di.va_start, di.va_size, di.ubwc_version), (0x1_0000_0000, 0x1_0000_0000, 6));
+        assert!(backend.owned_is_coherent());
+        assert!(backend.status_page_active() && backend.manifest_submit_active() && backend.manifest_flex_active());
+        let u = metal_plan::compute_ubwc4_layout(1680, 2520, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Texture2D as u16,
+            size_bytes: u.total_bo_bytes,
+            align_bytes: 4096,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Ubwc4 as u16,
+            width: 1680,
+            height: 2520,
+            stride_bytes: u.pixel_pitch,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let ubwc = backend.allocate_or_import(&req).expect("A829 owned UBWC surface, panel size");
+        assert_ne!(ubwc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
+        // A submission goes the shortest way the kernel offers (method 21) and names no unknown flag.
+        backend.submit_ibs_with_manifest(&[&[0x7010_0001u32, 0u32]], &[], None, 5_000_000_000).unwrap();
+        assert_eq!(backend.transport().manifest_flex_submit_calls, 1);
+        assert_eq!(backend.transport().last_manifest_flags & !manifest_flags::KNOWN_MASK, 0);
+        // A kernel that reports the device tree's id without the slice count, or another slice count, is refused.
+        for bad in [0x4403_0A00u32, 0x4403_0A10, 0x4403_0A30] {
+            let mut t = MockXnuTransport::opd2515_a829();
+            if let Some(ref mut o) = t.device_info_override {
+                o.chip_id = bad;
+            }
+            assert!(matches!(XnuAdrenoBackend::new(t, 1), Err(XnuAdrenoError::UnsupportedChip(c)) if c == bad));
         }
     }
 

@@ -43,7 +43,33 @@ static_assert(kPm4Gen8 == (NM_PM4_GEN8 != 0), "NM_PM4_GEN8 must match NM_PM4_CHI
 // tu_clear_blit.cc: "For gen8, address is simply gmem_offset", CHIP < A8XX adds gmem_base).
 inline constexpr uint64_t kPm4GmemBase = kPm4Gen8 ? 0ULL : NM_ADRENO740_GMEM_BASE;
 inline constexpr uint32_t kPm4DefaultChipId = kPm4Gen8 ? NM_ADRENO840_CHIP_ID : NM_ADRENO740_CHIP_ID;
-static_assert(NM_ADRENO830_GMEM_BASE == NM_ADRENO840_GMEM_BASE, "one GMEM base per A8XX instance");
+static_assert(NM_ADRENO830_GMEM_BASE == NM_ADRENO840_GMEM_BASE && NM_ADRENO829_GMEM_BASE == NM_ADRENO840_GMEM_BASE,
+              "one GMEM base per A8XX instance");
+
+// The A8XX numbers that differ between chips of one emitter instance (Mesa 1b7dfc3d freedreno_devices.py: the A829,
+// A830 and A840 entries, a8xx_vpc_cache_med / _lg). An id without a row of its own gets the A830's, as before.
+struct A8xxChipParams {
+    bool gen2;                                      // a8xx_gen2 (A840, A829); else a8xx_gen1 (A830)
+    uint32_t gmem_bytes, num_ccu, num_slices;
+    uint32_t tile_align_w, tile_align_h, tile_max_w, tile_max_h;
+    uint32_t sysmem_vpc_pos_buf_size, sysmem_vpc_bv_pos_buf_size, gmem_vpc_bv_pos_buf_size;
+};
+
+inline constexpr A8xxChipParams a8xx_chip_params(uint32_t chip_id) {
+    if (chip_id == NM_ADRENO829_CHIP_ID) {
+        return {true, NM_ADRENO829_GMEM_BYTES, NM_ADRENO829_NUM_CCU, NM_ADRENO829_NUM_SLICES,
+                NM_ADRENO829_TILE_ALIGN_W, NM_ADRENO829_TILE_ALIGN_H, NM_ADRENO829_TILE_MAX_W, NM_ADRENO829_TILE_MAX_H,
+                48u * 1024u, 24u * 1024u, 24u * 1024u};
+    }
+    if (chip_id == NM_ADRENO840_CHIP_ID) {
+        return {true, NM_ADRENO840_GMEM_BYTES, NM_ADRENO840_NUM_CCU, NM_ADRENO840_NUM_SLICES,
+                NM_ADRENO840_TILE_ALIGN_W, NM_ADRENO840_TILE_ALIGN_H, NM_ADRENO840_TILE_MAX_W, NM_ADRENO840_TILE_MAX_H,
+                64u * 1024u, 32u * 1024u, 32u * 1024u};
+    }
+    return {false, NM_ADRENO830_GMEM_BYTES, NM_ADRENO830_NUM_CCU, NM_ADRENO830_NUM_SLICES,
+            NM_ADRENO830_TILE_ALIGN_W, NM_ADRENO830_TILE_ALIGN_H, NM_ADRENO830_TILE_MAX_W, NM_ADRENO830_TILE_MAX_H,
+            64u * 1024u, 32u * 1024u, 32u * 1024u};
+}
 
 // Gen8 GMEM / CCU / VPC carve-out of one mode (Mesa 85fda3b fd6_gmem_cache.h __calc_gmem_cache_offsets
 // for chip 8, freedreno_devices.py a8xx_gen1 / a8xx_gen2; mirrors rust backend chip.rs Gen8CcuLayout).
@@ -57,20 +83,21 @@ struct A8xxCcuConfig {
 };
 
 inline constexpr A8xxCcuConfig a8xx_ccu_config(uint32_t chip_id, bool gmem_mode) {
-    const bool a840 = chip_id == NM_ADRENO840_CHIP_ID;       // a8xx_gen2; else A830 a8xx_gen1
-    const uint32_t gmem_bytes = a840 ? NM_ADRENO840_GMEM_BYTES : NM_ADRENO830_GMEM_BYTES;
-    const uint32_t num_ccu = 6u;                             // A830 and A840 both
+    const A8xxChipParams p = a8xx_chip_params(chip_id);
+    const uint32_t gmem_bytes = p.gmem_bytes;
+    const uint32_t num_ccu = p.num_ccu;
     A8xxCcuConfig c{};
     uint32_t color_per_ccu = 0, depth_per_ccu = 0;
     if (gmem_mode) {
-        c.vpc_attr_buf_size = 49152u; c.vpc_pos_buf_size = 24576u; c.vpc_bv_pos_buf_size = 32768u;
+        c.vpc_attr_buf_size = 49152u; c.vpc_pos_buf_size = 24576u; c.vpc_bv_pos_buf_size = p.gmem_vpc_bv_pos_buf_size;
         c.color_cache_fraction = 3u /* EIGHTH */; color_per_ccu = 16u * 1024u;
         c.depth_cache_fraction = 0u /* FULL */;   depth_per_ccu = 256u * 1024u;
     } else {
-        c.vpc_attr_buf_size = 131072u; c.vpc_pos_buf_size = 65536u; c.vpc_bv_pos_buf_size = 32768u;
+        c.vpc_attr_buf_size = 131072u; c.vpc_pos_buf_size = p.sysmem_vpc_pos_buf_size;
+        c.vpc_bv_pos_buf_size = p.sysmem_vpc_bv_pos_buf_size;
         c.color_cache_fraction = 0u /* FULL */; color_per_ccu = 128u * 1024u;
         // a8xx_gen2: THREE_QUARTER (value 3 on gen2) and 192 KiB; a8xx_gen1: FULL 256 KiB.
-        c.depth_cache_fraction = a840 ? 3u : 0u;  depth_per_ccu = a840 ? 192u * 1024u : 256u * 1024u;
+        c.depth_cache_fraction = p.gen2 ? 3u : 0u;  depth_per_ccu = p.gen2 ? 192u * 1024u : 256u * 1024u;
     }
     uint32_t off = gmem_bytes;
     off -= num_ccu * c.vpc_bv_pos_buf_size; c.vpc_bv_pos_buf_offset = off;
@@ -83,4 +110,6 @@ inline constexpr A8xxCcuConfig a8xx_ccu_config(uint32_t chip_id, bool gmem_mode)
 }
 static_assert(a8xx_ccu_config(NM_ADRENO840_CHIP_ID, true).usable_gmem_bytes == NM_ADRENO840_GMEM_USABLE_BYTES,
               "A840 GMEM-mode carve-out must match schema / chip.rs");
+static_assert(a8xx_ccu_config(NM_ADRENO829_CHIP_ID, true).usable_gmem_bytes == NM_ADRENO829_GMEM_USABLE_BYTES,
+              "A829 GMEM-mode carve-out must match schema / chip.rs");
 } // namespace nm

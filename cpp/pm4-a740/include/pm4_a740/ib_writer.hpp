@@ -330,7 +330,8 @@ public:
     // a7xx_gen3 properties that A8XX inherits (a8xx devices list a7xx_gen3: ubwc_coherency_quirk,
     // has_gmem_vpc_attr_buf): the A750 paths that key on them apply on gen8 too.
     [[nodiscard]] bool is_a7xx_gen3_or_gen8() const { return nm::kPm4Gen8 || is_a750(); }
-    [[nodiscard]] bool is_a840() const { return limits_.chip_id == NM_ADRENO840_CHIP_ID; }
+    // a8xx_gen2: the A840 and the A829 (no FS texture prefetch; the sysmem framebuffer-fetch primitive order).
+    [[nodiscard]] bool is_a8xx_gen2() const { return nm_chip_is_a8xx_gen2(limits_.chip_id) != 0; }
 
     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
     // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105). No-op on A740.

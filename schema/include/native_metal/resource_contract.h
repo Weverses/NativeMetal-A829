@@ -76,6 +76,36 @@ extern "C" {
 #define NM_ADRENO840_REG_SIZE_VEC4        UINT32_C(128)
 #define NM_ADRENO840_PAGE_BYTES           UINT32_C(4096)
 
+/* SM8845 / Adreno 829 (Gen8 a8xx_gen2: the A840 design with two slices, four CCUs and a small GMEM): Mesa 1b7dfc3d
+ * freedreno_devices.py:1603-1626 (a8xx_gen2, a8xx_vpc_cache_med) and the OPPO Pad Mini (OPD2515) kernel's
+ * GetDeviceInfo answer (Opd2515AgxAccelerator.cpp mGetDeviceInfo, Opd2515GpuProbe.cpp opd2515_gpu_agx_facts).
+ * Mirrors schema/rust/src/resource.rs ADRENO829_*. */
+#define NM_ADRENO829_CHIP_ID              UINT32_C(0x44030a20)
+#define NM_ADRENO829_GMEM_BASE            UINT64_C(0x0000000004000000)
+#define NM_ADRENO829_GMEM_BYTES           UINT32_C(2490368) /* 2432 KiB */
+#define NM_ADRENO829_GMEM_USABLE_BYTES    UINT32_C(983040)  /* 960 KiB: below the GMEM-mode CCU / VPC carve-out */
+#define NM_ADRENO829_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
+#define NM_ADRENO829_VA_START_DEFAULT     UINT64_C(0x0000000100000000)
+#define NM_ADRENO829_VA_SIZE_DEFAULT      UINT64_C(0x0000000100000000)
+#define NM_ADRENO829_NUM_CCU              UINT32_C(4)
+#define NM_ADRENO829_NUM_SLICES           UINT32_C(2)
+#define NM_ADRENO829_TILE_ALIGN_W         UINT32_C(64)
+#define NM_ADRENO829_TILE_ALIGN_H         UINT32_C(32)
+#define NM_ADRENO829_TILE_MAX_W           UINT32_C(16384)
+#define NM_ADRENO829_TILE_MAX_H           UINT32_C(16384)
+#define NM_ADRENO829_UBWC_VERSION         UINT32_C(6)
+#define NM_ADRENO829_HIGHEST_BANK_BIT     UINT32_C(16)
+#define NM_ADRENO829_UBWC_SWIZZLE         UINT32_C(6)
+#define NM_ADRENO829_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO829_REG_SIZE_VEC4        UINT32_C(128)
+#define NM_ADRENO829_PAGE_BYTES           UINT32_C(4096)
+
+/* The a8xx_gen2 chips (mirrors schema/rust is_a8xx_gen2_chip): the A840 and its two-slice form, the A829. What holds
+ * for the A840 because of its generation holds for both; sizes and counts are per chip. */
+static inline int nm_chip_is_a8xx_gen2(uint32_t chip_id) {
+    return chip_id == NM_ADRENO840_CHIP_ID || chip_id == NM_ADRENO829_CHIP_ID;
+}
+
 enum NmBackendKind {
     NM_BACKEND_INVALID    = 0,
     NM_BACKEND_LINUX_MSM  = 1,

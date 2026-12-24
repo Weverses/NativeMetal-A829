@@ -1362,7 +1362,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     );
     const auto gras_sc = GRAS_SC_CNTL(
         NM_PM4_CHIP,
-        .single_prim_mode = raster_order_feedback ? sysmem_feedback_single_prim_mode(writer.is_a840()) : NO_FLUSH,
+        .single_prim_mode = raster_order_feedback ? sysmem_feedback_single_prim_mode(writer.is_a8xx_gen2()) : NO_FLUSH,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
         .sequenced_thread_distribution = DIST_SCREEN_COORD,
@@ -3551,25 +3551,29 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
         return NM_EMIT_OK;
     }
 #if NM_PM4_GEN8
-    // Adreno 840, the only gen8 chip whose emit config carries LRZ (nm_pm4_a8xx emit entry). The values are
-    // those of Mesa's fdl6_lrz_layout_init<A8XX> and fdl6_lrz_get_fc_size<A8XX> for this chip at 1x, one layer
-    // (src/freedreno/fdl/freedreno_lrz_layout.h, MIT; no text copied). Mesa's device table gives the A840 three
-    // slices (freedreno_devices.py, num_slices = 3): one LRZ block then covers 192 x 128 pixels and holds
+    // The values are those of Mesa's fdl6_lrz_layout_init<A8XX> and fdl6_lrz_get_fc_size<A8XX> for the chip at 1x,
+    // one layer (src/freedreno/fdl/freedreno_lrz_layout.h, MIT; no text copied). Mesa's device table gives the A830
+    // and A840 three slices and the A829 two (freedreno_devices.py, num_slices): one LRZ block then covers 192 x 128
+    // pixels, or 128 x 128 with two slices, and holds
     // 8 x 16 LRZ tiles in each slice. The slices are stacked in the LRZ image and the hardware is told their
     // pitch (GRAS_LRZ_BUFFER_SLICE_PITCH below). Fast clear keeps 2 bits per 256-byte LRZ block, each slice
     // padded to 256 bits and the layer to 64 bytes, in a flag RAM of 2048 bytes. fd_lrzfc_layout<A8XX>
     // (src/freedreno/common/freedreno_lrz.h) is 0x7F40 bytes, with the metadata blocks kaanapali (SM8850) added.
-    constexpr uint32_t kLrzSlices = 3u;
+    const uint32_t lrz_slices = nm::a8xx_chip_params(writer.chip_id()).num_slices;
+    if (lrz_slices != 2u && lrz_slices != 3u) {
+        return NM_EMIT_OK; // no block size known here: the pass runs without LRZ
+    }
     constexpr uint32_t kLrzFcBytesMax = 2048u;
     constexpr uint64_t kLrzFcLayoutBytes = 0x7F40ULL;
-    const uint32_t blocks_w = (w + 191u) / 192u;
+    const uint32_t block_px_w = 64u * lrz_slices;
+    const uint32_t blocks_w = (w + block_px_w - 1u) / block_px_w;
     const uint32_t blocks_h = (h + 127u) / 128u;
     const uint32_t lrz_pitch = (blocks_w * 8u + 31u) & ~31u;
-    const uint32_t lrz_height = kLrzSlices * blocks_h * 16u;
+    const uint32_t lrz_height = lrz_slices * blocks_h * 16u;
     const uint32_t lrz_slice_pitch = blocks_h * 16u * lrz_pitch * 2u;
     const uint32_t lrz_fc_slice_bytes = ((lrz_slice_pitch * 2u / 256u + 255u) & ~255u) / 8u;
-    const uint32_t lrz_fc_bytes = (lrz_fc_slice_bytes * kLrzSlices + 63u) & ~63u;
-    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_slice_pitch) * kLrzSlices;
+    const uint32_t lrz_fc_bytes = (lrz_fc_slice_bytes * lrz_slices + 63u) & ~63u;
+    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_slice_pitch) * lrz_slices;
 #else
     // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
     constexpr uint32_t kLrzFcBytesMax = 1024u;
@@ -4116,9 +4120,9 @@ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload 
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if constexpr (nm::kPm4Gen8) {
-        // A840 (a8xx_gen2) has no FS texture prefetch (Mesa has_fs_tex_prefetch = False): ir3 never
+        // a8xx_gen2 (A840, A829) has no FS texture prefetch (Mesa has_fs_tex_prefetch = False): ir3 never
         // plans one for it, so a non-empty prefetch here is a front-end bug, not something to drop.
-        if (writer.is_a840() && pl.count != 0u) {
+        if (writer.is_a8xx_gen2() && pl.count != 0u) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
     }
