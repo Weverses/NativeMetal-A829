@@ -3,7 +3,8 @@
 //   - the A829 compiles exactly what the A840 compiles (one generation, a8xx_gen2: same register file, same options),
 //     to the same machine code;
 //   - neither takes the a8xx_gen1 erratum (doubled per-wave private memory) or THREAD128;
-//   - cache keys are per chip.
+//   - cache keys are per chip;
+//   - every resource is where the Metal front end writes its descriptor (NM_AIR_FRONT_FIXED_SLOTS in air_to_nir.cpp).
 // Function constants are all given the value 1. A function that needs linked functions this tool does not have fails
 // alike on every chip and is only counted. usage: test_air_a8xx_gen2 <library.metallib>...
 #include "air_to_nir/air_cache_cabi.h"
@@ -15,6 +16,26 @@
 #include <iterator>
 #include <string>
 #include <vector>
+
+// objc/NativeAdrenoMetalV2 fills these slots (pm4_a740/descriptors_a740.h, NM_A740_SLOT_*). A shader that reads any other one
+// gets whatever is there. Returns what is wrong with a binding, or null.
+static const char *not_filled_in(const NmAirBinding &b) {
+    if (b.desc_set > 1u) return "descriptor set";
+    if (b.kind == NM_AIR_BIND_BUFFER_THREADGROUP) return nullptr;   // no descriptor
+    if (b.desc_slot >= 256u) return nullptr;                        // field of a direct argument buffer: 256 + B * 32 + id
+    switch (b.kind) {
+        case NM_AIR_BIND_BUFFER_DEVICE:
+        case NM_AIR_BIND_BUFFER_CONSTANT:
+        case NM_AIR_BIND_ARGUMENT_BUFFER:
+        case NM_AIR_BIND_VISIBLE_FN_TABLE:
+            return b.desc_slot == b.metal_index && b.desc_slot < 32u ? nullptr : "buffer slot";
+        case NM_AIR_BIND_TEXTURE: return b.desc_slot == 32u + b.metal_index && b.metal_index < 128u ? nullptr : "texture slot";
+        case NM_AIR_BIND_SAMPLER: return b.desc_slot == 160u + b.metal_index && b.metal_index < 16u ? nullptr : "sampler slot";
+        case NM_AIR_BIND_INLINE_SAMPLER: return b.desc_slot >= 176u && b.desc_slot < 192u ? nullptr : "inline sampler slot";
+        case NM_AIR_BIND_FRAMEBUFFER_FETCH: return b.desc_slot >= 192u && b.desc_slot < 200u ? nullptr : "framebuffer fetch slot";
+        default: return "kind of binding";
+    }
+}
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
@@ -87,6 +108,15 @@ int main(int argc, char **argv) {
                 if (a.reflection.flags & (NM_AIR_REFL_QCTDD10982019_PVTMEM2X | NM_AIR_REFL_DOUBLE_THREADSIZE))
                     fail("a8xx_gen1 erratum or THREAD128 on the A829");
                 if (a.reflection.max_waves > 32u) fail("max_waves");
+                for (uint32_t bi = 0; bi < a.reflection.binding_count; ++bi) {
+                    const NmAirBinding &bd = a.reflection.bindings[bi];
+                    if (const char *what = not_filled_in(bd)) {
+                        char why[160];
+                        std::snprintf(why, sizeof(why), "the front end does not fill this %s: kind %u index %u set %u slot %u",
+                                      what, bd.kind, bd.metal_index, bd.desc_set, bd.desc_slot);
+                        fail(why);
+                    }
+                }
                 if (st[2] == NM_AIR_OK && (s[2].ir3_byte_count != a.ir3_byte_count ||
                                            std::memcmp(s[2].ir3_bytes, a.ir3_bytes, a.ir3_byte_count) != 0))
                     ++gen1_diff;

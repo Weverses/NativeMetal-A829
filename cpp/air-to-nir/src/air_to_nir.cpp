@@ -14,6 +14,15 @@
 #include <unordered_set>
 #include <vector>
 
+// The front end of this repository writes descriptors at fixed slots (interface version 5). What the main repository's
+// compiler can place elsewhere needs the main repository's front end: pointers and textures promoted out of argument
+// buffers, buffers bound as ST6 UBOs, compacted slots, the table for writes to a chosen mip level, and imageblocks. All
+// of it stays off, or is refused, until the front end here fills it in. 0 gives the main repository's behaviour, which
+// its unit tests expect.
+#ifndef NM_AIR_FRONT_FIXED_SLOTS
+#define NM_AIR_FRONT_FIXED_SLOTS 1
+#endif
+
 namespace nm::air {
 
 #ifdef NM_AIR_HAS_MESA
@@ -875,6 +884,7 @@ private:
     }
 
     static bool disable_argbuf_tp_promote() {
+        if constexpr (NM_AIR_FRONT_FIXED_SLOTS != 0) return true;
         static const bool sOff = []() {
             const char *e1 = std::getenv("NM_AIR_DISABLE_ARGBUF_TP_PROMOTE");
             const char *e2 = std::getenv("NM_AIR_DISABLE_ARGBUF_UBO_PROMOTE");
@@ -885,6 +895,7 @@ private:
     }
 
     static bool disable_argbuf_tex_promote() {
+        if constexpr (NM_AIR_FRONT_FIXED_SLOTS != 0) return true;
         static const bool sOff = []() {
             const char *e = std::getenv("NM_AIR_DISABLE_ARGBUF_TEX_PROMOTE");
             return e && e[0] != '\0' && e[0] != '0';
@@ -981,6 +992,7 @@ private:
     }
 
     static bool disable_direct_st6_ubo() {
+        if constexpr (NM_AIR_FRONT_FIXED_SLOTS != 0) return true;
         static const bool sOff = []() {
             const char *e = std::getenv("NM_AIR_DISABLE_DIRECT_UBO");
             return e && e[0] != '\0' && e[0] != '0';
@@ -1011,6 +1023,7 @@ private:
     }
 
     static bool disable_compact_slots() {
+        if constexpr (NM_AIR_FRONT_FIXED_SLOTS != 0) return true;
         static const bool sOff = []() {
             const char *e = std::getenv("NM_AIR_DISABLE_COMPACT_SLOTS");
             return e && e[0] != '\0' && e[0] != '0';
@@ -3126,7 +3139,7 @@ private:
     // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
     nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p, nir_def *lod) {
         uint64_t lod_const = 0;
-        if (!lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
+        if (NM_AIR_FRONT_FIXED_SLOTS != 0 || !lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
             return make_tex_bindless_handle(p);
         }
         if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
@@ -3390,7 +3403,7 @@ private:
 
         switch (arg.kind) {
             case AirArgKind::Imageblock: {
-                if (entry_.stage != AirStage::Compute || !opts_.bindless || imageblock_stride_ ||
+                if (NM_AIR_FRONT_FIXED_SLOTS != 0 || entry_.stage != AirStage::Compute || !opts_.bindless || imageblock_stride_ ||
                     !arg.type_size || arg.type_size>32768 || arg.address_space>4 ||
                     arg.type_name.find("layout_explicit") == std::string::npos) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
