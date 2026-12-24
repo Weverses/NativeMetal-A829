@@ -299,7 +299,11 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                 }
             }
             if (restored_any_bl) {
-                st = emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+                if constexpr (nm::kPm4Gen8) {
+                    st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(1u));
+                } else {
+                    st = emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+                }
                 if (st != NM_EMIT_OK) return st;
             }
         }
@@ -1541,6 +1545,12 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         .gfx_bindless = 0xFFu,
     ));
     if (st != NM_EMIT_OK) return st;
+    if constexpr (nm::kPm4Gen8) {
+        st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(1u));
+        if (st != NM_EMIT_OK) return st;
+        st = emit_reg32(A6XX_SP_GFX_BINDLESS_INVALIDATE(1u));
+        if (st != NM_EMIT_OK) return st;
+    }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 

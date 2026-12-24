@@ -282,7 +282,7 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-bool fsync_fd(int fd) {
+[[maybe_unused]] bool fsync_fd(int fd) {
 #ifdef F_FULLFSYNC
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
@@ -799,6 +799,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         put_u32(payload, x.bary);
         put_u32(payload, x.flat);
         put_u32(payload, x.aliased_components);
+        put_u32(payload, x.float_input);
         put_fixed_str(payload, x.name, sizeof(x.name));
     }
     for (uint32_t i = 0; i < r.output_count; ++i) {
@@ -814,6 +815,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         put_u32(payload, x.bary);
         put_u32(payload, x.flat);
         put_u32(payload, x.aliased_components);
+        put_u32(payload, x.float_input);
         put_fixed_str(payload, x.name, sizeof(x.name));
     }
     for (uint32_t i = 0; i < r.func_constant_count; ++i) {
@@ -932,23 +934,17 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    const bool synced = wrote && fsync_fd(fd);
     const bool closed = (::close(fd) == 0);
-    if (!synced || !closed) {
+    if (!wrote || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
 
+    // Rebuildable SHA-256-verified shader cache: same-directory temp write + atomic rename()
+    // prevents torn entries without stalling the calling thread on synchronous F_FULLFSYNC/fsync().
     if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
-    }
-
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
     }
     return NM_AIR_CACHE_STORED;
 }
@@ -1046,7 +1042,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }
@@ -1059,7 +1055,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
+              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }

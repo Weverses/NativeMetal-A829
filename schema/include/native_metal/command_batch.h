@@ -241,9 +241,10 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_STENCIL_LOAD_MASK    0x3u
 #define NM_ATT_FLAG_STENCIL_STORE_SHIFT  2u
 #define NM_ATT_FLAG_STENCIL_STORE_MASK   0x3u
-#define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
-#define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
-#define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
+#define NM_ATT_FLAG_HAS_STENCIL_ACTIONS        (1u << 4)
+#define NM_ATT_FLAG_HAS_RESOLVE_TARGET         (1u << 5)
+#define NM_ATT_FLAG_HAS_SEPARATE_STENCIL       (1u << 6)
+#define NM_ATT_FLAG_HAS_STENCIL_RESOLVE_TARGET (1u << 7)
 
 /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
 #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
@@ -433,6 +434,9 @@ typedef struct NmVertexBufferBinding {
     uint32_t step_function;
 } NmVertexBufferBinding;
 
+#define NM_VTX_DST_FLOAT_INPUT UINT32_C(0x1000)
+
+/* dst_regid: bits 0..7 register, 8..11 component mask, 12 float input. */
 typedef struct NmVertexAttributeDesc {
     uint32_t buffer_index;
     uint32_t offset;

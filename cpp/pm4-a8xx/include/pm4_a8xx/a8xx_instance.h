@@ -34,3 +34,4 @@
 #define nm_a740_plan_gmem_tiles_mrt          nm_a8xx_plan_gmem_tiles_mrt
 #define nm_a740_plan_gmem_tiles_mrt_for_chip nm_a8xx_plan_gmem_tiles_mrt_for_chip
 #define nm_a740_plan_gmem_tiles_mrt_for_chip_ex nm_a8xx_plan_gmem_tiles_mrt_for_chip_ex
+#define nm_a740_plan_gmem_tiles_mrt_for_chip_ds nm_a8xx_plan_gmem_tiles_mrt_for_chip_ds

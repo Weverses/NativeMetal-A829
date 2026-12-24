@@ -277,6 +277,9 @@ struct Pass {
     uint32_t tw = 0, th = 0; // size of the targets when it differs from the render area w x h (0: w x h)
     uint32_t depth_fmt = NM_FMT_DEPTH32_FLOAT; // depth attachment format when depth is set
     bool depth_ubwc = false;                  // the depth target is a UBWC surface (NM_A840_UBWC_DEPTH shape)
+    bool stencil_test = false;
+    uint32_t samples = 1;
+    bool stencil_load = false;
 };
 
 // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
@@ -287,17 +290,18 @@ struct ScissorRect {
 };
 std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const ScissorRect *sc = nullptr) {
     Pipe p = blend_pipe();
+    p.pl.sample_count = k.samples;
     if (k.depth) { // opaque: a blending draw that writes depth turns LRZ write off for the pass
         p.pl.blend_enable = 0;
         p.mrt.mrts[0].blend_enable = 0;
     }
     const uint32_t tw = k.tw ? k.tw : k.w, th = k.th ? k.th : k.h;
-    uint32_t stride = tw * 4u;
+    uint32_t stride = tw * 4u * k.samples;
     uint64_t color_bytes = static_cast<uint64_t>(stride) * th;
     uint64_t layer_bytes = color_bytes;
     if (k.ubwc) {
         NmA740Ubwc4Layout u{};
-        CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
+        CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, k.samples, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
         stride = u.pixel_pitch;
         color_bytes = u.total_bo_bytes;
         layer_bytes = u.pixel_layer_size;
@@ -314,13 +318,13 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     const uint16_t depth_fmt = static_cast<uint16_t>(k.depth_fmt);
     if (k.depth) {
         if (k.depth_ubwc) {
-            CHECK(nm_a740_compute_ubwc4_layout(tw, th, depth_fmt, 1, 1, 1, &du) == NM_EMIT_OK, "UBWC depth layout");
+            CHECK(nm_a740_compute_ubwc4_layout(tw, th, depth_fmt, k.samples, 1, 1, &du) == NM_EMIT_OK, "UBWC depth layout");
             ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, du.total_bo_bytes, depth_fmt, tw, th,
                                     du.pixel_pitch));
             ress.back().layout = NM_LAYOUT_UBWC_4;
             ress.back().visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
         } else {
-            CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, 1, 1, &dl) == NM_EMIT_OK, "depth layout");
+            CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, k.samples, 1, &dl) == NM_EMIT_OK, "depth layout");
             ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, depth_fmt, tw, th,
                                     dl.pixel_pitch));
             ress.back().layout = NM_LAYOUT_TILED_6_3;
@@ -339,7 +343,8 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     NmRenderPassBeginPayload rp{};
     rp.render_mode = k.mode;
     rp.color_count = 1;
-    rp.sample_count = 1;
+    rp.sample_count = k.samples;
+    rp.colors[0].sample_count = k.samples;
     rp.render_width = k.w;
     rp.render_height = k.h;
     rp.colors[0].va = kColorVa;
@@ -352,8 +357,11 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     rp.colors[0].layout = k.ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
     rp.colors[0].load_action = k.load;
     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    // A transient colour attachment prevents the A830 sysmem-first rule from rerouting this case.
+    if (k.stencil_test && k.mode == NM_RENDER_MODE_GMEM) rp.colors[0].store_action = NM_STORE_ACTION_DONT_CARE;
     if (k.depth) {
         rp.has_depth_stencil = 1;
+        rp.depth_stencil.sample_count = k.samples;
         rp.depth_stencil.va = kDepthVa;
         rp.depth_stencil.size_bytes = k.depth_ubwc ? du.total_bo_bytes : dl.total_bo_bytes;
         rp.depth_stencil.width = tw;
@@ -365,11 +373,10 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
         rp.depth_stencil.load_action = k.depth_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
         rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
         rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
-        if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && !k.depth_load) {
-            // Combined attachment: stencil actions ride the packed plane (load CLEAR, store STORE).
+        if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && (!k.depth_load || k.stencil_test)) {
+            const uint32_t s_load = k.stencil_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
             rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
-                ((static_cast<uint32_t>(NM_LOAD_ACTION_CLEAR) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
-                 << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
+                ((s_load & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
                 ((static_cast<uint32_t>(NM_STORE_ACTION_STORE) & NM_ATT_FLAG_STENCIL_STORE_MASK)
                  << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
             rp.stencil_clear_value = 0x5Au;
@@ -397,6 +404,13 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     dss.depth_test_enable = 1;
     dss.depth_write_enable = 1;
     dss.depth_compare_func = NM_COMPARE_LESS;
+    if (k.stencil_test) {
+        dss.stencil_enable = 1;
+        dss.stencil_front_word = (1u << 16) | NM_COMPARE_EQUAL | (2u << 8); // replace on pass
+        dss.stencil_back_word = dss.stencil_front_word;
+        dss.stencil_read_write_mask = 0x3C3CA5A5u;
+        dss.stencil_ref = 0x5A5Au;
+    }
     const uint32_t dss_off = k.depth ? push(&dss, sizeof(dss)) : 0u;
 
     std::vector<NmCommandRecord> cmds;
@@ -704,6 +718,406 @@ std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t
         }
     }
     return regs;
+}
+
+// Packed D24S8 has no separate RB_STENCIL_BUFFER, but must still honor stencil state.
+// Exercise the emitted draw body on both routes, including the unbound-stencil guard.
+void test_stencil_state() {
+    const auto ctrl = A6XX_RB_STENCIL_CNTL(.stencil_enable = true, .stencil_enable_bf = true, .stencil_read = true);
+    const auto write_mask = A6XX_RB_STENCIL_WRITE_MASK(.wrmask = 0x3C, .bfwrmask = 0x3C);
+    for (uint32_t chip : {NM_ADRENO830_CHIP_ID, NM_ADRENO830_CHIP_ID_KGSL, NM_ADRENO840_CHIP_ID}) {
+        for (uint32_t mode : {NM_RENDER_MODE_SYSMEM, NM_RENDER_MODE_GMEM}) {
+            for (uint32_t fmt : {NM_FMT_DEPTH32_FLOAT, NM_FMT_STENCIL8, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+                                 NM_FMT_DEPTH24_STENCIL8}) {
+                Pass k{mode, 128, 128, 6, NM_LOAD_ACTION_CLEAR, false, true};
+                k.depth_fmt = fmt;
+                k.stencil_test = true;
+                std::vector<uint32_t> words;
+                nm_pm4_a8xx_reset_pass_emit_stats();
+                const NmEmitStatus st = emit(chip, true, make_batch(k), &words);
+                CHECK(st == NM_EMIT_OK, "stencil chip=%x mode=%u fmt=%u rc=%d", chip, mode, fmt, int(st));
+                if (st != NM_EMIT_OK) continue;
+                NmPm4PassEmitStats ps{};
+                nm_pm4_a8xx_get_pass_emit_stats(&ps);
+                CHECK((mode == NM_RENDER_MODE_GMEM ? ps.gmem_emitted : ps.sysmem_emitted) == 1,
+                      "stencil chip=%x mode=%u fmt=%u unexpected route", chip, mode, fmt);
+                bool enabled = false, wrote_mask = false, saw_ctrl = false;
+                for (const auto &[reg, val] : reg_writes(words)) {
+                    if (reg == ctrl.reg) {
+                        saw_ctrl = true;
+                        enabled |= (val & ctrl.value) == ctrl.value;
+                    }
+                    if (reg == write_mask.reg && val == write_mask.value) wrote_mask = true;
+                }
+                const bool expected = fmt != NM_FMT_DEPTH32_FLOAT;
+                CHECK(saw_ctrl && enabled == expected && wrote_mask == expected,
+                      "stencil chip=%x mode=%u fmt=%u control=%d enabled=%d mask=%d expected=%d",
+                      chip, mode, fmt, saw_ctrl, enabled, wrote_mask, expected);
+            }
+        }
+    }
+}
+
+// A sysmem MSAA clear uses a GMEM prepass. A packed store writes both aspects,
+// so clearing just one must first load the other if the client requested LOAD.
+void test_packed_msaa_clear() {
+    const auto load = A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_LOAD, .sample_0 = true, .depth = true, .buffer_id = 8);
+    const auto store = A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_STORE, .sample_0 = true, .depth = true, .buffer_id = 8);
+    for (uint32_t samples : {2u, 4u}) {
+        for (bool keep_depth : {false, true}) {
+            Pass k{NM_RENDER_MODE_SYSMEM, 128, 128, 1, NM_LOAD_ACTION_LOAD, false, true};
+            k.depth_fmt = NM_FMT_DEPTH24_STENCIL8;
+            k.stencil_test = true;
+            k.samples = samples;
+            k.depth_load = keep_depth;
+            k.stencil_load = !keep_depth;
+            std::vector<uint32_t> words;
+            const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, make_batch(k), &words);
+            CHECK(st == NM_EMIT_OK, "packed clear samples=%u keep_depth=%d rc=%d", samples, keep_depth, int(st));
+            const auto clear = A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_CLEAR,
+                                                        .clear_mask = keep_depth ? 0x8u : 0x7u, .buffer_id = 8);
+            std::vector<uint32_t> ops;
+            for (const auto &[reg, val] : reg_writes(words)) {
+                if (reg == load.reg) ops.push_back(val);
+            }
+            const std::vector<uint32_t> expected{uint32_t(load.value), uint32_t(clear.value), uint32_t(store.value)};
+            CHECK(ops == expected, "packed clear samples=%u keep_depth=%d expected LOAD/CLEAR/STORE, got %zu ops",
+                  samples, keep_depth, ops.size());
+        }
+    }
+}
+
+void test_msaa_depth_stencil_resolve() {
+    constexpr uint64_t kResDepthVa = 0x50000000ULL;
+    constexpr uint64_t kResStencilVa = 0x52000000ULL;
+
+    auto make_ds_resolve_batch = [&](uint32_t mode, uint32_t w, uint32_t h, uint32_t tw, uint32_t th,
+                                     uint32_t samples, uint16_t ds_fmt, uint32_t depth_store, uint32_t stencil_store,
+                                     bool has_res_depth, bool has_res_stencil,
+                                     const ScissorRect *sc = nullptr) -> std::vector<uint8_t> {
+        Pipe p = blend_pipe();
+        p.pl.sample_count = samples;
+        p.pl.blend_enable = 0;
+        p.mrt.mrts[0].blend_enable = 0;
+
+        NmA740Tiled63Layout cl{};
+        CHECK(nm_a740_compute_tiled63_layout(tw, th, NM_FMT_BGRA8_UNORM, samples, 1, &cl) == NM_EMIT_OK, "color layout");
+        NmA740Tiled63Layout dl{};
+        CHECK(nm_a740_compute_tiled63_layout(tw, th, ds_fmt, samples, 1, &dl) == NM_EMIT_OK, "ds msaa layout");
+        NmA740Tiled63Layout rdl{};
+        CHECK(nm_a740_compute_tiled63_layout(tw, th, ds_fmt, 1, 1, &rdl) == NM_EMIT_OK, "ds 1x resolve layout");
+
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, kColorVa, cl.total_bo_bytes, NM_FMT_BGRA8_UNORM, tw, th, cl.pixel_pitch),
+            make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, ds_fmt, tw, th, dl.pixel_pitch),
+        };
+        ress[0].layout = NM_LAYOUT_TILED_6_3;
+        ress[1].layout = NM_LAYOUT_TILED_6_3;
+        uint32_t pass_res_count = 2;
+        if (has_res_depth) {
+            ress.push_back(make_res(5, NM_RES_TEXTURE_2D, kResDepthVa, rdl.total_bo_bytes, ds_fmt, tw, th, rdl.pixel_pitch));
+            ress.back().layout = NM_LAYOUT_TILED_6_3;
+            ++pass_res_count;
+        }
+        if (has_res_stencil) {
+            ress.push_back(make_res(6, NM_RES_TEXTURE_2D, kResStencilVa, rdl.total_bo_bytes, ds_fmt, tw, th, rdl.pixel_pitch));
+            ress.back().layout = NM_LAYOUT_TILED_6_3;
+            ++pass_res_count;
+        }
+        const uint32_t vs_res = static_cast<uint32_t>(ress.size());
+        ress.push_back(make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096));
+        ress.push_back(make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096));
+
+        std::vector<uint8_t> payload;
+        auto push = [&](const void *v, size_t n) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(payload.size());
+            payload.resize(off + n);
+            std::memcpy(payload.data() + off, v, n);
+            return off;
+        };
+
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = mode;
+        rp.color_count = 1;
+        rp.sample_count = samples;
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.colors[0].va = kColorVa;
+        rp.colors[0].size_bytes = cl.total_bo_bytes;
+        rp.colors[0].width = tw;
+        rp.colors[0].height = th;
+        rp.colors[0].stride_bytes = cl.pixel_pitch;
+        rp.colors[0].array_pitch_bytes = cl.layer_size;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+        rp.colors[0].sample_count = samples;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_DONT_CARE;
+
+        rp.has_depth_stencil = 1;
+        rp.depth_stencil.va = kDepthVa;
+        rp.depth_stencil.size_bytes = dl.total_bo_bytes;
+        rp.depth_stencil.width = tw;
+        rp.depth_stencil.height = th;
+        rp.depth_stencil.stride_bytes = dl.pixel_pitch;
+        rp.depth_stencil.array_pitch_bytes = dl.layer_size;
+        rp.depth_stencil.pixel_format = ds_fmt;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.sample_count = samples;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = depth_store;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+        rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS
+            | ((static_cast<uint32_t>(NM_LOAD_ACTION_CLEAR) & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT)
+            | ((stencil_store & NM_ATT_FLAG_STENCIL_STORE_MASK) << NM_ATT_FLAG_STENCIL_STORE_SHIFT)
+            | (has_res_depth ? NM_ATT_FLAG_HAS_RESOLVE_TARGET : 0u)
+            | (has_res_stencil ? NM_ATT_FLAG_HAS_STENCIL_RESOLVE_TARGET : 0u);
+        rp.stencil_clear_value = 0x5Au;
+
+        const uint32_t rp_off = push(&rp, sizeof(rp));
+        auto make_res_att = [&](uint64_t va) {
+            NmRenderPassAttachmentDesc a{};
+            a.va = va;
+            a.size_bytes = rdl.total_bo_bytes;
+            a.width = tw;
+            a.height = th;
+            a.stride_bytes = rdl.pixel_pitch;
+            a.array_pitch_bytes = rdl.layer_size;
+            a.pixel_format = ds_fmt;
+            a.layout = NM_LAYOUT_TILED_6_3;
+            a.sample_count = 1;
+            a.load_action = NM_LOAD_ACTION_DONT_CARE;
+            a.store_action = NM_STORE_ACTION_STORE;
+            return a;
+        };
+        if (has_res_depth) {
+            const auto rd = make_res_att(kResDepthVa);
+            push(&rd, sizeof(rd));
+        }
+        if (has_res_stencil) {
+            const auto rs = make_res_att(kResStencilVa);
+            push(&rs, sizeof(rs));
+        }
+        const uint32_t rp_bytes = static_cast<uint32_t>(payload.size()) - rp_off;
+
+        const uint32_t pipe_off = push(&p.pl, sizeof(p.pl));
+        push(&p.mrt, sizeof(p.mrt));
+        push(&p.link, sizeof(p.link));
+        push(&p.ext2, sizeof(p.ext2));
+        const uint32_t pipe_bytes = static_cast<uint32_t>(payload.size()) - pipe_off;
+
+        NmViewportScissorPayload vp{};
+        vp.width = static_cast<float>(w);
+        vp.height = static_cast<float>(h);
+        vp.zfar = 1.0f;
+        vp.scissor_x = sc ? sc->x : 0u;
+        vp.scissor_y = sc ? sc->y : 0u;
+        vp.scissor_w = sc ? sc->w : w;
+        vp.scissor_h = sc ? sc->h : h;
+        vp.viewport_count = 1;
+        vp.guardband_horz = 511;
+        vp.guardband_vert = 511;
+        const uint32_t vp_off = push(&vp, sizeof(vp));
+
+        NmDepthStencilPayload dss{};
+        dss.depth_test_enable = 1;
+        dss.depth_write_enable = 1;
+        dss.depth_compare_func = NM_COMPARE_LESS;
+        dss.stencil_enable = 1;
+        dss.stencil_front_word = (1u << 16) | NM_COMPARE_EQUAL | (2u << 8);
+        dss.stencil_back_word = dss.stencil_front_word;
+        dss.stencil_read_write_mask = 0xFFFFFFFFu;
+        dss.stencil_ref = 0x5A5Au;
+        const uint32_t dss_off = push(&dss, sizeof(dss));
+
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BEGIN_PASS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 0;
+            c.resource_count = pass_res_count;
+            c.payload_offset = rp_off;
+            c.payload_bytes = rp_bytes;
+            c.inline_args[0] = 1;
+            c.inline_args[1] = 1;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
+            rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = vs_res;
+            c.resource_count = 2;
+            c.payload_offset = pipe_off;
+            c.payload_bytes = pipe_bytes;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.payload_offset = vp_off;
+            c.payload_bytes = sizeof(vp);
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.payload_offset = dss_off;
+            c.payload_bytes = sizeof(dss);
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
+            c.inline_args[1] = 0ULL | (4ULL << 32);
+            c.inline_args[2] = 1ULL;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_END_PASS;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.pass_id = 1;
+            c.inline_args[0] = 1;
+            cmds.push_back(c);
+        }
+        return build_batch(cmds, ress, rels, payload);
+    };
+
+    const auto op_store_d = A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_STORE, .sample_0 = true, .depth = true, .buffer_id = 8);
+    const auto op_store_s = A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_STORE, .sample_0 = true, .depth = true, .buffer_id = 9);
+
+    // 1. QQ/ANGLE case on A830 GMEM: 4x D32S8, depth=DontCare, stencil=MultisampleResolve.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 GMEM 4x D32S8 stencil resolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u,
+              "A830 GMEM 4x D32S8 stencil resolve should stay in GMEM (gmem=%llu sysmem=%llu)",
+              (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted);
+        unsigned store_s_cnt = 0, store_d_cnt = 0;
+        for (const auto &[reg, val] : reg_writes(words)) {
+            if (reg == op_store_s.reg && val == op_store_s.value) ++store_s_cnt;
+            if (reg == op_store_d.reg && val == op_store_d.value) ++store_d_cnt;
+        }
+        CHECK(store_s_cnt >= 1u && store_d_cnt == 0u,
+              "A830 GMEM stencil-only resolve expected buffer_id=9 store>=1 and buffer_id=8 store==0, got s=%u d=%u",
+              store_s_cnt, store_d_cnt);
+    }
+
+    // 2. A830 GMEM 4x D32S8 StoreAndMultisampleResolve on BOTH depth and stencil -> Group 1 + CCU_END_RESOLVE_GROUP + Group 2.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, true, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 GMEM StoreAndMultisampleResolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u, "StoreAndMultisampleResolve should use GMEM");
+        unsigned store_d_cnt = 0, store_s_cnt = 0, end_group_cnt = 0;
+        for (const auto &[reg, val] : reg_writes(words)) {
+            if (reg == op_store_d.reg && val == op_store_d.value) ++store_d_cnt;
+            if (reg == op_store_s.reg && val == op_store_s.value) ++store_s_cnt;
+        }
+        for (const Op &op : decode_pkt7(words)) {
+            if (op.opcode == CP_EVENT_WRITE7 && op.event == CCU_END_RESOLVE_GROUP) ++end_group_cnt;
+        }
+        CHECK(store_d_cnt >= 2u && store_s_cnt >= 2u && end_group_cnt >= 2u,
+              "StoreAndMultisampleResolve expected >=2 depth stores, >=2 stencil stores, >=2 CCU_END_RESOLVE_GROUP, got d=%u s=%u g=%u",
+              store_d_cnt, store_s_cnt, end_group_cnt);
+    }
+
+    // 3. A830 SYSMEM forced 4x D32S8 combined depth+stencil resolve -> emits A2D RM6_BLIT2DSCALE blits with Sample0.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_SYSMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_MULTISAMPLE_RESOLVE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, true, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 SYSMEM 4x D32S8 depth+stencil resolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.sysmem_emitted == 1u && ps.gmem_emitted == 0u, "SYSMEM DS resolve must emit SYSMEM");
+        bool saw_res_depth_va = false, saw_res_stencil_va = false;
+        NmA740Tiled63Layout rdl{}, stl{};
+        uint64_t st_off = 0;
+        CHECK(nm_a740_compute_tiled63_layout(128, 128, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, &rdl) == NM_EMIT_OK, "rdl");
+        CHECK(nm_a740_compute_d32s8_stencil_plane(128, 128, rdl.pixel_pitch, 1, &st_off, &stl) == NM_EMIT_OK, "stl");
+        const uint64_t expected_stencil_va = kResStencilVa + st_off;
+        for (const auto &[reg, val] : reg_writes(words)) {
+            if (val == static_cast<uint32_t>(kResDepthVa)) saw_res_depth_va = true;
+            if (val == static_cast<uint32_t>(expected_stencil_va)) saw_res_stencil_va = true;
+        }
+        CHECK(saw_res_depth_va && saw_res_stencil_va,
+              "SYSMEM DS resolve must program both depth resolve VA and D32S8 stencil plane resolve VA (d=%d s=%d)",
+              int(saw_res_depth_va), int(saw_res_stencil_va));
+    }
+
+    // 4. Unaligned partial-rect (300x150 into 320x160) 4x D32S8 resolve asked for GMEM -> must fall back to SYSMEM.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 300, 150, 320, 160, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 partial-rect DS resolve fallback failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 0u && ps.sysmem_emitted == 1u,
+              "Unaligned partial-rect DS resolve must fall back to SYSMEM (gmem=%llu sysmem=%llu)",
+              (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted);
+    }
+
+    // 5. Packed D24S8 single-aspect stencil resolve asked for GMEM -> must fall back to SYSMEM (write_mask=0x8).
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH24_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 packed D24S8 single-aspect stencil resolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 0u && ps.sysmem_emitted == 1u,
+              "Packed D24S8 single-aspect stencil resolve must fall back to SYSMEM (gmem=%llu sysmem=%llu)",
+              (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted);
+    }
+
+    // 6. A740 parity: GMEM 4x D32S8 stencil resolve works identically on A740 emitter.
+    {
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(0x43050a01u, false, batch, &words);
+        CHECK(st == NM_EMIT_OK && !words.empty(), "A740 GMEM 4x D32S8 stencil resolve failed rc=%d [%s]",
+              int(st), nm_pm4_a740_last_error_detail());
+    }
 }
 
 // A8XX offsets of the LRZ registers (a6xx.xml, variants A8XX-), written out so the check does not use the packers.
@@ -1267,6 +1681,8 @@ void test_sysmem_first(uint32_t sf_mode) {
         bool want_first[3]; // taken by the rule in modes 0, 1, 2
         bool want_scis[3];  // counted as a scissored pass kept in GMEM in modes 0, 1, 2
         bool asked_sysmem;
+        bool has_sc_rect = false;
+        ScissorRect sc_rect{0, 0, 0, 0};
     } const cases[] = {
         {"A840 linear 3392x2400 9 draws", kA840, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
          {false, false, false}, false},
@@ -1282,12 +1698,34 @@ void test_sysmem_first(uint32_t sf_mode) {
          {false, false, false}, true},
         {"A830 linear 3392x2400 9 draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
          {false, false, false}, false},
+        // Y900 A830 Phase 2 + Wave E-2 hybrid GMEM retention: >=2MP linear Clear multi-draw (<=4 tiles)
+        // stays in GMEM in mode 1 both without scissor and with a full-screen equivalent scissor
+        // [0, 0, W, H], while partial scissor, single-draw, depth, Load, and mode 2 stay SYSMEM.
+        {"A830 linear 3840x2560 4d Clear", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, false,
+         {false, false, true}, {false, false, false}, false},
+        {"A830 linear 3840x2560 4d fullsc", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, true,
+         {false, false, true}, {false, false, false}, false},
+        {"A830 linear 3840x2560 4d partsc", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, true,
+         {false, true, true}, {false, false, false}, false, true, {100, 100, 800, 600}},
+        {"A830 linear 3840x2560 1d Clear", kA830, 0, {G, 3840, 2560, 1, NM_LOAD_ACTION_CLEAR}, false,
+         {false, true, true}, {false, false, false}, false},
+        {"A830 linear 1920x1280 4d Clr+DS", kA830, 0, {G, 1920, 1280, 4, NM_LOAD_ACTION_CLEAR, false, true}, false,
+         {false, true, true}, {false, false, false}, false},
     };
+    const bool a830_lcg_off = []() {
+        const char *e = std::getenv("NATIVE_METAL_A830_LINEAR_CLEAR_GMEM");
+        return e && e[0] == '0' && e[1] == '\0';
+    }();
+    const bool a830_fullsc_off = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_A830_FULLSCREEN_SCISSOR_GMEM");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     for (const auto &k : cases) {
         nm_pm4_a8xx_reset_pass_emit_stats();
         std::vector<uint32_t> words;
         const std::vector<uint8_t> batch =
-            k.kind == 1 ? make_fbf_batch(k.pass.mode, true, k.scissored) : make_batch(k.pass, k.scissored);
+            k.kind == 1 ? make_fbf_batch(k.pass.mode, true, k.scissored)
+                        : make_batch(k.pass, k.scissored, k.has_sc_rect ? &k.sc_rect : nullptr);
         const NmEmitStatus st = emit(k.chip, true, batch, &words);
         CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
               nm_pm4_a8xx_last_error_detail());
@@ -1295,7 +1733,12 @@ void test_sysmem_first(uint32_t sf_mode) {
         nm_pm4_a8xx_get_pass_emit_stats(&ps);
         NmPm4A840SysmemFirstStats sf{};
         nm_pm4_a8xx_get_a840_sysmem_first(&sf);
-        const bool first = k.want_first[sf_mode];
+        const bool is_a830_lcg_case = std::strcmp(k.name, "A830 linear 3840x2560 4d Clear") == 0;
+        const bool is_a830_fullsc_case = std::strcmp(k.name, "A830 linear 3840x2560 4d fullsc") == 0;
+        const bool first = ((is_a830_lcg_case && a830_lcg_off && sf_mode == 1u) ||
+                            (is_a830_fullsc_case && (a830_lcg_off || a830_fullsc_off) && sf_mode == 1u))
+                               ? true
+                               : k.want_first[sf_mode];
         const bool scis = k.want_scis[sf_mode];
         const bool sysmem = first || k.asked_sysmem;
         CHECK(sf.mode == sf_mode && sf.passes == (first ? 1u : 0u) && sf.scissor_gmem == (scis ? 1u : 0u) &&
@@ -1311,20 +1754,444 @@ void test_sysmem_first(uint32_t sf_mode) {
     }
 }
 
+void test_a830_vsc_binning_correctness(bool expect_vsc) {
+    constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
+    constexpr uint64_t kSdsVa = 0x0000000118200000ULL;
+    constexpr uint64_t kVscVa = 0x000000011A000000ULL;
+    constexpr uint32_t kSdsDwords = 64u;
+    constexpr uint32_t kRegVpcSoOverrideA8xx = 0x9305u;
+    constexpr uint32_t kRegSpPsCntl0 = 0xa980u;
+    constexpr uint32_t kRegSpPsConstCfg = 0xab03u;
+    constexpr uint32_t kRegSpPsCfg = 0xab04u;
+
+    // 4x MSAA GMEM multi-tile pass with Group-0 rendering SDS attached to BIND_RENDER_PIPELINE.
+    Pass p{NM_RENDER_MODE_GMEM, 1024, 768, 4, NM_LOAD_ACTION_CLEAR, false, true};
+    p.samples = 4;
+    std::vector<uint8_t> batch = make_batch(p, true);
+    // Patch BIND_RENDER_PIPELINE's inline_args[2..3] to attach Group-0 SDS.
+    NmCommandBatchHeader hdr{};
+    std::memcpy(&hdr, batch.data(), sizeof(hdr));
+    bool patched_sds = false;
+    for (uint32_t i = 0; i < hdr.command_count; ++i) {
+        const size_t off = hdr.commands_offset + static_cast<size_t>(i) * sizeof(NmCommandRecord);
+        NmCommandRecord rec{};
+        std::memcpy(&rec, batch.data() + off, sizeof(rec));
+        if (rec.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+            rec.inline_args[2] = kSdsVa;
+            rec.inline_args[3] = kSdsDwords;
+            std::memcpy(batch.data() + off, &rec, sizeof(rec));
+            patched_sds = true;
+            break;
+        }
+    }
+    CHECK(patched_sds, "VSC test: failed to patch BIND_RENDER_PIPELINE SDS");
+
+    NmPm4EmitConfig cfg = live_cfg(kA830);
+    cfg.vsc_bo_va = kVscVa;
+    cfg.vsc_bo_bytes = 8u << 20;
+    NmPm4SegmentedResult res{};
+    nm_pm4_a8xx_reset_pass_emit_stats();
+    const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &res);
+    CHECK(st == NM_EMIT_OK && res.word_count > 0u, "A830 VSC emit failed rc=%d [%s]", static_cast<int>(st),
+          nm_pm4_a8xx_last_error_detail());
+    std::vector<uint32_t> ib1(res.words, res.words + res.word_count);
+    std::vector<uint32_t> ib2;
+    if (res.ib2_words && res.ib2_word_count > 0u) {
+        ib2.assign(res.ib2_words, res.ib2_words + res.ib2_word_count);
+    }
+    std::vector<NmPm4Ib2Patch> patches;
+    if (res.ib2_patches && res.ib2_patch_count > 0u) {
+        patches.assign(res.ib2_patches, res.ib2_patches + res.ib2_patch_count);
+    }
+    nm_pm4_a8xx_release_borrowed();
+
+    // 1. Inspect IB1 packet sequence around VSC_BINNING_START, VSC_BINNING_END, and pass epilogue.
+    size_t bin_start_idx = SIZE_MAX, bin_end_idx = SIZE_MAX, last_bin_data5_idx = SIZE_MAX;
+    bool saw_disable_all_before_bin = false;
+    bool saw_vpc_so_disable_before_bin = false;
+    bool saw_ps_cfg_off_before_bin = false;
+    bool saw_ps_const_off_before_bin = false;
+    bool saw_ps_cntl0_zero_before_bin = false;
+    bool saw_cache_clean_wmw_after_bin_end = false;
+    uint32_t epilogue_vis_override = ~0u;
+    uint32_t epilogue_set_mode = ~0u;
+    uint32_t epilogue_skip_glob = ~0u;
+    uint32_t epilogue_skip_loc = ~0u;
+    uint32_t epilogue_vpc_so = ~0u;
+    uint32_t epilogue_marker = ~0u;
+
+    std::vector<size_t> pkt_offsets;
+    for (size_t i = 0; i < ib1.size();) {
+        pkt_offsets.push_back(i);
+        const uint32_t w = ib1[i];
+        if ((w >> 28) == 7u) {
+            const uint32_t cnt = w & 0x7FFFu;
+            const uint32_t opc = (w >> 16) & 0x7Fu;
+            if (opc == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < ib1.size()) {
+                const uint32_t ev = (ib1[i + 1u] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT;
+                if (ev == VSC_BINNING_START && bin_start_idx == SIZE_MAX) bin_start_idx = i;
+                if (ev == VSC_BINNING_END && bin_end_idx == SIZE_MAX) bin_end_idx = i;
+            }
+            if (opc == CP_SET_BIN_DATA5_OFFSET) last_bin_data5_idx = i;
+            i += 1u + cnt;
+        } else if ((w >> 28) == 4u) {
+            i += 1u + (w & 0x7Fu);
+        } else {
+            i += 1u;
+        }
+    }
+    if (!expect_vsc) {
+        CHECK(bin_start_idx == SIZE_MAX && bin_end_idx == SIZE_MAX && last_bin_data5_idx == SIZE_MAX,
+              "A830 HW VSC should be OFF by default (start=%zu end=%zu bin_data5=%zu)", bin_start_idx, bin_end_idx,
+              last_bin_data5_idx);
+        std::printf("PASS: A830 Gen8 HW VSC is OFF by default\n");
+        return;
+    }
+    CHECK(bin_start_idx != SIZE_MAX && bin_end_idx != SIZE_MAX && last_bin_data5_idx != SIZE_MAX,
+          "A830 VSC pass missing binning markers (start=%zu end=%zu bin_data5=%zu)", bin_start_idx, bin_end_idx,
+          last_bin_data5_idx);
+
+    for (size_t idx : pkt_offsets) {
+        const uint32_t w = ib1[idx];
+        if ((w >> 28) == 7u) {
+            const uint32_t cnt = w & 0x7FFFu;
+            const uint32_t opc = (w >> 16) & 0x7Fu;
+            if (idx < bin_start_idx && opc == CP_SET_DRAW_STATE && cnt >= 3u &&
+                (ib1[idx + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0u) {
+                saw_disable_all_before_bin = true;
+            }
+            if (idx > last_bin_data5_idx) {
+                if (opc == CP_SET_VISIBILITY_OVERRIDE && cnt >= 1u) epilogue_vis_override = ib1[idx + 1u];
+                if (opc == CP_SET_MODE && cnt >= 1u) epilogue_set_mode = ib1[idx + 1u];
+                if (opc == CP_SKIP_IB2_ENABLE_GLOBAL && cnt >= 1u) epilogue_skip_glob = ib1[idx + 1u];
+                if (opc == CP_SKIP_IB2_ENABLE_LOCAL && cnt >= 1u) epilogue_skip_loc = ib1[idx + 1u];
+                if (opc == CP_SET_MARKER && cnt >= 1u) epilogue_marker = ib1[idx + 1u] & 0xFu;
+            }
+        } else if ((w >> 28) == 4u) {
+            const uint32_t cnt = w & 0x7Fu;
+            const uint32_t base = (w >> 8) & 0x3FFFFu;
+            for (uint32_t k = 0; k < cnt && idx + 1u + k < ib1.size(); ++k) {
+                const uint32_t reg = base + k;
+                const uint32_t val = ib1[idx + 1u + k];
+                if (idx < bin_start_idx) {
+                    if (reg == kRegVpcSoOverrideA8xx && (val & 1u) != 0u) saw_vpc_so_disable_before_bin = true;
+                    if (reg == kRegSpPsCfg && val == 0u) saw_ps_cfg_off_before_bin = true;
+                    if (reg == kRegSpPsConstCfg && val == 0u) saw_ps_const_off_before_bin = true;
+                    if (reg == kRegSpPsCntl0 && val == 0u) saw_ps_cntl0_zero_before_bin = true;
+                }
+                if (idx > last_bin_data5_idx && reg == kRegVpcSoOverrideA8xx) {
+                    epilogue_vpc_so = val;
+                }
+            }
+        }
+    }
+    // Check CACHE_CLEAN -> CP_WAIT_MEM_WRITES -> CP_WAIT_FOR_IDLE -> CP_WAIT_FOR_ME right after VSC_BINNING_END.
+    if (bin_end_idx != SIZE_MAX) {
+        std::vector<uint32_t> tail_ib1(ib1.begin() + static_cast<ptrdiff_t>(bin_end_idx), ib1.end());
+        const std::vector<Op> ops = decode_pkt7(tail_ib1);
+        for (size_t i = 0; i + 3u < ops.size(); ++i) {
+            if (ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == CACHE_CLEAN &&
+                ops[i + 1u].opcode == CP_WAIT_MEM_WRITES && ops[i + 2u].opcode == CP_WAIT_FOR_IDLE &&
+                ops[i + 3u].opcode == CP_WAIT_FOR_ME) {
+                saw_cache_clean_wmw_after_bin_end = true;
+                break;
+            }
+        }
+    }
+    CHECK(saw_disable_all_before_bin && saw_vpc_so_disable_before_bin && saw_ps_cfg_off_before_bin &&
+              saw_ps_const_off_before_bin && saw_ps_cntl0_zero_before_bin,
+          "A830 VSC binning begin missing state isolation (ds=%d so=%d ps_cfg=%d ps_const=%d ps_cntl0=%d)",
+          saw_disable_all_before_bin, saw_vpc_so_disable_before_bin, saw_ps_cfg_off_before_bin,
+          saw_ps_const_off_before_bin, saw_ps_cntl0_zero_before_bin);
+    CHECK(saw_cache_clean_wmw_after_bin_end,
+          "A830 VSC binning end missing CACHE_CLEAN -> CP_WAIT_MEM_WRITES -> WFI -> WAIT_FOR_ME");
+    CHECK(epilogue_vis_override == 1u && epilogue_set_mode == 0u && epilogue_skip_glob == 0u &&
+              epilogue_skip_loc == 0u && (epilogue_vpc_so & 1u) == 1u &&
+              epilogue_marker == static_cast<uint32_t>(RM6_DIRECT_RENDER),
+          "A830 VSC pass epilogue mismatch (vis=%u mode=%u sg=%u sl=%u so=0x%x marker=%u)", epilogue_vis_override,
+          epilogue_set_mode, epilogue_skip_glob, epilogue_skip_loc, epilogue_vpc_so, epilogue_marker);
+
+    // 2. Inspect IB2: patch 0 is binning_body_batch (no Group-0 rendering SDS, FS disabled),
+    //    patch 1 is rendering body_batch (binds Group-0 rendering SDS).
+    CHECK(patches.size() >= 2u, "A830 VSC expected >=2 IB2 patches (binning + tiles), got %zu", patches.size());
+    if (patches.size() >= 2u) {
+        auto slice_ib2 = [&](const NmPm4Ib2Patch &pt) {
+            return std::vector<uint32_t>(ib2.begin() + pt.ib2_word_offset,
+                                         ib2.begin() + pt.ib2_word_offset + pt.ib2_word_count);
+        };
+        const std::vector<uint32_t> bin_ib2 = slice_ib2(patches[0]);
+        const std::vector<uint32_t> ren_ib2 = slice_ib2(patches[1]);
+        unsigned bin_sds_binds = 0u, bin_draws = 0u, ren_sds_binds = 0u, ren_draws = 0u;
+        for (size_t i = 0; i < bin_ib2.size();) {
+            const uint32_t w = bin_ib2[i];
+            if ((w >> 28) == 7u) {
+                const uint32_t cnt = w & 0x7FFFu;
+                const uint32_t opc = (w >> 16) & 0x7Fu;
+                if (opc == CP_SET_DRAW_STATE && cnt >= 3u &&
+                    (bin_ib2[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    ++bin_sds_binds;
+                }
+                if (is_draw_op(opc)) ++bin_draws;
+                i += 1u + cnt;
+            } else if ((w >> 28) == 4u) {
+                i += 1u + (w & 0x7Fu);
+            } else {
+                i += 1u;
+            }
+        }
+        bool bin_ps_enabled = false;
+        for (const auto &[reg, val] : reg_writes(bin_ib2)) {
+            if (reg == kRegSpPsCfg && (val & A6XX_SP_PS_CONFIG_ENABLED) != 0u) bin_ps_enabled = true;
+            if (reg == kRegSpPsConstCfg && (val & A6XX_SP_PS_CONST_CONFIG_ENABLED) != 0u) bin_ps_enabled = true;
+            if (reg == kRegSpPsCntl0 && val != 0u) bin_ps_enabled = true;
+        }
+        for (size_t i = 0; i < ren_ib2.size();) {
+            const uint32_t w = ren_ib2[i];
+            if ((w >> 28) == 7u) {
+                const uint32_t cnt = w & 0x7FFFu;
+                const uint32_t opc = (w >> 16) & 0x7Fu;
+                if (opc == CP_SET_DRAW_STATE && cnt >= 3u &&
+                    (ren_ib2[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    ++ren_sds_binds;
+                }
+                if (is_draw_op(opc)) ++ren_draws;
+                i += 1u + cnt;
+            } else if ((w >> 28) == 4u) {
+                i += 1u + (w & 0x7Fu);
+            } else {
+                i += 1u;
+            }
+        }
+        CHECK(bin_sds_binds == 0u && !bin_ps_enabled && bin_draws == 4u,
+              "A830 VSC binning IB2 violated isolation (sds_binds=%u ps_enabled=%d draws=%u)", bin_sds_binds,
+              bin_ps_enabled, bin_draws);
+        CHECK(ren_sds_binds >= 1u && ren_draws == 4u,
+              "A830 VSC rendering IB2 missing SDS or draws (sds_binds=%u draws=%u)", ren_sds_binds, ren_draws);
+    }
+    std::printf("PASS: A830 Gen8 HW VSC binning isolation, CACHE_CLEAN+WAIT_MEM_WRITES, and epilogue restore\n");
+}
+
+void test_gen8_bindless_invalidation() {
+    constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
+    constexpr uint32_t kRegSpUpdateCntlA8xx = 0xab1fu;
+    constexpr uint32_t kRegSpGfxBindlessInv = 0xab08u;
+    constexpr uint32_t kRegSpCsBindlessInv = 0xa9c0u;
+    constexpr uint64_t kBl0Va = 0x000000011B000000ULL;
+    constexpr uint64_t kBl1Va = 0x000000011B010000ULL;
+    constexpr uint64_t kBl2Va = 0x000000011B020000ULL;
+    constexpr uint64_t kCsVa = 0x0000000118300000ULL;
+
+    // 1. Graphics bindless invalidation across 2 draws with slot updates.
+    {
+        Pipe p = blend_pipe();
+        const uint32_t w = 256u, h = 256u, stride = w * 4u;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(stride) * h, NM_FMT_BGRA8_UNORM, w, h, stride),
+            make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
+            make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
+            make_res(4, NM_RES_BUFFER, kBl0Va, 4096),
+            make_res(5, NM_RES_BUFFER, kBl1Va, 4096),
+            make_res(6, NM_RES_BUFFER, kBl2Va, 4096),
+        };
+        std::vector<uint8_t> payload;
+        auto push = [&](const void *v, size_t n) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(payload.size());
+            payload.resize(off + n);
+            std::memcpy(payload.data() + off, v, n);
+            return off;
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.colors[0].sample_count = 1;
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.colors[0].va = kColorVa;
+        rp.colors[0].size_bytes = static_cast<uint64_t>(stride) * h;
+        rp.colors[0].width = w;
+        rp.colors[0].height = h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(stride) * h;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        const uint32_t rp_off = push(&rp, sizeof(rp));
+        const uint32_t pipe_off = push(&p.pl, sizeof(p.pl));
+        push(&p.mrt, sizeof(p.mrt));
+        push(&p.link, sizeof(p.link));
+        push(&p.ext2, sizeof(p.ext2));
+        const uint32_t pipe_bytes = static_cast<uint32_t>(payload.size()) - pipe_off;
+
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BEGIN_PASS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 0;
+            c.resource_count = 1;
+            c.payload_offset = rp_off;
+            c.payload_bytes = sizeof(rp);
+            c.inline_args[0] = 1;
+            c.inline_args[1] = 1;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 1;
+            c.resource_count = 2;
+            c.payload_offset = pipe_off;
+            c.payload_bytes = pipe_bytes;
+            const uint32_t ci = static_cast<uint32_t>(cmds.size());
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{ci, 1, 0, kVsVa, 4, 0});
+            rels.push_back(NmRelocEntry{ci, 2, 0, kFsVa, 4, 0});
+        }
+        auto add_bl = [&](uint32_t slot, uint64_t va, uint32_t res_idx) {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_GRAPHICS_BINDLESS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = res_idx;
+            c.resource_count = 1;
+            c.inline_args[0] = slot;
+            c.inline_args[1] = va;
+            const uint32_t ci = static_cast<uint32_t>(cmds.size());
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{ci, res_idx, 0, va, 1, 0});
+        };
+        auto add_draw = [&]() {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
+            c.inline_args[1] = 0ULL | (4ULL << 32);
+            c.inline_args[2] = 1ULL;
+            cmds.push_back(c);
+        };
+        add_bl(0u, kBl0Va, 3u);
+        add_bl(1u, kBl1Va, 4u);
+        add_draw();
+        add_bl(1u, kBl2Va, 5u);
+        add_draw();
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_END_PASS;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.pass_id = 1;
+            c.inline_args[0] = 1;
+            cmds.push_back(c);
+        }
+
+        const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, payload);
+        NmPm4EmitConfig cfg = live_cfg(kA830);
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &res);
+        CHECK(st == NM_EMIT_OK && res.word_count > 0u, "Gen8 gfx bindless emit failed rc=%d [%s]",
+              static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
+        std::vector<uint32_t> all_words(res.words, res.words + res.word_count);
+        if (res.ib2_words && res.ib2_word_count > 0u) {
+            all_words.insert(all_words.end(), res.ib2_words, res.ib2_words + res.ib2_word_count);
+        }
+        nm_pm4_a8xx_release_borrowed();
+
+        unsigned gfx_inv_ones = 0u, cs_inv_ones = 0u, zero_sp_upd = 0u;
+        for (const auto &[reg, val] : reg_writes(all_words)) {
+            if (reg == kRegSpGfxBindlessInv && val == 1u) ++gfx_inv_ones;
+            if (reg == kRegSpCsBindlessInv && val == 1u) ++cs_inv_ones;
+            if (reg == kRegSpUpdateCntlA8xx && val == 0u) ++zero_sp_upd;
+        }
+        CHECK(gfx_inv_ones >= 3u && cs_inv_ones >= 1u && zero_sp_upd == 0u,
+              "Gen8 gfx bindless invalidation mismatch (gfx_inv=%u cs_inv=%u zero_sp_upd=%u)",
+              gfx_inv_ones, cs_inv_ones, zero_sp_upd);
+    }
+
+    // 2. Compute bindless invalidation on NM_CMD_DISPATCH_COMPUTE.
+    {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, kCsVa, 4096),
+            make_res(2, NM_RES_BUFFER, kBl0Va, 4096),
+        };
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            c.resource_start = 0;
+            c.resource_count = 1;
+            c.inline_args[0] = kCsVa;
+            c.inline_args[1] = 8;
+            c.inline_args[2] = 8;
+            c.inline_args[3] = 0;
+            c.inline_args[4] = 2;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{0, 0, 0, kCsVa, 4, 0});
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DISPATCH_COMPUTE;
+            c.resource_start = 1;
+            c.resource_count = 1;
+            c.inline_args[0] = 1ULL | (1ULL << 32);
+            c.inline_args[1] = 1ULL;
+            c.inline_args[2] = 1ULL | (1ULL << 32);
+            c.inline_args[3] = 1ULL;
+            c.inline_args[4] = kBl0Va;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{1, 1, 0, kBl0Va, 1, 0});
+        }
+        const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
+        NmPm4EmitConfig cfg = live_cfg(kA830);
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &res);
+        CHECK(st == NM_EMIT_OK && res.word_count > 0u, "Gen8 cs bindless emit failed rc=%d [%s]",
+              static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
+        std::vector<uint32_t> ib1(res.words, res.words + res.word_count);
+        nm_pm4_a8xx_release_borrowed();
+
+        unsigned cs_inv_ones = 0u, zero_sp_upd = 0u;
+        for (const auto &[reg, val] : reg_writes(ib1)) {
+            if (reg == kRegSpCsBindlessInv && val == 1u) ++cs_inv_ones;
+            if (reg == kRegSpUpdateCntlA8xx && val == 0u) ++zero_sp_upd;
+        }
+        CHECK(cs_inv_ones >= 2u && zero_sp_upd == 0u,
+              "Gen8 cs bindless invalidation mismatch (cs_inv=%u zero_sp_upd=%u)", cs_inv_ones, zero_sp_upd);
+    }
+    std::printf("PASS: Gen8 SP_GFX_BINDLESS_INVALIDATE (0xab08) and SP_CS_BINDLESS_INVALIDATE (0xa9c0)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     static const char *const kModes[] = {"on",       "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on", "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
-                                         "first-off", "first-2"};
+                                         "first-off", "first-2",     "vsc-on"};
     bool known = false;
     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
     if (argc < 2 || argc > 3 || !known) {
         std::fprintf(stderr,
                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
-                     "fbd-all|fbd-spm|first-off|first-2 [batch-dir]\n",
+                     "fbd-all|fbd-spm|first-off|first-2|vsc-on [batch-dir]\n",
                      argv[0]);
         return 2;
+    }
+    const bool vsc_on = std::strcmp(argv[1], "vsc-on") == 0;
+    if (vsc_on) {
+        test_a830_vsc_binning_correctness(true);
+        test_gen8_bindless_invalidation();
+        if (g_fail) {
+            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+            return 1;
+        }
+        return 0;
     }
     // iceland NMPERF (0041). first-off: the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0 (every other test
     // as "on", the stream before 0041); first-2: only NATIVE_METAL_A840_SYSMEM_FIRST=2 (the pass-mode table and the
@@ -1362,6 +2229,11 @@ int main(int argc, char **argv) {
     test_pass_mode_rules(on, comp_off, sf_mode, argc == 3 ? argv[2] : nullptr);
     test_sysmem_first(sf_mode);
     test_fast_sync(fsync);
+    test_stencil_state();
+    test_packed_msaa_clear();
+    test_msaa_depth_stencil_resolve();
+    test_a830_vsc_binning_correctness(false);
+    test_gen8_bindless_invalidation();
     test_lrz((on || comp_off) && !lrz_off);
     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
     test_gmem_scissor_clip((on || comp_off) && !clip_off);
@@ -1371,6 +2243,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
         return 1;
     }
+    std::printf("PASS: Gen8 stencil state on both routes and A830 packed 2x/4x depth/stencil clears\n");
     std::printf("PASS: A840 framebuffer-fetch drain %s: %s%s\n", argv[1],
                 fbd_mode == 0u   ? "no draw is drained (NATIVE_METAL_FB_FETCH_DRAIN=0, the stream before 0038)"
                 : fbd_mode == 2u ? "every draw of an A840 sysmem pass with a reading pipeline is drained"

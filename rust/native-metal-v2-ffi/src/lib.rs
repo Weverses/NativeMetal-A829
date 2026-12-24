@@ -650,6 +650,8 @@ struct DeviceInner {
     prepare_scratch: metal_plan::PrepareScratch,
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
+    clean_roots_seen_scratch: metal_plan::FxHashSet<u64>,
+    import_seed_map_scratch: metal_plan::FxHashMap<u64, Option<u32>>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
@@ -1078,6 +1080,17 @@ pub struct NmV2Device {
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     lrz_tracker: Mutex<NmPm4LrzTracker>,
+    /// True when backend uses single-slot ordinary client admission (`!is_ws_process` on A830).
+    single_slot_active: AtomicBool,
+    /// True when the active kernel submit path consumes per-commit IOSurface seeds / scoped
+    /// import lists (`SubmitManifest` or `SubmitScoped`). Cached atomically for 0-lock ObjC checks.
+    needs_iosurface_seeds_cached: AtomicBool,
+    /// Serializes single-slot unlocked `WAIT_FENCE` + Phase 3 submit so multiple app queues
+    /// submit in FIFO order without holding `inner` across kernel GPU waits.
+    /// Strict lock hierarchy: `single_slot_submit_lock` -> `inner` -> leaf locks.
+    single_slot_submit_lock: Mutex<()>,
+    #[cfg(any(test, feature = "host-mock"))]
+    slot_wait_hook: Mutex<Option<Arc<dyn Fn(u64, u64) -> Result<(), i32> + Send + Sync>>>,
     inner: Mutex<DeviceInner>,
 }
 
@@ -1178,6 +1191,122 @@ impl NmV2Device {
             }
         }
     }
+
+    /// Wave E-1 (Item 7): Acquire `self.inner` for Phase 3 submission after waiting for any
+    /// pending `single_slot` fence OUTSIDE `self.inner.lock()` so concurrent threads allocating
+    /// BOs, importing IOSurfaces, or writing UBOs are never blocked for a full GPU frame.
+    fn wait_single_slot_unlocked_and_lock(
+        &self,
+        timeout_ns: u64,
+    ) -> Result<std::sync::MutexGuard<'_, DeviceInner>, i32> {
+        loop {
+            let mut g = self.inner.lock().map_err(|_| NM_V2_ERR_FAULT)?;
+            let Some(prev) = g.backend.pending_slot_fence() else {
+                return Ok(g);
+            };
+            if self.retired_fence.load(Ordering::Acquire) >= prev.value
+                || g.last_completed_fence >= prev.value
+            {
+                g.backend.clear_slot_fence_if_reached(prev);
+                return Ok(g);
+            }
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            {
+                if prev.value <= u32::MAX as u64 {
+                    if let Some(sp_ptr) = self.status_page_ptr {
+                        if let Some((flags, submitted, global_retired, _)) =
+                            XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+                        {
+                            let f32v = prev.value as u32;
+                            if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+                                && (submitted.wrapping_sub(f32v) as i32) >= 0
+                                && (global_retired.wrapping_sub(f32v) as i32) >= 0
+                            {
+                                let retire_to = u64::from(global_retired)
+                                    .min(g.last_submitted_fence)
+                                    .max(prev.value);
+                                let rf = NmFenceToken::new(
+                                    prev.backend_kind,
+                                    prev.ctx_id,
+                                    prev.generation,
+                                    retire_to,
+                                );
+                                g.retire_completed_fences_up_to(retire_to, rf);
+                                g.last_completed_fence = g.last_completed_fence.max(retire_to);
+                                g.backend.clear_slot_fence_if_reached(rf);
+                                self.retired_fence
+                                    .store(g.last_completed_fence, Ordering::Release);
+                                return Ok(g);
+                            }
+                        }
+                    }
+                }
+                if let Some((connect, selector)) = self.wait_fence_handle {
+                    // Release `self.inner` BEFORE sleeping in kernel `WAIT_FENCE`!
+                    drop(g);
+                    match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+                        connect,
+                        selector,
+                        prev.value,
+                        timeout_ns,
+                    ) {
+                        Ok(()) => {
+                            let mut g2 = self.inner.lock().map_err(|_| NM_V2_ERR_FAULT)?;
+                            g2.retire_completed_fences_up_to(prev.value, prev);
+                            g2.last_completed_fence = g2.last_completed_fence.max(prev.value);
+                            g2.backend.clear_slot_fence_if_reached(prev);
+                            if g2.backend.poll_status().is_ok() {
+                                self.retired_fence
+                                    .store(g2.last_completed_fence, Ordering::Release);
+                            } else {
+                                g2.sync_registry_generation();
+                                self.retired_fence.store(0, Ordering::Release);
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            if let Ok(mut g2) = self.inner.lock() {
+                                g2.last_error = format!("single_slot unlocked wait failed: {:?}", e);
+                            }
+                            return Err(NM_V2_ERR_BACKEND);
+                        }
+                    }
+                }
+                return Ok(g);
+            }
+            #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+            {
+                let hook = self.slot_wait_hook.lock().ok().and_then(|h| h.clone());
+                if let Some(h) = hook {
+                    drop(g);
+                    match h(prev.value, timeout_ns) {
+                        Ok(()) => {
+                            let mut g2 = self.inner.lock().map_err(|_| NM_V2_ERR_FAULT)?;
+                            g2.retire_completed_fences_up_to(prev.value, prev);
+                            g2.last_completed_fence = g2.last_completed_fence.max(prev.value);
+                            g2.backend.clear_slot_fence_if_reached(prev);
+                            if g2.backend.poll_status().is_ok() {
+                                self.retired_fence
+                                    .store(g2.last_completed_fence, Ordering::Release);
+                            } else {
+                                g2.sync_registry_generation();
+                                self.retired_fence.store(0, Ordering::Release);
+                            }
+                            continue;
+                        }
+                        Err(rc) => {
+                            if let Ok(mut g2) = self.inner.lock() {
+                                g2.last_error =
+                                    format!("single_slot unlocked wait hook failed: {rc}");
+                            }
+                            return Err(rc);
+                        }
+                    }
+                }
+                return Ok(g);
+            }
+        }
+    }
 }
 
 pub struct NmV2CommandBatch {
@@ -1223,6 +1352,10 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
     let retired_fence = Arc::new(AtomicU64::new(0));
+    let single_slot_active = AtomicBool::new(backend.is_single_slot());
+    let needs_iosurface_seeds_cached = AtomicBool::new(
+        backend.needs_iosurface_seeds() || force_iosurface_seeds(),
+    );
     let dev = Box::new(NmV2Device {
         color: backend_xnu_adreno::a830_color_policy(chip_id, info.ubwc_version),
         device_id,
@@ -1241,6 +1374,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         batch_pools: Arc::clone(&batch_pools),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+        single_slot_active,
+        needs_iosurface_seeds_cached,
+        single_slot_submit_lock: Mutex::new(()),
+        #[cfg(any(test, feature = "host-mock"))]
+        slot_wait_hook: Mutex::new(None),
         inner: Mutex::new(DeviceInner {
             backend,
             registry,
@@ -1275,6 +1413,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             retired_fence,
             prepare_scratch: metal_plan::PrepareScratch::default(),
             clean_roots_scratch: Vec::with_capacity(32),
+            clean_roots_seen_scratch: metal_plan::FxHashSet::default(),
+            import_seed_map_scratch: metal_plan::FxHashMap::default(),
             scoped_imports_scratch: Vec::with_capacity(64),
             scoped_idx_scratch: metal_plan::FxHashMap::default(),
             lease_ancestors_scratch: Vec::with_capacity(128),
@@ -4270,6 +4410,31 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
     render_array_length: u32,
     visibility: *const NmV2VisibilityPassDesc,
 ) -> i32 {
+    nm_v2_batch_begin_render_pass_mrt_v2(
+        batch,
+        desc,
+        resolves_8,
+        resolve_mask,
+        separate_stencil,
+        core::ptr::null(),
+        core::ptr::null(),
+        render_array_length,
+        visibility,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_v2(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPassDesc,
+    resolves_8: *const NmV2RenderAttachmentDesc,
+    resolve_mask: u32,
+    separate_stencil: *const NmV2RenderAttachmentDesc,
+    resolve_depth: *const NmV2RenderAttachmentDesc,
+    resolve_stencil: *const NmV2RenderAttachmentDesc,
+    render_array_length: u32,
+    visibility: *const NmV2VisibilityPassDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -4368,6 +4533,36 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
         if active_colors == 0 && d.has_depth_stencil == 0 {
             return NM_V2_ERR_INVALID_ARG;
         }
+        let depth_res_tok = if !resolve_depth.is_null() {
+            let r = unsafe { *resolve_depth };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let stencil_res_tok = if !resolve_stencil.is_null() {
+            let r = unsafe { *resolve_stencil };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let depth_stencil_attachment = if d.has_depth_stencil != 0 {
             let ds = d.depth_stencil;
             if ds.token_id == 0 {
@@ -4376,15 +4571,16 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
             let Some(store_action) = map_store_action_strict(ds.store_action) else {
                 return NM_V2_ERR_UNSUPPORTED;
             };
-            if matches!(
+            let wants_resolve = matches!(
                 store_action,
                 StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
-            ) {
+            );
+            if wants_resolve && (samples <= 1 || (depth_res_tok.is_none() && stencil_res_tok.is_none())) {
                 return NM_V2_ERR_UNSUPPORTED;
             }
             Some(RenderPassAttachment {
                 texture: token_from_raw(ds.token_id, ds.token_generation, ds.token_kind, ds.token_flags),
-                resolve_texture: None,
+                resolve_texture: if wants_resolve { depth_res_tok } else { None },
                 load_action: map_load_action(ds.load_action),
                 store_action,
                 clear_value: ds.clear_value,
@@ -4403,19 +4599,56 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
             let Some(store_action) = map_store_action_strict(st.store_action) else {
                 return NM_V2_ERR_UNSUPPORTED;
             };
-            if matches!(
+            let st_wants_resolve = matches!(
                 store_action,
                 StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
-            ) {
+            );
+            if st_wants_resolve && (samples <= 1 || stencil_res_tok.is_none()) {
                 return NM_V2_ERR_UNSUPPORTED;
             }
             Some(RenderPassAttachment {
                 texture: token_from_raw(st.token_id, st.token_generation, st.token_kind, st.token_flags),
-                resolve_texture: None,
+                resolve_texture: if st_wants_resolve { stencil_res_tok } else { None },
                 load_action: map_load_action(st.load_action),
                 store_action,
                 clear_value: st.clear_value,
             })
+        } else {
+            None
+        };
+        let pass_stencil_resolve = if depth_stencil_attachment.is_some() {
+            use native_metal_schema::attachment_flags;
+            let has_explicit_stencil = (d.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0
+                || separate_stencil_attachment.is_some();
+            if has_explicit_stencil {
+                let s_store = if (d.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                    (d.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                        & attachment_flags::STENCIL_STORE_MASK
+                } else {
+                    separate_stencil_attachment.unwrap().store_action as u32
+                };
+                let s_wants_resolve = s_store == StoreAction::MultisampleResolve as u32
+                    || s_store == StoreAction::StoreAndMultisampleResolve as u32;
+                if s_wants_resolve {
+                    if samples <= 1 || stencil_res_tok.is_none() {
+                        return NM_V2_ERR_UNSUPPORTED;
+                    }
+                    stencil_res_tok
+                } else {
+                    None
+                }
+            } else {
+                let d_store = depth_stencil_attachment.unwrap().store_action;
+                let d_wants_resolve = matches!(
+                    d_store,
+                    StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+                );
+                if d_wants_resolve && samples > 1 {
+                    stencil_res_tok
+                } else {
+                    None
+                }
+            }
         } else {
             None
         };
@@ -4429,10 +4662,11 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
                     return NM_V2_ERR_INVALID_ARG;
                 }
             }
-            match p.begin_render_pass_from_parts_full(
+            match p.begin_render_pass_from_parts_v2(
                 &colors[..d.color_count as usize],
                 depth_stencil_attachment,
                 separate_stencil_attachment,
+                pass_stencil_resolve,
                 d.render_width,
                 d.render_height,
                 samples,
@@ -4456,10 +4690,11 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
                 Err(_) => NM_V2_ERR_PLAN,
             }
         } else {
-            match p.begin_render_pass_from_parts_full(
+            match p.begin_render_pass_from_parts_v2(
                 &colors[..d.color_count as usize],
                 depth_stencil_attachment,
                 separate_stencil_attachment,
+                pass_stencil_resolve,
                 d.render_width,
                 d.render_height,
                 samples,
@@ -4583,6 +4818,15 @@ pub extern "C" fn nm_v2_batch_set_depth_store_action(
     batch: *mut NmV2CommandBatch,
     store_action: u32,
 ) -> i32 {
+    nm_v2_batch_set_depth_store_action_ex(batch, store_action, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_store_action_ex(
+    batch: *mut NmV2CommandBatch,
+    store_action: u32,
+    resolve_desc: *const NmV2RenderAttachmentDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -4590,11 +4834,26 @@ pub extern "C" fn nm_v2_batch_set_depth_store_action(
         let Some(sa) = map_store_action_strict(store_action) else {
             return NM_V2_ERR_UNSUPPORTED;
         };
+        let resolve_tok = if !resolve_desc.is_null() {
+            let r = unsafe { &*resolve_desc };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_depth_store_action(sa) {
+        match p.set_depth_store_action_with_resolve(sa, resolve_tok) {
             Ok(()) => NM_V2_OK,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
@@ -4608,6 +4867,15 @@ pub extern "C" fn nm_v2_batch_set_stencil_store_action(
     batch: *mut NmV2CommandBatch,
     store_action: u32,
 ) -> i32 {
+    nm_v2_batch_set_stencil_store_action_ex(batch, store_action, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_stencil_store_action_ex(
+    batch: *mut NmV2CommandBatch,
+    store_action: u32,
+    resolve_desc: *const NmV2RenderAttachmentDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -4615,11 +4883,26 @@ pub extern "C" fn nm_v2_batch_set_stencil_store_action(
         let Some(sa) = map_store_action_strict(store_action) else {
             return NM_V2_ERR_UNSUPPORTED;
         };
+        let resolve_tok = if !resolve_desc.is_null() {
+            let r = unsafe { &*resolve_desc };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_stencil_store_action(sa) {
+        match p.set_stencil_store_action_with_resolve(sa, resolve_tok) {
             Ok(()) => NM_V2_OK,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
@@ -8112,6 +8395,9 @@ fn validate_and_slice_segments_with_ib2<'a>(
 ) -> Result<(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>), i32> {
     let mut slices = Vec::with_capacity(segs.len());
     let mut ib_index_to_slice: Vec<(u32, usize)> = Vec::with_capacity(segs.len());
+    let mut ib_index_sorted = true;
+    let mut prev_ib_index = 0u32;
+    let mut have_prev_ib = false;
     for s in segs {
         if s.word_count == 0 {
             continue;
@@ -8124,14 +8410,30 @@ fn validate_and_slice_segments_with_ib2<'a>(
         if end > all_words.len() {
             return Err(NM_V2_ERR_EMIT);
         }
+        if have_prev_ib && s.ib_index <= prev_ib_index {
+            ib_index_sorted = false;
+        }
+        prev_ib_index = s.ib_index;
+        have_prev_ib = true;
         let idx = slices.len();
         slices.push(&all_words[start..end]);
         ib_index_to_slice.push((s.ib_index, idx));
     }
     let mut per_seg_patches: Vec<Vec<Ib2Patch>> = vec![Vec::new(); slices.len()];
     for p in ib2_patches {
-        let Some(&(_, slice_idx)) = ib_index_to_slice.iter().find(|&&(ib_i, _)| ib_i == p.segment_index) else {
-            return Err(NM_V2_ERR_EMIT);
+        let slice_idx = if ib_index_sorted {
+            let Ok(pos) = ib_index_to_slice.binary_search_by_key(&p.segment_index, |&(ib_i, _)| ib_i)
+            else {
+                return Err(NM_V2_ERR_EMIT);
+            };
+            ib_index_to_slice[pos].1
+        } else {
+            let Some(&(_, idx)) =
+                ib_index_to_slice.iter().find(|&&(ib_i, _)| ib_i == p.segment_index)
+            else {
+                return Err(NM_V2_ERR_EMIT);
+            };
+            idx
         };
         let ib2_start = p.ib2_word_offset as usize;
         let ib2_len = p.ib2_word_count as usize;
@@ -8225,6 +8527,42 @@ fn empty_batch_elide_disabled() -> bool {
                     .as_deref(),
             )
         })
+    }
+}
+
+fn force_iosurface_seeds() -> bool {
+    #[cfg(test)]
+    return empty_batch_elide_disabled_from(
+        std::env::var("NATIVE_METAL_FORCE_IOSURFACE_SEEDS")
+            .ok()
+            .as_deref(),
+    );
+    #[cfg(not(test))]
+    {
+        static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FORCE.get_or_init(|| {
+            empty_batch_elide_disabled_from(
+                std::env::var("NATIVE_METAL_FORCE_IOSURFACE_SEEDS")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+}
+
+/// Returns 1 when the active kernel submit path consumes per-commit `IOSurfaceGetSeed()` entries
+/// (`SubmitManifest` or `SubmitScoped`), or 0 on stock Y900 `flags=5` (`a830-direct`) where
+/// ObjC can skip `_liveIoSurfaceRoots` scanning while preserving `MANAGED_NOCOPY` roots.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_needs_iosurface_seeds(dev: *mut NmV2Device) -> u32 {
+    if dev.is_null() {
+        return 0;
+    }
+    let d = unsafe { &*dev };
+    if d.needs_iosurface_seeds_cached.load(Ordering::Relaxed) {
+        1
+    } else {
+        0
     }
 }
 
@@ -8743,11 +9081,36 @@ fn batch_commit_impl(
         let seg_res = &borrowed_pm4.0;
 
         let emitted = r3_us(trace);
-        // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
-        let Ok(mut g) = d.inner.lock() else {
-            return NM_V2_ERR_FAULT;
+        // Phase 3 (locked): Drain any single-slot fence wait OUTSIDE `d.inner.lock()` first so
+        // concurrent app threads are never stalled during a 4-16 ms GPU wait, then take `d.inner`
+        // for cache maintenance, lease verification, kernel submit, and fence commit.
+        let _slot_submit_guard = if d.single_slot_active.load(Ordering::Acquire) {
+            match d.single_slot_submit_lock.lock() {
+                Ok(guard) => Some(guard),
+                Err(_) => return NM_V2_ERR_FAULT,
+            }
+        } else {
+            None
+        };
+        let mut g = match d.wait_single_slot_unlocked_and_lock(5_000_000_000) {
+            Ok(guard) => guard,
+            Err(rc) => return rc,
         };
         let locked = r3_us(trace);
+        // Wave E-3 hardening (Point 4): Phase 2 (and any unlocked `single_slot` wait) ran
+        // outside `d.inner.lock()`. If a GPU fault/reset bumped `address_space_generation`
+        // in the meantime, every GPU VA baked into `prepared` / `borrowed_pm4` belongs to
+        // the old address space — reject cleanly before cache maintenance or kernel submit.
+        g.sync_registry_generation();
+        let cur_as_gen = g.backend.address_space_generation();
+        if cur_as_gen != as_gen {
+            g.last_error = format!(
+                "address space generation changed across unlocked Phase 2/single_slot wait ({} -> {})",
+                as_gen, cur_as_gen
+            );
+            lrz_commit_pin.disarm_locked(&mut g);
+            return NM_V2_ERR_FAULT;
+        }
         d.drain_pending_destroys(&mut g);
         d.drain_pending_cpu_writes(&mut g);
 
@@ -8758,17 +9121,39 @@ fn batch_commit_impl(
         //     returns `Ok(())`, closing both Phase-2-error and two-queue interleaving races, and
         // (3) GPU writes via a view mark the root BO `GpuDirty` so CPU readbacks invalidate.
         g.managed_roots_phase3.clear();
-        for entry in import_seeds {
-            if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
-                g.managed_roots_phase3.insert(entry.token_id);
+        let need_seeds = g.backend.needs_iosurface_seeds() || force_iosurface_seeds();
+        let mut import_seed_map = core::mem::take(&mut g.import_seed_map_scratch);
+        import_seed_map.clear();
+        if !import_seeds.is_empty() {
+            if need_seeds {
+                import_seed_map.reserve(import_seeds.len().saturating_sub(import_seed_map.len()));
+            }
+            for entry in import_seeds {
+                if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
+                    g.managed_roots_phase3.insert(entry.token_id);
+                }
+                if need_seeds {
+                    match import_seed_map.entry(entry.token_id) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(Some(entry.seed));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if *e.get() != Some(entry.seed) {
+                                e.insert(None);
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut clean_roots = core::mem::take(&mut g.clean_roots_scratch);
         clean_roots.clear();
+        let mut clean_roots_seen = core::mem::take(&mut g.clean_roots_seen_scratch);
+        clean_roots_seen.clear();
         for action in &frozen.required_cache_actions {
             if let CacheAction::MakeGpuVisible(tok) = *action {
                 let root_tok = g.root_bo_token(tok);
-                if !clean_roots.iter().any(|(r, _)| r.id == root_tok.id) {
+                if clean_roots_seen.insert(root_tok.id) {
                     clean_roots.push((root_tok, None));
                 }
             }
@@ -8780,20 +9165,20 @@ fn batch_commit_impl(
             let is_managed_nocopy = !g.managed_roots_phase3.is_empty()
                 && g.managed_roots_phase3.contains(&root_tok.id);
             if is_managed_nocopy {
-                let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);
-                if let Some(d) = root_desc {
-                    let needs_clean = (d.visibility.capability_flags
-                        & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
-                        != 0
-                        || d.visibility.coherency_mode
-                            == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
-                    if needs_clean {
-                        let cur_gen = g.root_cpu_write_gen.get(&root_tok.id).copied().unwrap_or(0);
-                        let cleaned_gen = g.root_cleaned_cpu_gen.get(&root_tok.id).copied();
-                        if cleaned_gen != Some(cur_gen)
-                            && !clean_roots.iter().any(|(r, _)| r.id == root_tok.id)
-                        {
-                            clean_roots.push((root_tok, Some((cur_gen, d.gpu_addr.size_bytes))));
+                if !clean_roots_seen.contains(&root_tok.id) {
+                    let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);
+                    if let Some(d) = root_desc {
+                        let needs_clean = (d.visibility.capability_flags
+                            & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                            != 0
+                            || d.visibility.coherency_mode
+                                == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+                        if needs_clean {
+                            let cur_gen = g.root_cpu_write_gen.get(&root_tok.id).copied().unwrap_or(0);
+                            let cleaned_gen = g.root_cleaned_cpu_gen.get(&root_tok.id).copied();
+                            if cleaned_gen != Some(cur_gen) && clean_roots_seen.insert(root_tok.id) {
+                                clean_roots.push((root_tok, Some((cur_gen, d.gpu_addr.size_bytes))));
+                            }
                         }
                     }
                 }
@@ -8804,7 +9189,7 @@ fn batch_commit_impl(
                     .map(|d| g.cache.prepare_for_gpu(d, access));
                 match root_action {
                     Some(CacheAction::MakeGpuVisible(r)) => {
-                        if !clean_roots.iter().any(|(x, _)| x.id == r.id) {
+                        if clean_roots_seen.insert(r.id) {
                             clean_roots.push((r, None));
                             extra_clean_calls = extra_clean_calls.saturating_add(1);
                             extra_clean_bytes = extra_clean_bytes.saturating_add(
@@ -8912,7 +9297,15 @@ fn batch_commit_impl(
             clean_roots.clear();
             g.clean_roots_scratch = clean_roots;
         }
+        if clean_roots_seen.capacity() <= 1024 {
+            clean_roots_seen.clear();
+            g.clean_roots_seen_scratch = clean_roots_seen;
+        }
         if let Some((root_tok, e)) = clean_err {
+            if import_seed_map.capacity() <= 1024 {
+                import_seed_map.clear();
+                g.import_seed_map_scratch = import_seed_map;
+            }
             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
             return NM_V2_ERR_BACKEND;
         }
@@ -8951,29 +9344,21 @@ fn batch_commit_impl(
         let prepared_submit = match prepared_submit {
             Ok(p) => p,
             Err(e) => {
+                if import_seed_map.capacity() <= 1024 {
+                    import_seed_map.clear();
+                    g.import_seed_map_scratch = import_seed_map;
+                }
                 g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
                 return NM_V2_ERR_PLAN;
             }
         };
 
         // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
-        // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
-        // (absent from `import_seeds`) or conflicting duplicate seed conservatively gets `0`.
+        // combined with per-root-BO in-process CPU write generation via O(1) `import_seed_map`.
+        // Any non-IOSurface import (absent from `import_seeds`) or conflicting duplicate seed
+        // (`None`) conservatively gets `0`.
         let compute_cpu_tag = |root_id: u64, root_gens: &metal_plan::FxHashMap<u64, u32>| -> u64 {
-            if import_seeds.is_empty() {
-                return 0;
-            }
-            let mut matched_seed: Option<u32> = None;
-            for entry in import_seeds {
-                if entry.token_id == root_id {
-                    match matched_seed {
-                        None => matched_seed = Some(entry.seed),
-                        Some(prev) if prev == entry.seed => {}
-                        Some(_) => return 0,
-                    }
-                }
-            }
-            let Some(seed) = matched_seed else {
+            let Some(Some(seed)) = import_seed_map.get(&root_id).copied() else {
                 return 0;
             };
             let cpu_gen = root_gens.get(&root_id).copied().unwrap_or(0);
@@ -8982,46 +9367,53 @@ fn batch_commit_impl(
 
         // Collect deduplicated root BO leases (`ScopedImportAccess`) for kernel Method 19
         // `SubmitManifest` (`OPT-A1` + `P0-B1`) / A750 scoped-import maintenance.
+        // Wave E-2 Item 6: skip assembly completely when `!need_seeds` (stock Y900 Method 5).
         let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
         scoped_imports.clear();
-        if prepared_submit.leases().len() <= 16 {
-            for (tok, access) in prepared_submit.leases().iter() {
-                let root_tok = g.root_bo_token(tok);
-                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
-                if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
-                {
-                    existing.is_write |= is_write;
-                } else {
-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
-                    scoped_imports.push(ScopedImportAccess {
-                        token: root_tok,
-                        is_write,
-                        cpu_tag,
-                    });
+        if need_seeds {
+            if prepared_submit.leases().len() <= 16 {
+                for (tok, access) in prepared_submit.leases().iter() {
+                    let root_tok = g.root_bo_token(tok);
+                    let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                    if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
+                    {
+                        existing.is_write |= is_write;
+                    } else {
+                        let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                        scoped_imports.push(ScopedImportAccess {
+                            token: root_tok,
+                            is_write,
+                            cpu_tag,
+                        });
+                    }
                 }
-            }
-        } else {
-            let mut idx_by_id = core::mem::take(&mut g.scoped_idx_scratch);
-            idx_by_id.clear();
-            for (tok, access) in prepared_submit.leases().iter() {
-                let root_tok = g.root_bo_token(tok);
-                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
-                if let Some(&idx) = idx_by_id.get(&root_tok.id) {
-                    scoped_imports[idx].is_write |= is_write;
-                } else {
-                    idx_by_id.insert(root_tok.id, scoped_imports.len());
-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
-                    scoped_imports.push(ScopedImportAccess {
-                        token: root_tok,
-                        is_write,
-                        cpu_tag,
-                    });
-                }
-            }
-            if idx_by_id.capacity() <= 1024 {
+            } else {
+                let mut idx_by_id = core::mem::take(&mut g.scoped_idx_scratch);
                 idx_by_id.clear();
-                g.scoped_idx_scratch = idx_by_id;
+                for (tok, access) in prepared_submit.leases().iter() {
+                    let root_tok = g.root_bo_token(tok);
+                    let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                    if let Some(&idx) = idx_by_id.get(&root_tok.id) {
+                        scoped_imports[idx].is_write |= is_write;
+                    } else {
+                        idx_by_id.insert(root_tok.id, scoped_imports.len());
+                        let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                        scoped_imports.push(ScopedImportAccess {
+                            token: root_tok,
+                            is_write,
+                            cpu_tag,
+                        });
+                    }
+                }
+                if idx_by_id.capacity() <= 1024 {
+                    idx_by_id.clear();
+                    g.scoped_idx_scratch = idx_by_id;
+                }
             }
+        }
+        if import_seed_map.capacity() <= 1024 {
+            import_seed_map.clear();
+            g.import_seed_map_scratch = import_seed_map;
         }
 
         let ready = r3_us(trace);
@@ -9252,6 +9644,10 @@ fn batch_commit_impl(
         };
 
         let submitted = r3_us(trace);
+        d.needs_iosurface_seeds_cached.store(
+            g.backend.needs_iosurface_seeds() || force_iosurface_seeds(),
+            Ordering::Relaxed,
+        );
         if scoped_imports.capacity() <= 1024 {
             scoped_imports.clear();
             g.scoped_imports_scratch = scoped_imports;
@@ -14543,6 +14939,141 @@ mod tests {
             validate_and_slice_segments_with_ib2(&all_words, &segs, &ib2_words, &bad_oob),
             Err(NM_V2_ERR_EMIT)
         );
+        // Unsorted ib_index falls back cleanly to exact segment lookup.
+        let segs_unsorted = [segs[2], segs[0]];
+        let (uslices, ugrouped) =
+            validate_and_slice_segments_with_ib2(&all_words, &segs_unsorted, &ib2_words, &patches)
+                .unwrap();
+        assert_eq!(uslices.len(), 2);
+        assert_eq!(uslices[0], &[5, 6, 7, 8, 9, 10]);
+        assert_eq!(uslices[1], &[1, 2, 3, 4]);
+        assert_eq!(ugrouped[0][0].ib2_word_offset, 10);
+        assert_eq!(ugrouped[1][0].ib2_word_offset, 0);
+    }
+
+    #[test]
+    fn w4b_import_seed_map_handles_duplicates_conflicts_and_many_imports() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
+            | backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST_SEED
+            | backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let mut backings: Vec<Vec<u8>> = Vec::new();
+        let mut bufs: Vec<NmV2ResourceInfo> = Vec::new();
+        let mut seeds: Vec<NmV2ImportSeed> = Vec::new();
+        for i in 0..32u32 {
+            let mut backing = vec![0u8; 8192];
+            let host_addr = ((backing.as_mut_ptr() as usize + 4095) & !4095) as u64;
+            backings.push(backing);
+            let mut info = NmV2ResourceInfo::default();
+            let mut eff = 0u32;
+            assert_eq!(
+                nm_v2_resource_alloc_ex(
+                    dev,
+                    ResourceKind::Buffer as u16,
+                    4096,
+                    4096,
+                    PixelFormat::None as u16,
+                    ImageLayout::Linear as u16,
+                    0,
+                    0,
+                    0,
+                    host_addr,
+                    ACCESS_READ | ACCESS_WRITE,
+                    &mut eff,
+                    &mut info,
+                ),
+                NM_V2_OK
+            );
+            seeds.push(NmV2ImportSeed {
+                token_id: info.token_id,
+                seed: 100 + i,
+                reserved: 0,
+            });
+            bufs.push(info);
+        }
+        // Duplicate matching seed for bufs[0] stays valid.
+        seeds.push(NmV2ImportSeed {
+            token_id: bufs[0].token_id,
+            seed: 100,
+            reserved: 0,
+        });
+        // Conflicting duplicate seed for bufs[1] must force cpu_tag = 0.
+        seeds.push(NmV2ImportSeed {
+            token_id: bufs[1].token_id,
+            seed: 999,
+            reserved: 0,
+        });
+        // Third matching entry after conflict must keep cpu_tag = 0 (sticky).
+        seeds.push(NmV2ImportSeed {
+            token_id: bufs[1].token_id,
+            seed: 101,
+            reserved: 0,
+        });
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        for info in &bufs {
+            assert_eq!(
+                nm_v2_batch_use_resource(
+                    batch,
+                    info.token_id,
+                    info.token_generation,
+                    info.token_kind,
+                    info.token_flags,
+                    0,
+                ),
+                NM_V2_OK
+            );
+        }
+        // Emit one tiny copy so the batch produces a real PM4 submit (not empty-batch elided).
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch,
+                bufs[0].token_id,
+                bufs[0].token_generation,
+                bufs[0].token_kind,
+                bufs[0].token_flags,
+                0,
+                bufs[1].token_id,
+                bufs[1].token_generation,
+                bufs[1].token_kind,
+                bufs[1].token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(
+            nm_v2_batch_commit_with_seeds(
+                dev,
+                batch,
+                seeds.as_ptr(),
+                seeds.len() as u32,
+                &mut fence
+            ),
+            NM_V2_OK
+        );
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let last = &g.backend.transport().last_manifest_accesses;
+            assert_eq!(last.len(), bufs.len());
+            let mut tags: Vec<u64> = last.iter().map(|a| a.3).collect();
+            tags.sort_unstable();
+            let mut expected: Vec<u64> = (0..32u32)
+                .map(|i| if i == 1 { 0u64 } else { (1u64 << 63) | u64::from(100 + i) })
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(tags, expected);
+        }
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+        drop(backings);
     }
 
     #[test]
@@ -17099,5 +17630,662 @@ mod tests {
             nm_v2_device_destroy(dev);
         }
         assert_eq!(nm_v2_device_border_table(core::ptr::null_mut(), &mut NmV2ResourceInfo::default()), NM_V2_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn wave_e1_single_slot_wait_releases_device_inner_mutex() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+        unsafe {
+            let d = &*dev;
+            d.inner.lock().unwrap().backend.set_single_slot(true);
+            d.single_slot_active.store(true, Ordering::Release);
+        }
+
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf,
+            ),
+            NM_V2_OK
+        );
+
+        let buf_tok = (buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags);
+        let make_batch =
+            |d_ptr: *mut NmV2Device, tok: (u64, u32, u16, u16)| -> *mut NmV2CommandBatch {
+                let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+                assert_eq!(nm_v2_batch_create(d_ptr, &mut batch), NM_V2_OK);
+                assert_eq!(
+                    nm_v2_batch_use_resource(batch, tok.0, tok.1, tok.2, tok.3, 1),
+                    NM_V2_OK
+                );
+                assert_eq!(nm_v2_batch_fence_sync(batch, 1), NM_V2_OK);
+                batch
+            };
+
+        // 1. First submit succeeds immediately and populates `slot_fence = Some(1)`.
+        let b1 = make_batch(dev, buf_tok);
+        let mut f1 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b1, &mut f1), NM_V2_OK);
+        assert_eq!(f1, 1);
+        nm_v2_batch_destroy(b1);
+        unsafe {
+            assert_eq!(
+                (&*dev).inner.lock().unwrap().backend.pending_slot_fence().map(|f| f.value),
+                Some(1)
+            );
+        }
+
+        // 2. Install an unlocked wait hook that pauses Thread 1 inside `WAIT_FENCE` so we can
+        //    prove another thread can acquire `d.inner.lock()` and create/write/destroy BOs freely!
+        let (entered_tx, entered_rx) = mpsc::channel::<u64>();
+        let (release_tx, release_rx) = mpsc::channel::<Result<(), i32>>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = Some(Arc::new(move |fence, _timeout| {
+                entered_tx.lock().unwrap().send(fence).unwrap();
+                release_rx.lock().unwrap().recv().unwrap()
+            }));
+        }
+
+        let dev_addr = dev as usize;
+        let t1 = std::thread::spawn(move || {
+            let d_ptr = dev_addr as *mut NmV2Device;
+            let b2 = make_batch(d_ptr, buf_tok);
+            let mut f2 = 0u64;
+            let rc = nm_v2_batch_commit(d_ptr, b2, &mut f2);
+            nm_v2_batch_destroy(b2);
+            (rc, f2)
+        });
+
+        // Wait until Thread 1 is blocked inside the unlocked `single_slot` wait for fence 1.
+        let waited_fence = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 1 should enter unlocked single_slot wait");
+        assert_eq!(waited_fence, 1);
+
+        // Concurrent main-thread BO alloc + write + read + destroy MUST NOT block on Thread 1!
+        let mut other_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut other_buf,
+            ),
+            NM_V2_OK
+        );
+        assert!(!other_buf.cpu_ptr.is_null());
+        unsafe {
+            core::ptr::write_bytes(other_buf.cpu_ptr.cast::<u8>(), 0xABu8, 64);
+        }
+        assert_eq!(
+            nm_v2_resource_mark_cpu_written(
+                dev,
+                other_buf.token_id,
+                other_buf.token_generation,
+                other_buf.token_kind,
+                other_buf.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_prepare_cpu_read(
+                dev,
+                other_buf.token_id,
+                other_buf.token_generation,
+                other_buf.token_kind,
+                other_buf.token_flags,
+            ),
+            NM_V2_OK
+        );
+        let readback = unsafe { core::slice::from_raw_parts(other_buf.cpu_ptr.cast::<u8>(), 64) };
+        assert_eq!(readback, &[0xABu8; 64]);
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                other_buf.token_id,
+                other_buf.token_generation,
+                other_buf.token_kind,
+                other_buf.token_flags
+            ),
+            NM_V2_OK
+        );
+
+        // Release Thread 1's wait and verify batch 2 completes cleanly with fence 2.
+        release_tx.send(Ok(())).unwrap();
+        let (rc2, f2) = t1.join().unwrap();
+        assert_eq!(rc2, NM_V2_OK);
+        assert_eq!(f2, 2);
+        unsafe {
+            assert_eq!(
+                (&*dev).inner.lock().unwrap().backend.pending_slot_fence().map(|f| f.value),
+                Some(2)
+            );
+        }
+
+        // 3. Failure in unlocked wait must abort submission and keep `slot_fence = Some(2)`.
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = Some(Arc::new(|_fence, _timeout| {
+                Err(NM_V2_ERR_BACKEND)
+            }));
+        }
+        let b3 = make_batch(dev, buf_tok);
+        let mut f3 = 99u64;
+        assert_eq!(nm_v2_batch_commit(dev, b3, &mut f3), NM_V2_ERR_BACKEND);
+        nm_v2_batch_destroy(b3);
+        unsafe {
+            assert_eq!(
+                (&*dev).inner.lock().unwrap().backend.pending_slot_fence().map(|f| f.value),
+                Some(2)
+            );
+            *(&*dev).slot_wait_hook.lock().unwrap() = None;
+        }
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn wave_e3_single_slot_wait_rejects_stale_as_generation_and_recovers() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+        let as_gen_initial = unsafe {
+            let d = &*dev;
+            let mut g = d.inner.lock().unwrap();
+            g.backend.set_single_slot(true);
+            d.single_slot_active.store(true, Ordering::Release);
+            g.backend.address_space_generation()
+        };
+
+        let mut buf1 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf1,
+            ),
+            NM_V2_OK
+        );
+
+        let make_batch = |d_ptr: *mut NmV2Device, res: &NmV2ResourceInfo| -> *mut NmV2CommandBatch {
+            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(d_ptr, &mut batch), NM_V2_OK);
+            assert_eq!(
+                nm_v2_batch_use_resource(
+                    batch,
+                    res.token_id,
+                    res.token_generation,
+                    res.token_kind,
+                    res.token_flags,
+                    1,
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(nm_v2_batch_fence_sync(batch, 1), NM_V2_OK);
+            batch
+        };
+
+        // 1. First submit succeeds and populates `slot_fence = Some(1)`.
+        let b1 = make_batch(dev, &buf1);
+        let mut f1 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b1, &mut f1), NM_V2_OK);
+        assert_eq!(f1, 1);
+        nm_v2_batch_destroy(b1);
+
+        let submits_after_b1 = unsafe { (&*dev).inner.lock().unwrap().backend.transport().submitted_ib_count };
+        assert!(submits_after_b1 >= 1);
+
+        // 2. While batch 2 waits unlocked in `single_slot`, inject a GPU fault on the mock
+        //    transport so `poll_status()` bumps `address_space_generation` before Phase 3 resumes.
+        let dev_addr = dev as usize;
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = Some(Arc::new(move |_fence, _timeout| {
+                let d = &*(dev_addr as *const NmV2Device);
+                let mut g = d.inner.lock().unwrap();
+                g.backend.transport_mut().faults += 1;
+                Ok(())
+            }));
+        }
+
+        let b2 = make_batch(dev, &buf1);
+        let mut f2 = 777u64;
+        let rc2 = nm_v2_batch_commit(dev, b2, &mut f2);
+        nm_v2_batch_destroy(b2);
+        assert_eq!(
+            rc2, NM_V2_ERR_FAULT,
+            "stale Phase-2 batch must be rejected with NM_V2_ERR_FAULT after as_generation bump"
+        );
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = None;
+            let g = (&*dev).inner.lock().unwrap();
+            assert_eq!(
+                g.backend.address_space_generation(),
+                as_gen_initial + 1,
+                "GPU fault during unlocked single_slot wait must advance address_space_generation"
+            );
+            assert_eq!(
+                g.backend.transport().submitted_ib_count,
+                submits_after_b1,
+                "rejected stale batch must not submit any IB to the new address space"
+            );
+            assert!(
+                g.last_error.contains("address space generation changed"),
+                "unexpected last_error: {}",
+                g.last_error
+            );
+        }
+
+        // 3. Recovery: a newly allocated resource in the new address-space generation submits cleanly.
+        let mut buf2 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf2,
+            ),
+            NM_V2_OK
+        );
+        let b3 = make_batch(dev, &buf2);
+        let mut f3 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b3, &mut f3), NM_V2_OK);
+        assert!(f3 > f1);
+        nm_v2_batch_destroy(b3);
+        unsafe {
+            let g = (&*dev).inner.lock().unwrap();
+            assert!(
+                g.backend.transport().submitted_ib_count > submits_after_b1,
+                "fresh batch in new as_generation must submit normally"
+            );
+        }
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, buf2.token_id, buf2.token_generation, buf2.token_kind, buf2.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn wave_e2_needs_iosurface_seeds_preserves_managed_nocopy_clean() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        // Simulate a stock Y900 (`flags=5`, a830-direct) backend where neither SubmitManifest nor
+        // SubmitScoped is active, so `needs_iosurface_seeds()` is false.
+        unsafe {
+            let d = &*dev;
+            {
+                let mut g = d.inner.lock().unwrap();
+                g.backend.set_needs_iosurface_seeds_for_test(false);
+                assert!(!g.backend.needs_iosurface_seeds());
+            }
+            d.needs_iosurface_seeds_cached.store(false, Ordering::Relaxed);
+        }
+        assert_eq!(nm_v2_device_needs_iosurface_seeds(dev), 0);
+
+        // Allocate a host-imported buffer (HostImportExplicitMaint) and mark it CPU-written.
+        #[repr(align(4096))]
+        struct AlignedPage([u8; 4096]);
+        let mut backing = Box::new(AlignedPage([0x5Au8; 4096]));
+        unsafe { &*dev }.inner.lock().unwrap().backend.transport_mut().reject_rw_coherent_map = true;
+        let mut imp = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                backing.0.as_mut_ptr() as u64,
+                &mut imp,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(imp.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+        assert_eq!(
+            nm_v2_resource_mark_cpu_written(
+                dev,
+                imp.token_id,
+                imp.token_generation,
+                imp.token_kind,
+                imp.token_flags,
+            ),
+            NM_V2_OK
+        );
+
+        let mut dst = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut dst,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch,
+                imp.token_id,
+                imp.token_generation,
+                imp.token_kind,
+                imp.token_flags,
+                0,
+                dst.token_id,
+                dst.token_generation,
+                dst.token_kind,
+                dst.token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+
+        // Commit passing ONLY the MANAGED_NOCOPY tag (reserved=1) with needs_iosurface_seeds=0.
+        let managed_seed = NmV2ImportSeed {
+            token_id: imp.token_id,
+            seed: 1,
+            reserved: NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY,
+        };
+        let cleans_before = unsafe { (&*dev).inner.lock().unwrap().telemetry.cache_clean_calls };
+        let mut fence = 0u64;
+        assert_eq!(
+            nm_v2_batch_commit_with_seeds(dev, batch, &managed_seed, 1, &mut fence),
+            NM_V2_OK
+        );
+        nm_v2_batch_destroy(batch);
+        assert!(fence > 0);
+        unsafe {
+            let g = (&*dev).inner.lock().unwrap();
+            assert!(
+                g.telemetry.cache_clean_calls > cleans_before,
+                "MANAGED_NOCOPY root MUST still trigger make_gpu_visible when needs_iosurface_seeds=false"
+            );
+            assert!(
+                g.root_cleaned_cpu_gen.contains_key(&imp.token_id),
+                "MANAGED_NOCOPY root_cleaned_cpu_gen must advance even when IOSurface seeds are skipped"
+            );
+        }
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, imp.token_id, imp.token_generation, imp.token_kind, imp.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_wave_e5_msaa_depth_stencil_resolve_paths() {
+        let mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let alloc_tex = |fmt: PixelFormat, layout: ImageLayout, w: u32, h: u32, samples: u32| -> NmV2ResourceInfo {
+            let mut info = NmV2ResourceInfo::default();
+            let mut eff = 0u32;
+            let bytes = (w as u64) * (h as u64) * 16 * (samples as u64) + 65536;
+            assert_eq!(
+                nm_v2_resource_alloc_ex(
+                    dev,
+                    ResourceKind::Texture2D as u16,
+                    bytes,
+                    4096,
+                    fmt as u16,
+                    layout as u16,
+                    w,
+                    h,
+                    w * 4 * samples,
+                    0,
+                    ACCESS_READ | ACCESS_WRITE,
+                    &mut eff,
+                    &mut info,
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(nm_v2_resource_set_sample_count(dev, info.token_id, samples), NM_V2_OK);
+            info
+        };
+
+        let make_att = |r: &NmV2ResourceInfo, load: LoadAction, store: StoreAction| NmV2RenderAttachmentDesc {
+            token_id: r.token_id,
+            token_generation: r.token_generation,
+            token_kind: r.token_kind,
+            token_flags: r.token_flags,
+            load_action: load as u32,
+            store_action: store as u32,
+            clear_value: [0; 4],
+        };
+
+        let msaa_c = alloc_tex(PixelFormat::Bgra8Unorm, ImageLayout::Tiled6_3, 128, 128, 4);
+        let res_c = alloc_tex(PixelFormat::Bgra8Unorm, ImageLayout::Linear, 128, 128, 1);
+        let msaa_ds = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 128, 128, 4);
+        let res_ds = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 128, 128, 1);
+        let res_ds_lin = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Linear, 128, 128, 1);
+        let msaa_s8 = alloc_tex(PixelFormat::Stencil8, ImageLayout::Tiled6_3, 128, 128, 4);
+        let res_s8 = alloc_tex(PixelFormat::Stencil8, ImageLayout::Tiled6_3, 128, 128, 1);
+        let msaa_c_part = alloc_tex(PixelFormat::Bgra8Unorm, ImageLayout::Tiled6_3, 320, 160, 4);
+        let msaa_ds_part = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 320, 160, 4);
+        let res_ds_part = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 320, 160, 1);
+
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs,
+            ),
+            NM_V2_OK
+        );
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            sample_count: 4,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+
+        // 1. QQ/ANGLE path: 4x D32S8 with depth=DontCare, stencil=MultisampleResolve + color resolve.
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.render_width = 128;
+        rp.render_height = 128;
+        rp.sample_count = 4;
+        rp.color_count = 1;
+        rp.colors[0] = make_att(&msaa_c, LoadAction::Clear, StoreAction::MultisampleResolve);
+        rp.has_depth_stencil = 1;
+        rp.depth_stencil = make_att(&msaa_ds, LoadAction::Clear, StoreAction::DontCare);
+        rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::MultisampleResolve as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        let res_c_att = make_att(&res_c, LoadAction::DontCare, StoreAction::Store);
+        let res_ds_att = make_att(&res_ds, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp, &res_c_att, 1, core::ptr::null(), core::ptr::null(), &res_ds_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 2. Combined depth+stencil StoreAndMultisampleResolve via deferred _ex store actions.
+        let mut rp_def = rp;
+        rp_def.colors[0].store_action = StoreAction::DontCare as u32;
+        rp_def.depth_stencil.store_action = StoreAction::DontCare as u32;
+        rp_def.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::DontCare as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp_def, core::ptr::null(), 0, core::ptr::null(), core::ptr::null(), core::ptr::null(), 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_depth_store_action_ex(batch, StoreAction::StoreAndMultisampleResolve as u32, &res_ds_att),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_stencil_store_action_ex(batch, StoreAction::StoreAndMultisampleResolve as u32, &res_ds_att),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 3. Standalone Stencil8 4x MSAA resolve.
+        let mut rp_s8 = NmV2RenderPassDesc::default();
+        rp_s8.render_width = 128;
+        rp_s8.render_height = 128;
+        rp_s8.sample_count = 4;
+        rp_s8.color_count = 1;
+        rp_s8.colors[0] = make_att(&msaa_c, LoadAction::Clear, StoreAction::DontCare);
+        rp_s8.has_depth_stencil = 1;
+        rp_s8.depth_stencil = make_att(&msaa_s8, LoadAction::DontCare, StoreAction::DontCare);
+        rp_s8.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::MultisampleResolve as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        let res_s8_att = make_att(&res_s8, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp_s8, core::ptr::null(), 0, core::ptr::null(), core::ptr::null(), &res_s8_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 4. Unaligned partial-rect (300x150 into 320x160) 4x MSAA stencil resolve -> must succeed via SYSMEM fallback.
+        let mut rp_part = NmV2RenderPassDesc::default();
+        rp_part.render_width = 300;
+        rp_part.render_height = 150;
+        rp_part.sample_count = 4;
+        rp_part.color_count = 1;
+        rp_part.colors[0] = make_att(&msaa_c_part, LoadAction::Clear, StoreAction::DontCare);
+        rp_part.has_depth_stencil = 1;
+        rp_part.depth_stencil = make_att(&msaa_ds_part, LoadAction::Clear, StoreAction::DontCare);
+        rp_part.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::MultisampleResolve as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        let res_part_att = make_att(&res_ds_part, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp_part, core::ptr::null(), 0, core::ptr::null(), core::ptr::null(), &res_part_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 5. Negative: missing target on MultisampleResolve must fail at begin; linear DS resolve target must fail at commit.
+        assert_ne!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp, &res_c_att, 1, core::ptr::null(), core::ptr::null(), core::ptr::null(), 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+
+        let mut bad_batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut bad_batch), NM_V2_OK);
+        let res_lin_att = make_att(&res_ds_lin, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                bad_batch, &rp, &res_c_att, 1, core::ptr::null(), core::ptr::null(), &res_lin_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(bad_batch), NM_V2_OK);
+        let mut bad_fence = 0u64;
+        assert_ne!(nm_v2_batch_commit(dev, bad_batch, &mut bad_fence), NM_V2_OK);
+        nm_v2_batch_destroy(bad_batch);
+
+        for r in [fs, vs, res_ds_part, msaa_ds_part, msaa_c_part, res_s8, msaa_s8, res_ds_lin, res_ds, msaa_ds, res_c, msaa_c] {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags),
+                NM_V2_OK
+            );
+        }
+        nm_v2_device_destroy(dev);
     }
 }

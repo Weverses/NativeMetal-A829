@@ -604,8 +604,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         if direct {
-            let allowed = params_flags::HOST_IMPORT | params_flags::SUBMIT_MANIFEST | params_flags::STATUS_PAGE;
-            if params.flags & !allowed != 0 || params.flags & params_flags::SUBMIT_MANIFEST == 0 {
+            // Stock PianoA830 ABI v2 (Y900 Phase 1) advertises HOST_IMPORT (1) |
+            // NativeAdrenoParamsGpuPrivate (4 = MEMORY_PRESSURE bit) without SUBMIT_MANIFEST /
+            // STATUS_PAGE yet. Allow those flags and fall back cleanly to Method 5 SUBMIT +
+            // Method 6 WaitFence when SUBMIT_MANIFEST / STATUS_PAGE are absent.
+            let allowed = params_flags::HOST_IMPORT
+                | params_flags::MEMORY_PRESSURE
+                | params_flags::SUBMIT_MANIFEST
+                | params_flags::STATUS_PAGE;
+            if params.flags & !allowed != 0 {
                 return Err(XnuAdrenoError::AbiMismatch("expected PianoA830 native query flags"));
             }
         }
@@ -741,6 +748,28 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.status_page.is_some() && self.status_epoch_valid
     }
 
+    pub fn is_single_slot(&self) -> bool {
+        self.single_slot
+    }
+
+    #[doc(hidden)]
+    pub fn set_single_slot(&mut self, enabled: bool) {
+        self.single_slot = enabled;
+    }
+
+    pub fn pending_slot_fence(&self) -> Option<NmFenceToken> {
+        self.slot_fence
+    }
+
+    pub fn clear_slot_fence_if_reached(&mut self, completed_fence: NmFenceToken) {
+        if self
+            .slot_fence
+            .is_some_and(|f| f.is_reached_by(&completed_fence))
+        {
+            self.slot_fence = None;
+        }
+    }
+
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
     /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
     /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
@@ -825,6 +854,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn manifest_submit_active(&self) -> bool {
         self.manifest_submit_supported && (self.params.flags & params_flags::SUBMIT_MANIFEST) != 0
+    }
+
+    /// True when the active kernel submit path consumes per-commit IOSurface seeds /
+    /// scoped import access lists (`SubmitManifest` Method 19/21 or legacy `SubmitScoped`).
+    /// Stock Y900 `flags=5` (`a830-direct`) uses plain Method 5 `SUBMIT` so this is `false`,
+    /// letting callers skip `IOSurfaceGetSeed()` scanning and `scoped_imports` assembly while
+    /// preserving userspace `MANAGED_NOCOPY` cache maintenance.
+    pub fn needs_iosurface_seeds(&self) -> bool {
+        self.manifest_submit_active() || self.scoped_submit_supported
+    }
+
+    #[doc(hidden)]
+    pub fn set_needs_iosurface_seeds_for_test(&mut self, enabled: bool) {
+        self.manifest_submit_supported = enabled;
+        self.scoped_submit_supported = enabled;
     }
 
     /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
@@ -1030,11 +1074,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && Self::skip_wc_import_maint_enabled()
     }
 
+    #[inline]
+    fn memory_pressure_active(&self) -> bool {
+        // On PianoA830 (a830_direct), bit 2 (4) is NativeAdrenoParamsGpuPrivate, not MEMORY_PRESSURE.
+        !self.transport.a830_direct() && (self.params.flags & params_flags::MEMORY_PRESSURE) != 0
+    }
+
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
-        let pressure = (p.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let pressure = self.memory_pressure_active();
         if pressure {
             self.purge_ib_pool();
         }
@@ -1213,7 +1263,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 return false;
             }
         }
-        if (self.params.flags & params_flags::MEMORY_PRESSURE) != 0 {
+        if self.memory_pressure_active() {
             return false;
         }
         if self.iova_alloc.free_bytes() < PM4_RING_MIN_FREE_IOVA {
@@ -1633,7 +1683,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return;
         }
         self.retry_quarantined_ibs();
-        let pressure = (self.params.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let pressure = self.memory_pressure_active();
         let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
         while let Some(ib) = self.pending_ibs.pop_front() {
             let retired = ib.as_generation == self.address_space_generation
@@ -1883,6 +1933,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn set_priority(&mut self, foreground: u32, background: u32) -> Result<(), XnuAdrenoError> {
+        // On stock PianoA830 (Y900 Phase 1, without SUBMIT_MANIFEST), Method 17 is DisplayHold.
+        if self.transport.a830_direct() && (self.params.flags & params_flags::SUBMIT_MANIFEST) == 0 {
+            return Ok(());
+        }
         let req = NativeAdrenoAbiPriority {
             foreground,
             background,
@@ -3448,7 +3502,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             self.purge_pm4_ring(true);
         }
         let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
-        let pressure = (self.params.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let pressure = self.memory_pressure_active();
         while let Some(ib) = self.pending_ibs.pop_front() {
             if ib.as_generation < self.address_space_generation {
                 // Stale-generation IB from before a GPU fault/suspend: retire without pooling.
@@ -5130,6 +5184,44 @@ mod tests {
         assert_eq!(bk_ws.transport().last_mapped_writeback, Some(0));
         assert_eq!(bk_ws.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
         assert_eq!(bk_ws.transport().last_mapped_reserved, Some(map_flag::REQUIRE_UNCACHED));
+    }
+
+    #[cfg(feature = "a830-direct")]
+    #[test]
+    fn y900_stock_flags_5_direct_mode_uses_method5_and_skips_method17() {
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::y900_stock_a830(), 1).unwrap();
+        assert_eq!(backend.params.flags, 5);
+        assert!(!backend.manifest_submit_active());
+        assert!(!backend.status_page_active());
+        assert!(!backend.scoped_submit_supported);
+        assert!(!backend.needs_iosurface_seeds());
+        assert!(!backend.memory_pressure_active());
+        assert!(backend.single_slot);
+
+        // Method 17 is DisplayHold on stock Y900 PianoA830; set_priority must be a safe no-op.
+        backend.set_priority(0, 0).unwrap();
+        assert_eq!(backend.transport().last_priority, None);
+
+        // Submit via submit_ibs_with_manifest must cleanly fall back to legacy Method 5 SUBMIT.
+        let ib = [0x7010_0001u32, 0];
+        let f1 = backend
+            .submit_ibs_with_manifest(&[&ib], &[], None, 1_000_000)
+            .unwrap();
+        assert_eq!(f1.value, 1);
+        assert_eq!(backend.transport().manifest_submit_calls, 0);
+        assert_eq!(backend.transport().manifest_flex_attempts, 0);
+        assert_eq!(backend.transport().submitted_ib_count, 1);
+        assert_eq!(backend.slot_fence, Some(f1));
+
+        // Disallowed query flags in A830 direct mode (e.g. OWNED_COHERENT=2 or SEED=16) must fail.
+        for bad_flags in [2u32, 16, 24, 72] {
+            let mut bad_tr = MockXnuTransport::y900_stock_a830();
+            bad_tr.params_flags = bad_flags;
+            assert!(
+                XnuAdrenoBackend::new(bad_tr, 1).is_err(),
+                "flags={bad_flags} should be rejected in A830 direct mode"
+            );
+        }
     }
 }
 

@@ -247,12 +247,38 @@ fn direct_lifecycle() {
 }
 
 #[test]
+fn y900_stock_flags_5_legacy_submit_and_noop_priority() {
+    TRACE.replace(Trace {
+        flags: 5, // HOST_IMPORT (1) | NativeAdrenoParamsGpuPrivate (4)
+        ..Default::default()
+    });
+    let mut backend = XnuAdrenoBackend::new(IoKitAdrenoTransport::open(1).unwrap(), 1).unwrap();
+    assert!(!backend.scoped_submit_supported);
+    assert!(!backend.manifest_submit_active());
+    assert!(!backend.status_page_active());
+    assert!(!backend.memory_pressure_active());
+    // Stock Y900 ABI assigns Method 17 to DisplayHold; set_priority must be a safe no-op.
+    backend.set_priority(0, 0).unwrap();
+    let fence = backend
+        .submit_ibs_with_manifest(&[&[0x12345678]], &[], None, 0)
+        .unwrap();
+    assert_eq!(fence.value, 7);
+    drop(backend);
+    TRACE.with_borrow(|t| {
+        assert_eq!(t.calls.iter().filter(|&&sel| sel == 5).count(), 1);
+        assert!(!t.calls.contains(&17), "Method 17 (DisplayHold) must not be called");
+        assert!(!t.calls.contains(&19), "Method 19 must not be called without SUBMIT_MANIFEST");
+        assert!(t.closed && t.storage.is_empty() && !t.mapped);
+    });
+}
+
+#[test]
 fn reject_incompatible_before_queue() {
     for (flags, short, wrong_chip) in [
         (8, true, false),
         (8, false, true),
-        (0, false, false),
-        (12, false, false),
+        (2, false, false),
+        (16, false, false),
         (24, false, false),
         (72, false, false),
     ] {

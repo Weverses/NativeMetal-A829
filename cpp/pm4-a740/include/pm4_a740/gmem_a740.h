@@ -120,6 +120,16 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
                                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                                      NmA740GmemTilePlan *out_plan);
 
+/* Extended chip-aware variant also accepting optional 1x MSAA depth and stencil resolve targets. */
+NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ds(uint32_t chip_id,
+                                                     const NmRenderPassBeginPayload *rp,
+                                                     const NmRenderPassAttachmentDesc *resolve_colors,
+                                                     uint32_t resolve_mask,
+                                                     const NmRenderPassAttachmentDesc *sep_stencil,
+                                                     const NmRenderPassAttachmentDesc *resolve_depth,
+                                                     const NmRenderPassAttachmentDesc *resolve_stencil,
+                                                     NmA740GmemTilePlan *out_plan);
+
 /* Returns 1 if the GMEM store of a 1x colour attachment uses an exact-rect A2D CP_BLIT
  * (Mesa tu_attachment_store_unaligned + store_cp_blit) instead of BLIT_EVENT_STORE, whose
  * 16x4-aligned rect would either run past a linear surface without 16x4 padding or (for a

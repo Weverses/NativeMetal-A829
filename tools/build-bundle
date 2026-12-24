@@ -71,8 +71,9 @@ compiler_flags "$OUT/mesa" "$OUT/mesa-build" "$TAG"
 
 # ---- 4. Rust FFI staticlib for arm64e. ----
 echo "--- Rust FFI staticlib ---"
+RUST_NIGHTLY=${RUST_NIGHTLY:-nightly}
 (cd "$VENDOR" && \
-    MACOSX_DEPLOYMENT_TARGET=27.0 cargo +nightly build --locked --release --target "$RUST_TARGET" -p native-metal-v2-ffi --features a830-direct -Z build-std)
+    MACOSX_DEPLOYMENT_TARGET=27.0 cargo "+$RUST_NIGHTLY" build --locked --release --target "$RUST_TARGET" -p native-metal-v2-ffi --features a830-direct -Z build-std)
 RUST_LIB="$VENDOR/target/$RUST_TARGET/release/libnative_metal_v2_ffi.a"
 [ -s "$RUST_LIB" ] || { echo "FAIL missing $RUST_LIB"; exit 1; }
 
