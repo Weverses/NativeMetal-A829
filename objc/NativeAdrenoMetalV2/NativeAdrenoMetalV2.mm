@@ -34280,6 +34280,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_smallSliceOffset = sliceOff;
                 tex->_smallSliceAllocSize = allocBytes;
                 tex->_desc = [desc copy];
+                tex->_hwSampleCount = 1u;   // a small 2x / 4x target lowered to one sample gets here too
                 tex->_bytesPerRow = bpr;
                 tex->_bytesPerImage = (NSUInteger)sliceStride;
                 tex->_layerSizeBytes = 0u;

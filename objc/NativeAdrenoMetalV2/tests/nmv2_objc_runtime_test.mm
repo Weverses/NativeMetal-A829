@@ -3367,6 +3367,62 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
 // front end's own answer, called through nm_v2_host_test_memory_pressure (the host has no real pressure to wait for).
 // The idle pool is filled the way test_r7 does it: an unaligned upload into a tiled / UBWC texture and a sub-rect
 // copy each take a staging BO, which goes to the owned-BO pool when the command buffer has drained.
+// A linear texture of up to 64 KiB is cut out of a shared slab on a path of its own. A 2x or 4x colour target that is
+// lowered to one sample and too narrow for UBWC takes that path too and has to say so: a pass refuses attachments whose
+// sample counts differ, which cost Flutter and Skia applications every pass with such a target and a stencil.
+static void test_small_multisample_targets_lowered_to_one_sample(id<MTLDevice> dev) {
+    const char *origEnv = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    const std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
+    if (nmv2_mock_is_gen2()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");   // the default there
+    else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    struct Case { NSUInteger samples, side; MTLPixelFormat format; };
+    std::vector<Case> cases;
+    for (NSUInteger samples : {(NSUInteger)2, (NSUInteger)4}) {
+        for (NSUInteger side : {(NSUInteger)8, (NSUInteger)100, (NSUInteger)300}) {   // UBWC starts at 16 pixels
+            for (MTLPixelFormat format : {MTLPixelFormatRGBA8Unorm, MTLPixelFormatR8Unorm, MTLPixelFormatRGBA16Float}) {
+                cases.push_back(Case{samples, side, format});
+            }
+        }
+    }
+    for (const Case &c : cases) {
+        auto make = [&](MTLPixelFormat format, NSUInteger count) -> id<MTLTexture> {
+            MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
+            d.textureType = count > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+            d.pixelFormat = format;
+            d.width = c.side;
+            d.height = c.side;
+            d.sampleCount = count;
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+            assert(t != nil && t.sampleCount == count);
+            return t;
+        };
+        id<MTLTexture> color = make(c.format, c.samples);
+        id<MTLTexture> stencil = make(MTLPixelFormatStencil8, c.samples);
+        assert(nm_v2_host_test_texture_hw_sample_count(color) == 1u);
+        assert(nm_v2_host_test_texture_hw_sample_count(stencil) == 1u);
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = color;
+        rp.colorAttachments[0].resolveTexture = make(c.format, 1);
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rp.stencilAttachment.texture = stencil;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+    }
+    if (origEnv) setenv("NATIVE_METAL_SINGLE_SAMPLE", savedEnv.c_str(), 1);
+    else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    printf("PASS: small 2x / 4x targets lowered to one sample report it and share a pass\n");
+}
+
 static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
     const char *offEnv = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
     const bool trimOff = (offEnv != nullptr && offEnv[0] == '1');
@@ -5145,6 +5201,7 @@ int main() {
         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+        NMV2_RUN_TEST(test_small_multisample_targets_lowered_to_one_sample, dev);
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
