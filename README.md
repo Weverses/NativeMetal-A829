@@ -8,20 +8,21 @@ Turnip. Experimental. How it differs, how to build and how to try it, in English
 
 ## 实测
 
-同一台平板，macOS 27.3（26C5035r），[OPPO-Pad-Mini-macOS-Release](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) v0.5.2，2026-12-24：
+同一台平板，macOS 27.3（26C5035r），[OPPO-Pad-Mini-macOS-Release](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) v0.5.2，2026-12-25：
 
 | | 自带驱动（metal2vulkan + Turnip） | NativeMetal-A829 |
 |---|---|---|
-| Geekbench 7.1.2 Metal | 12（11 项里 8 项报着色器编译错误） | **9952**（11 项全部跑完） |
-| 全屏动画 | 124 帧 | 142 帧 |
+| Geekbench 7.1.2 Metal | 12（11 项里 8 项报着色器编译错误） | **13431**（11 项全部跑完） |
+| 全屏动画 | 124 帧 | 143 帧 |
 
 - 整个系统都在用它：桌面、系统设置、调度中心、Safari、地图、国际象棋、H.264 / HEVC 视频，画面正常，内核没有报错。
+- 2026-12-25 合入了上游的改动（见“来源”），12 月 24 日的第一版是 9952 分、142 帧。应用放在参数缓冲（argument buffer）里的纹理和缓冲，从这一版起才能用。
 - 新驱动的帧率要配合内核的启动参数 `ui-swap-boost=1`，见 [A829.md](A829.md#frame-rate)。不加的话显卡频率上不去，动画只有 55–58 帧。
 
 ## 还不行的地方
 
 - 抗锯齿（2x / 4x MSAA）默认只按一个采样画。
-- 没有 OpenCL、SIMD-group 矩阵乘法、PVRTC 纹理和 MTLBinaryArchive；动态航拍壁纸的视频格式不支持。
+- 没有 OpenCL、PVRTC 纹理和 MTLBinaryArchive；动态航拍壁纸的视频格式不支持。
 - 没测过：游戏、外接屏、睡眠唤醒、长时间使用，以及其他 Adreno 829 设备。
 - 平板的内核不会重启卡死的显卡。万一卡死，画面会冻结，要长按电源键重启。
 
@@ -37,7 +38,8 @@ tools/test-a829            # 在 Mac 上跑全部测试，不需要平板
 ## 来源
 
 基于 [deanu/NativeMetal-A830](https://github.com/deanu/NativeMetal-A830) `9cf9cce8`，它又来自
-[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)。完整的提交历史和作者都保留着，出处和许可证见 [A829.md](A829.md#source-and-licence)。
+[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)。2026-12-25 又合入了 [22p-Alex/NativeMetal-A830](https://github.com/22p-Alex/NativeMetal-A830)
+的 16 个提交，以及 UniXNU/NativeMetal `349bfcf` 的着色器编译器和它的 PR 87、88、108。完整的提交历史和作者都保留着，出处和许可证见 [A829.md](A829.md#source-and-licence)。
 下面是原项目的说明，写的是 Adreno 740；Adreno 830 的说明在 [A830.md](A830.md)。
 
 ---
