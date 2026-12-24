@@ -48,6 +48,34 @@ where
     None
 }
 
+/// `kIOReturnBusy`: how the iceland and OPD2515 kernels answer a submission their one ring has no room for
+/// (Opd2515GpuProbe.cpp `ringRoom`). Nothing was queued; the same call is to be made again.
+pub const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
+/// How long a submission may go on answering Busy before the caller sees the error. Work on the ring retires in
+/// milliseconds, so this is reached only when the GPU has stopped.
+pub const RING_FULL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Makes `call` and, for a submission (methods 5, 19 and 21) only, makes it again while the kernel answers Busy, with
+/// a pause that doubles from 50 us to 1 ms. Every other method and every other answer returns at once.
+pub fn call_while_ring_full<C, S>(abi_method: u32, limit: std::time::Duration, mut call: C, mut pause: S) -> i32
+where
+    C: FnMut() -> i32,
+    S: FnMut(std::time::Duration),
+{
+    let mut kr = call();
+    if kr != K_IORETURN_BUSY || !matches!(abi_method, method::SUBMIT | method::SUBMIT_MANIFEST | method::SUBMIT_MANIFEST_FLEX) {
+        return kr;
+    }
+    let (mut waited, mut step) = (std::time::Duration::ZERO, std::time::Duration::from_micros(50));
+    while kr == K_IORETURN_BUSY && waited < limit {
+        pause(step);
+        waited += step;
+        step = (step * 2).min(std::time::Duration::from_millis(1));
+        kr = call();
+    }
+    kr
+}
+
 pub trait XnuAdrenoTransport: Send {
     /// Executes a tunneled `NativeAdrenoABI` v2 method (`magic = 'NTNL', method, input`)
     /// through an admitted `AGXAccelerator` `0x4147` selector (or `0xC0DE` mailbox fallback).
@@ -485,21 +513,27 @@ pub mod iokit {
                     };
 
                     let mut out_len = output.len();
-                    let (out_ptr, out_len_ptr) = if out_len == 0 {
-                        (core::ptr::null_mut(), core::ptr::null_mut())
-                    } else {
-                        (output.as_mut_ptr(), &mut out_len as *mut usize)
-                    };
-                    let kr: IoReturn = unsafe {
-                        IOConnectCallStructMethod(
-                            self.connect,
-                            *selector,
-                            send_slice.as_ptr(),
-                            send_slice.len(),
-                            out_ptr,
-                            out_len_ptr,
-                        )
-                    };
+                    let out_ptr = if out_len == 0 { core::ptr::null_mut() } else { output.as_mut_ptr() };
+                    let (connect, selector, room) = (self.connect, *selector, out_len);
+                    let kr: IoReturn = call_while_ring_full(
+                        abi_method,
+                        RING_FULL_LIMIT,
+                        || {
+                            out_len = room;
+                            // SAFETY: IOKit borrows the buffers for this synchronous call only.
+                            unsafe {
+                                IOConnectCallStructMethod(
+                                    connect,
+                                    selector,
+                                    send_slice.as_ptr(),
+                                    send_slice.len(),
+                                    out_ptr,
+                                    if room == 0 { core::ptr::null_mut() } else { &mut out_len as *mut usize },
+                                )
+                            }
+                        },
+                        std::thread::sleep,
+                    );
                     if kr != KERN_SUCCESS {
                         return Err(XnuAdrenoError::IoKitError {
                             method: abi_method,
@@ -1425,5 +1459,50 @@ impl XnuAdrenoTransport for MockXnuTransport {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod ring_full_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Calls made and time paused when the kernel answers Busy `busy` times and then `last`.
+    fn run(abi_method: u32, busy: usize, last: i32) -> (i32, usize, Duration) {
+        let (mut calls, mut paused) = (0usize, Duration::ZERO);
+        let kr = call_while_ring_full(
+            abi_method,
+            RING_FULL_LIMIT,
+            || {
+                calls += 1;
+                if calls <= busy { K_IORETURN_BUSY } else { last }
+            },
+            |d| paused += d,
+        );
+        (kr, calls, paused)
+    }
+
+    #[test]
+    fn a_full_ring_is_retried_for_submissions_only() {
+        for m in [method::SUBMIT, method::SUBMIT_MANIFEST, method::SUBMIT_MANIFEST_FLEX] {
+            assert_eq!(run(m, 0, 0), (0, 1, Duration::ZERO), "method {m}: no pause when there is room");
+            let (kr, calls, paused) = run(m, 5, 0);
+            assert_eq!((kr, calls), (0, 6), "method {m}");
+            assert_eq!(paused, Duration::from_micros(50 + 100 + 200 + 400 + 800));
+            // Another error after Busy is the caller's, at once.
+            assert_eq!(run(m, 1, -7).0, -7);
+        }
+        // BoFree and CloseQueue answer Busy for their own reasons: never repeated here.
+        for m in [method::BO_FREE, method::CLOSE_QUEUE, method::BO_MAP] {
+            assert_eq!(run(m, 3, 0), (K_IORETURN_BUSY, 1, Duration::ZERO), "method {m}");
+        }
+    }
+
+    #[test]
+    fn a_ring_that_never_empties_gives_the_error_back() {
+        let (kr, calls, paused) = run(method::SUBMIT_MANIFEST_FLEX, usize::MAX, 0);
+        assert_eq!(kr, K_IORETURN_BUSY);
+        assert!(paused >= RING_FULL_LIMIT && paused <= RING_FULL_LIMIT + Duration::from_millis(1), "{paused:?}");
+        assert!(calls > 1900 && calls < 2100, "{calls}");
     }
 }
