@@ -19659,7 +19659,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     _shaderSlab = nil;
 }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
-#if defined(__MAC_27_0)
+#if defined(__MAC_27_0) && !defined(NM_SDK_NO_FORWARD_PROGRESS_USAGE) // early 27.0 SDKs lack the type
 - (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
 #else
 - (NSUInteger)forwardProgressUsage { return 0; }
@@ -24362,8 +24362,10 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         }
         if (passSampleCount != 0u && sSamples != passSampleCount) {
             NMV2_LOCK(self) {
-                _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                       @"stencil attachment hardware sampleCount must match render pass sampleCount");
+                _error = nm_make_error(NM_V2_ERR_INVALID_ARG, [NSString stringWithFormat:
+                    @"stencil attachment hardware sampleCount must match render pass sampleCount (stencil %u of %u, pass %u of %u, format %u, %lux%lu, layout %u, view %d)",
+                    sSamples, sApiSamples, passSampleCount, passApiSampleCount, (unsigned)stex->_nmPixelFormat,
+                    (unsigned long)stex->_desc.width, (unsigned long)stex->_desc.height, (unsigned)stex->_layout, stex->_parentTexture != nil]);
             }
             return nil;
         }
