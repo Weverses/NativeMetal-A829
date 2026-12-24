@@ -10249,6 +10249,7 @@ struct NMV2ArgBufTable {
     uint32_t _branchstack;
     uint32_t _sharedSizeBytes;
     uint32_t _threadsizeMode;
+    BOOL _simdgroups32;   // its SIMD-group operations see groups of 32 threads
     uint32_t _reflectFlags;
     uint32_t _localIdRegid;
     uint32_t _wgidConstid;
@@ -17669,6 +17670,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) fn->_shaderFlags |= 1u << 0;
         if (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) fn->_shaderFlags |= 1u << 1;
         if (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) fn->_shaderFlags |= 1u << 3;
+        if (r.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) fn->_shaderFlags |= 1u << 6;   // SIMD-groups of 32 (the main repository's bit)
         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
         if ((r.fs_mrt_half_mask & 1u) ||
             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
@@ -19707,7 +19709,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
     if (_hasBarrier) {
         if (_maxWaves > 0u) {
-            const NSUInteger cap = (NSUInteger)_maxWaves * [self threadExecutionWidth];
+            const NSUInteger hwWidth = _threadsizeMode ? 128u : 64u;   // of a wave, whatever the width told to the application
+            const NSUInteger cap = (NSUInteger)_maxWaves * hwWidth;
             return (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
         }
         // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
@@ -19716,7 +19719,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     }
     return 1024u;
 }
-- (NSUInteger)threadExecutionWidth { return _threadsizeMode ? 128 : 64; }
+// SIMD-group operations of compute kernels are compiled for groups of 32, as on Apple's GPUs, whatever the wave size:
+// MetalPerformanceShaders writes one partial result for every 32 threads (UniXNU/NativeMetal pull request 108).
+- (NSUInteger)threadExecutionWidth { return _simdgroups32 ? 32 : (_threadsizeMode ? 128 : 64); }
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
@@ -38861,6 +38866,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_rwTexSlotMaskLo = fn->_rwTexSlotMaskLo;
     pso->_rwTexSlotMaskHi = fn->_rwTexSlotMaskHi;
     pso->_subgroupSize = fn->_subgroupSize;
+    pso->_simdgroups32 = ((fn->_shaderFlags & (1u << 6)) != 0u);
     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
@@ -41119,6 +41125,11 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> devic
     fn->_glirCompiled = YES;
     CC_SHA256(name, (CC_LONG)strlen(name), fn->_bitCodeHash);
     return (id<MTLFunction>)fn;
+}
+
+// As the compiler reports a compute kernel with SIMD-group operations (NM_AIR_REFL_USES_SIMDGROUP_MATRIX).
+extern "C" void nm_v2_host_test_mark_simdgroups32(id<MTLFunction> fn) {
+    ((NMV2Function *)fn)->_shaderFlags |= 1u << 6;
 }
 
 extern "C" void nm_v2_host_test_desc_arena_poison_and_read(id<MTLCommandBuffer> cbObj,

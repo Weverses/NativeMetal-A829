@@ -146,6 +146,9 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
                                                               MTLFunctionType fnType);
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
+extern "C" void nm_v2_host_test_mark_simdgroups32(id<MTLFunction> fn);
+extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType,
+                                                             const uint64_t slotMask[4], uint32_t maxSlot, BOOL fsUsesDescSet1);
 extern "C" BOOL nm_v2_host_test_texture_pack_a740_desc(id<MTLTexture> tex, uint32_t outDwords[16]);
 extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
                                                  uint64_t *outHits,
@@ -3557,6 +3560,21 @@ static void test_wait_until_scheduled_covers_iosurface_writes(id<MTLDevice> dev)
     printf("PASS: -waitUntilScheduled waits for the GPU after IOSurface writes, and only then\n");
 }
 
+// MetalPerformanceShaders lays its partial results out by threadExecutionWidth.
+static void test_simdgroups_of_32_threads_are_reported(id<MTLDevice> dev) {
+    for (bool groups : {false, true}) {
+        id<MTLFunction> fn = nm_v2_host_test_make_reflected_fn(dev, groups ? "simd_cs" : "plain_cs", MTLFunctionTypeKernel, nullptr, 0u, NO);
+        assert(fn != nil);
+        if (groups) nm_v2_host_test_mark_simdgroups32(fn);
+        NSError *error = nil;
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&error];
+        assert(pso != nil && error == nil);
+        assert(groups ? pso.threadExecutionWidth == 32 : pso.threadExecutionWidth >= 64);
+        assert(pso.maxTotalThreadsPerThreadgroup % pso.threadExecutionWidth == 0);
+    }
+    printf("PASS: compute kernels with SIMD-group operations report groups of 32 threads\n");
+}
+
 static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
     const char *offEnv = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
     const bool trimOff = (offEnv != nullptr && offEnv[0] == '1');
@@ -6209,6 +6227,7 @@ int main() {
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
         NMV2_RUN_TEST(test_small_multisample_targets_lowered_to_one_sample, dev);
         NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
+        NMV2_RUN_TEST(test_simdgroups_of_32_threads_are_reported, dev);
         NMV2_RUN_TEST(test_w4_pso_lru_and_air_mem_cache, dev);
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
