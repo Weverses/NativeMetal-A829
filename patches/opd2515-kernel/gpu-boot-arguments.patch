@@ -1,0 +1,32 @@
+Boot arguments for two GPU switches of the OPPO Pad Mini (OPD2515) kernel
+
+For GuangYiDing/OPPO-Pad-Mini-macOS-Release v0.5.2. Both switches exist already as commands of the USB console; this lets
+a boot entry carry them. Without the arguments nothing changes.
+
+NativeMetal gives the GPU less to do than metal2vulkan and Turnip. The clock governor then keeps the clock so low that a
+full-screen animation runs at 55 to 58 frames a second. With `ui-swap-boost=1` it runs at 143.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+---
+diff --git a/board/opd2515/package/Opd2515GpuProbe.cpp b/board/opd2515/package/Opd2515GpuProbe.cpp
+index 806ff5b..90f49fa 100644
+--- a/board/opd2515/package/Opd2515GpuProbe.cpp
++++ b/board/opd2515/package/Opd2515GpuProbe.cpp
+@@ -5068,6 +5068,17 @@ static int opd2515GpuUsbconCmd(const char *line) {
+ void opd2515_gpu_probe(void) {
+     unsigned level = 0;
+     if (!PE_parse_boot_argn("gpuprobe", &level, sizeof(level)) || level == 0) return;
++    // Start values of two console switches, so that a boot entry can carry them (absent: 85 and off, as before):
++    //   gpu-idle-util=50..90   `gpu idle_util`, the load the clock governor aims for without touch
++    //   ui-swap-boost=0|1      `pm ui_swap_boost`, sustained fast screen updates count as activity for both governors
++    // NativeMetal gives the GPU less to do than metal2vulkan + Turnip, which leaves the clock too low for 144 Hz animations.
++    uint32_t idleUtil = 0u, swapBoost = 0u;
++    if (PE_parse_boot_argn("gpu-idle-util", &idleUtil, sizeof(idleUtil)) && idleUtil >= 50u && idleUtil <= 90u) {
++        __atomic_store_n(&gGpuIdleUtilPct, idleUtil, __ATOMIC_RELEASE);
++    }
++    if (PE_parse_boot_argn("ui-swap-boost", &swapBoost, sizeof(swapBoost))) {
++        __atomic_store_n(&opd2515_ui_swap_boost, swapBoost != 0u ? 1u : 0u, __ATOMIC_RELEASE);
++    }
+     sm8845_usbcon_register_cmd(opd2515GpuUsbconCmd);
+     thread_t thread = nullptr;
+     if (kernel_thread_start(runGpuProbe, reinterpret_cast<void *>(static_cast<uintptr_t>(level)), &thread) == KERN_SUCCESS) {

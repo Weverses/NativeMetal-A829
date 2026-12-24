@@ -1,6 +1,46 @@
-# NativeMetal-A830
+# NativeMetal-A829
 
-See [A830 setup, tests and provenance](A830.md) for this experimental fork. The original A740 documentation follows.
+macOS 27 在 **Adreno 829**（骁龙 8 Gen 5 / SM8845P，OPPO Pad Mini / OPD2515）上的原生 Metal 驱动。应用的 Metal 着色器和绘图命令直接编译成显卡指令，
+不经过 metal2vulkan 和 Turnip。实验性质，用之前请先看下面的“还不行的地方”。
+
+*A native Metal driver for the **Adreno 829** (Snapdragon 8 Gen 5 / SM8845P, OPPO Pad Mini) on macOS 27, without metal2vulkan or
+Turnip. Experimental. How it differs, how to build and how to try it, in English: [A829.md](A829.md).*
+
+## 实测
+
+同一台平板，macOS 27.3（26C5035r），[OPPO-Pad-Mini-macOS-Release](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) v0.5.2，2026-12-24：
+
+| | 自带驱动（metal2vulkan + Turnip） | NativeMetal-A829 |
+|---|---|---|
+| Geekbench 7.1.2 Metal | 12（11 项里 8 项报着色器编译错误） | **9952**（11 项全部跑完） |
+| 全屏动画 | 124 帧 | 142 帧 |
+
+- 整个系统都在用它：桌面、系统设置、调度中心、Safari、地图、国际象棋、H.264 / HEVC 视频，画面正常，内核没有报错。
+- 新驱动的帧率要配合内核的启动参数 `ui-swap-boost=1`，见 [A829.md](A829.md#frame-rate)。不加的话显卡频率上不去，动画只有 55–58 帧。
+
+## 还不行的地方
+
+- 抗锯齿（2x / 4x MSAA）默认只按一个采样画。
+- 没有 OpenCL、SIMD-group 矩阵乘法、PVRTC 纹理和 MTLBinaryArchive；动态航拍壁纸的视频格式不支持。
+- 没测过：游戏、外接屏、睡眠唤醒、长时间使用，以及其他 Adreno 829 设备。
+- 平板的内核不会重启卡死的显卡。万一卡死，画面会冻结，要长按电源键重启。
+
+## 编译和试用
+
+```bash
+tools/build-bundle-a829    # 生成 NMAdrenoMetal.bundle
+tools/test-a829            # 在 Mac 上跑全部测试，不需要平板
+```
+
+需要装什么、怎么放进平板的启动镜像，见 [A829.md](A829.md)。建议先用 `fastboot boot` 从内存启动，重启就回到原来的系统。
+
+## 来源
+
+基于 [deanu/NativeMetal-A830](https://github.com/deanu/NativeMetal-A830) `9cf9cce8`，它又来自
+[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)。完整的提交历史和作者都保留着，出处和许可证见 [A829.md](A829.md#source-and-licence)。
+下面是原项目的说明，写的是 Adreno 740；Adreno 830 的说明在 [A830.md](A830.md)。
+
+---
 
 # NativeMetal
 
