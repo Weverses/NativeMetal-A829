@@ -22,6 +22,10 @@ mkdir -p "${1:-build/test-a829}"; W=$(cd "${1:-build/test-a829}" && pwd)
 MESA="$W/mesa"; MB="$W/mesa-checked"
 export ASAN_OPTIONS=detect_leaks=0
 
+if [ -s "$MB/${MESA_TARGETS[0]}" ] && ! git -C "$MESA" apply --reverse --check "$PWD/patches/0006-ir3-barrier-residency.patch" 2>/dev/null; then
+    echo "The cached Mesa predates barrier residency checks. Run tools/test-a829 with a fresh work directory." >&2
+    exit 1
+fi
 if [ ! -s "$MB/${MESA_TARGETS[0]}" ]; then
     echo "== Mesa for this Mac (once)"
     [ -d "$MESA/.git" ] || git init -q "$MESA"

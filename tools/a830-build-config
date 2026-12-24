@@ -28,7 +28,7 @@ AIR_SOURCES=(cpp/air-to-nir/src/*.cpp cpp/compiler-shim/src/compiler_shim.cpp)
 prepare_mesa() {
     local src=$1 build=$2 patch target
     shift 2
-    for patch in patches/000{3,4,5}-*.patch; do
+    for patch in patches/000{3,4,5,6}-*.patch; do
         git -C "$src" apply "$PWD/$patch" || return 1
     done
     meson setup "$build" "$src" "${MESA_OPTIONS[@]}" "$@"

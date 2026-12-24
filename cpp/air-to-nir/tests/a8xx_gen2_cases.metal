@@ -79,3 +79,16 @@ struct Few { texture2d<float> t [[id(0)]]; device float4 *out [[id(1)]]; sampler
 kernel void argument_buffer_small(constant Few &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     a.out[i] = a.t.sample(a.s, float2(0.5), level(0));
 }
+
+// A divergent stack deeper than 32 cannot fit 16 waves on A829. The group size
+// is unknown until dispatch; smaller groups can still reach the barrier.
+kernel void deep_barrier(device uint *data [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    uint x = data[i];
+    threadgroup_barrier(mem_flags::mem_device);
+#define STEP(n) if (x & 1u) { x = data[x & 255u]; n x = x * 3u + __COUNTER__; }
+#define SIX(n) STEP(STEP(STEP(STEP(STEP(STEP(n))))))
+    SIX(SIX(SIX(SIX(SIX(SIX())))))
+#undef SIX
+#undef STEP
+    data[i] = x;
+}

@@ -75,7 +75,7 @@ def compiler_tag(root: Path) -> str:
     """Match the tag input order of tools/test-a830-compiler."""
     files = [
         root / "tools/a830-build-config",
-        *sorted(root.glob("patches/000[345]-*.patch")),
+        *sorted(root.glob("patches/000[3456]-*.patch")),
         *sorted(root.glob("cpp/air-to-nir/src/*.cpp")),
         root / "cpp/compiler-shim/src/compiler_shim.cpp",
         *sorted(root.glob("cpp/air-to-nir/include/air_to_nir/*")),

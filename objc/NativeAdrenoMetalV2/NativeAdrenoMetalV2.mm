@@ -28342,6 +28342,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     } restoreSpecPipe{self, origPipe, swappedSpecPipe};
 
+    // IR3 cannot know the size of a variable workgroup at compile time.
+    // All its waves must be resident together for the barrier to complete.
+    if (_pipeline->_hasBarrier) {
+        const NSUInteger limit = _pipeline.maxTotalThreadsPerThreadgroup;
+        const MTLSize t = threadsPerThreadgroup;
+        if (t.width > limit || t.height > limit || t.depth > limit ||
+            t.width * t.height * t.depth > limit) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                        @"Threadgroup exceeds the compute pipeline's barrier residency limit");
+                }
+            }
+            return;
+        }
+    }
+
     // #510 P1 #2/#3: Collect EVERY resource touched by this dispatch via bitmasks (reusing
     // _scratchPhysAcc with zero heap allocs!) and record them ATOMICALLY in one call.
     {

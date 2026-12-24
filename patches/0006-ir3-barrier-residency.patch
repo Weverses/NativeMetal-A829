@@ -1,0 +1,81 @@
+Subject: [PATCH] ir3: check barrier residency at assembly instead of exiting
+
+Metal accepts the threadgroup dimensions at dispatch. A variable-size
+shader need not fit the device maximum: report its actual capacity to the
+pipeline. For fixed groups, reject an impossible variant after register
+allocation, before assembling or caching it. Never exit the client process.
+
+Based on Mesa 1b7dfc3d with patches 0003-0005.
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -277,33 +277,10 @@
+          max_waves = MIN2(max_waves, waves_per_wg * wgs_per_core);
+       }
+
+-      /* If we have a compute shader that has a big workgroup, a barrier, and
+-       * a branchstack which limits max_waves - this may result in a situation
+-       * when we cannot run concurrently all waves of the workgroup, which
+-       * would lead to a hang.
+-       *
+-       * TODO: Could we spill branchstack or is there other way around?
+-       * Blob just explodes in such case.
+-       */
+-      if (v->has_barrier && (max_waves < waves_per_wg)) {
+-         mesa_loge(
+-            "Compute shader (%s) which has workgroup barrier cannot be used "
+-            "because it's impossible to have enough concurrent waves.",
+-            v->name);
+-         exit(1);
+-      }
+-
+       /* Due to round_robin_errata we may be unable to support forward progress
+        * guarantees between waves if there are more than 8 waves active.
+        */
+       if (v->cs.round_robin_mode && compiler->info->props.round_robin_errata) {
+-         if (waves_per_wg > 8 && v->has_barrier) {
+-            mesa_loge(
+-               "Compute shader (%s) requires forward progress but uses more "
+-               "than 8 waves.",
+-               v->name);
+-            exit(1);
+-         }
+          max_waves = MIN2(max_waves, 8);
+       }
+    }
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -194,6 +194,23 @@
+
+    ir3_collect_info(v);
+
++   /* A workgroup barrier requires all waves to be resident together.
++    * Variable groups are checked against this limit at Metal dispatch.
++    * Account for wave allocation granularity just as ir3_get_waves_per_wg
++    * does, including when the branch stack limits us to an odd wave count.
++    */
++   if (ir3_shader_compute(v) && v->has_barrier) {
++      unsigned waves = ROUND_DOWN_TO(v->info.max_waves,
++                                     compiler->info->wave_granularity);
++      if (!waves || v->shared_size > compiler->info->cs_shared_mem_size ||
++          (!v->local_size_variable &&
++           ir3_get_waves_per_wg(v, info->double_threadsize) > waves)) {
++         mesa_loge("Compute shader (%s) cannot fit a workgroup barrier", v->name);
++         return NULL;
++      }
++      info->max_waves = waves;
++   }
++
+    if (v->constant_data_size) {
+       /* Make sure that where we're about to place the constant_data is safe
+        * to indirectly upload from.
+@@ -463,5 +480,7 @@
+ assemble_variant(struct ir3_shader_variant *v, bool internal)
+ {
+    v->bin = ir3_shader_assemble(v);
++   if (!v->bin)
++      return;
+
+    unsigned char blake3[BLAKE3_KEY_LEN + 1];

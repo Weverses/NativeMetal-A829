@@ -10,7 +10,7 @@ echo "Output: $out"
 mkdir "$out/mesa" "$out/cache"
 git -C "$repo" archive "$MESA_TREE" | tar -x -C "$out/mesa"
 prepare_mesa "$out/mesa" "$out/build"
-tag=$(cat tools/a830-build-config patches/000{3,4,5}-*.patch "${AIR_SOURCES[@]}" cpp/air-to-nir/include/air_to_nir/* | sha256sum | cut -c1-12)
+tag=$(cat tools/a830-build-config patches/000{3,4,5,6}-*.patch "${AIR_SOURCES[@]}" cpp/air-to-nir/include/air_to_nir/* | sha256sum | cut -c1-12)
 compiler_flags "$out/mesa" "$out/build" "$tag"
 cxx=("${CXX:-c++}" -std=c++20 -O1)
 objects=()

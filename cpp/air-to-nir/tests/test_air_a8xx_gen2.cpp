@@ -117,6 +117,24 @@ int main(int argc, char **argv) {
                 if (a.reflection.flags & (NM_AIR_REFL_QCTDD10982019_PVTMEM2X | NM_AIR_REFL_DOUBLE_THREADSIZE))
                     fail("a8xx_gen1 erratum or THREAD128 on the A829");
                 if (a.reflection.max_waves > 32u) fail("max_waves");
+                if (own && !std::strcmp(d.name, "deep_barrier")) {
+                    // A829 allocates waves in pairs. The dynamic pipeline can run
+                    // smaller groups, but the full 1024 threads need 16 waves.
+                    const auto &r = a.reflection;
+                    if (!(r.flags & NM_AIR_REFL_CS_HAS_BARRIER) || !r.max_waves ||
+                        r.max_waves >= 16 || r.max_waves % 2) fail("barrier occupancy");
+                    auto fixed = [&](uint32_t width) {
+                        NmAirCompileRequest spec = req;
+                        spec.local_size_override[0] = width;
+                        spec.local_size_override[1] = spec.local_size_override[2] = 1;
+                        NmAirCompiledShader result{};
+                        const auto status = nm_air_compile(comp[0], &spec, &result);
+                        nm_air_shader_free(&result);
+                        return status;
+                    };
+                    if (fixed(1024) != NM_AIR_ERR_IR3_COMPILE_FAILED) fail("unsafe fixed group accepted");
+                    if (fixed(128) != NM_AIR_OK) fail("valid group failed after rejected variant");
+                }
                 for (uint32_t bi = 0; bi < a.reflection.binding_count; ++bi) {
                     const NmAirBinding &bd = a.reflection.bindings[bi];
                     if (const char *what = not_filled_in(bd)) {
