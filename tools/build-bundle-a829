@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Build NMAdrenoMetal.bundle for the Adreno 829 (OPPO Pad Mini, OPD2515): macOS 27, arm64e, from a clean checkout.
+#
+# Derived from tools/build-bundle, which builds for the Adreno 830 on erhai. What differs:
+#   - no Cargo feature `a830-direct`: the OPD2515 kernel serves the original 'NTNL' tunnel and reports Query flags the
+#     direct transport refuses;
+#   - Rust 1.98.0 with RUSTC_BOOTSTRAP instead of whatever nightly is installed;
+#   - a later rust-pac-rewrite.py, which leaves jump tables inside a function alone. The older one sends them through the
+#     trampoline too, and the trampoline overwrites x16;
+#   - Mesa without SPIRV-Tools, which would link a library from Homebrew.
+#
+# Needs Xcode with a macOS 27 SDK, `rustup toolchain install 1.98.0 -c rust-src`, Python 3 with mako, pyyaml and
+# packaging, meson, ninja, flex, bison 3 and LLVM's llvm-objcopy. Downloads about 50 MB: Mesa at its pin and one script.
+#
+# usage: tools/build-bundle-a829 [new directory for the result]        default: a new one below build/
+#   MESA_REMOTE   where to fetch the pinned Mesa commit from, for example a local clone
+#   LLVM_OBJCOPY  llvm-objcopy, if it is not on PATH
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then
+    echo "Commit the source changes first: the build names the commit it was made from" >&2
+    exit 1
+fi
+source tools/a830-build-config
+source tools/a830-pac
+MESA_REMOTE=${MESA_REMOTE:-https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa}
+PAC_REWRITE=https://raw.githubusercontent.com/UniXNU/UniXNU/c7c6964d4ec5d4a2d7d9291b32cfa7e3ace31e3e/scripts/rust-pac-rewrite.py
+PAC_REWRITE_SHA256=a138b706f0738124472322643ec55738d980bbeef5a65f2f73465e9ea21ec48a
+TARGET=arm64e-apple-macos27.0
+RUST_TARGET=arm64e-apple-darwin
+SDK=$(xcrun --sdk macosx --show-sdk-path)
+for d in /opt/homebrew/opt/bison/bin /opt/homebrew/opt/flex/bin; do if [ -d "$d" ]; then PATH="$d:$PATH"; fi; done
+missing=()
+for t in meson ninja flex bison python3 cargo; do command -v "$t" > /dev/null || missing+=("$t"); done
+python3 -c 'import mako, yaml, packaging' 2> /dev/null || missing+=("the Python modules mako, pyyaml and packaging")
+if [ ${#missing[@]} -gt 0 ]; then printf 'missing: %s\n' "${missing[@]}" >&2; exit 1; fi
+if [ -z "${LLVM_OBJCOPY:-}" ]; then
+    LLVM_OBJCOPY=$(command -v llvm-objcopy || echo /opt/homebrew/opt/llvm/bin/llvm-objcopy)
+fi
+export LLVM_OBJCOPY
+test -x "$LLVM_OBJCOPY" || { echo "llvm-objcopy is missing (brew install llvm)" >&2; exit 1; }
+if [ $# -gt 0 ]; then mkdir "$1"; OUT=$(cd "$1" && pwd); else mkdir -p build; OUT=$(mktemp -d "$ROOT/build/a829.XXXXXXXX"); fi
+mkdir "$OUT/objs"
+echo "source $(git rev-parse HEAD)"; echo "sdk    $SDK"; echo "result $OUT"
+step() { echo "== $1"; }
+quiet() { local log="$OUT/$1.log"; shift; "$@" > "$log" 2>&1 || { tail -40 "$log" >&2; echo "FAILED, see $log" >&2; exit 1; }; }
+
+step "[1/6] Mesa's compiler libraries"
+git init -q "$OUT/mesa"
+fetch_mesa() { local i; for i in 1 2 3 4; do git -C "$OUT/mesa" fetch --depth 1 "$MESA_REMOTE" "$MESA_BASE" && return 0; sleep 3; done; return 1; }
+quiet mesa-fetch fetch_mesa
+git -C "$OUT/mesa" checkout -q FETCH_HEAD
+[ "$(git -C "$OUT/mesa" rev-parse 'HEAD^{tree}')" = "$MESA_TREE" ] || { echo "FAIL: not the pinned Mesa tree" >&2; exit 1; }
+cat > "$OUT/arm64e.ini" <<INI
+[binaries]
+c = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK']
+cpp = ['xcrun', 'clang++', '-target', '$TARGET', '-isysroot', '$SDK']
+objc = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK']
+objcpp = ['xcrun', 'clang++', '-target', '$TARGET', '-isysroot', '$SDK']
+ar = ['xcrun', 'ar']
+strip = ['xcrun', 'strip']
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64e'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+INI
+quiet mesa prepare_mesa "$OUT/mesa" "$OUT/mesa-build" -Dlibunwind=disabled -Dspirv-tools=disabled --cross-file "$OUT/arm64e.ini"
+MESA_LIBS=(); for t in "${MESA_TARGETS[@]}"; do MESA_LIBS+=("$OUT/mesa-build/$t"); done
+# The key of the shader cache: everything that can change compiled shaders.
+TAG=$( { echo "$MESA_TREE"; cat tools/a830-build-config patches/*.patch "${AIR_SOURCES[@]}" cpp/air-to-nir/src/*.hpp \
+    cpp/air-to-nir/include/air_to_nir/*; } | shasum -a 256 | cut -c1-12)
+compiler_flags "$OUT/mesa" "$OUT/mesa-build" "$TAG"
+
+step "[2/6] Rust core"
+quiet rust env RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0 CARGO_TARGET_DIR="$OUT/cargo" \
+    cargo +1.98.0 build --locked --release --target "$RUST_TARGET" -p native-metal-v2-ffi -Z build-std=std,panic_unwind
+prepare_rust_pac "$OUT/cargo/$RUST_TARGET/release/libnative_metal_v2_ffi.a" "$OUT/librust_pac.a"
+
+step "[3/6] Emitter, compiler and Metal front end"
+CF=(-target "$TARGET" -isysroot "$SDK" -arch arm64e -std=c++20 -O2 -Wall -Wextra -Wno-deprecated-declarations
+    -Wno-missing-field-initializers -Wno-unused-parameter)
+printf '#import <Metal/Metal.h>\nMTLForwardProgressUsage probe;\n' > "$OUT/probe.mm"
+xcrun clang++ "${CF[@]}" -fsyntax-only "$OUT/probe.mm" 2> /dev/null || CF+=(-DNM_SDK_NO_FORWARD_PROGRESS_USAGE)
+xcrun clang -target "$TARGET" -isysroot "$SDK" -std=c11 -O2 -c objc/NativeAdrenoMetalV2/RustPacBoundary.c -o "$OUT/objs/pac.o"
+pids=()
+for s in "${PM4_SOURCES[@]}"; do xcrun clang++ "${CF[@]}" "${PM4_FLAGS[@]}" -c "$s" -o "$OUT/objs/${s##*/}.o" & pids+=($!); done
+for s in "${AIR_SOURCES[@]}"; do xcrun clang++ "${CF[@]}" "${AIR_FLAGS[@]}" -c "$s" -o "$OUT/objs/${s##*/}.o" & pids+=($!); done
+xcrun clang++ "${CF[@]}" "${PM4_FLAGS[@]}" "${AIR_FLAGS[@]}" -fobjc-arc -c objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm \
+    -o "$OUT/objs/nmv2.o" & pids+=($!)
+for p in "${pids[@]}"; do wait "$p"; done
+
+step "[4/6] Link"
+B="$OUT/NMAdrenoMetal.bundle"; BIN="$B/Contents/MacOS/NMAdrenoMetal"; mkdir -p "$(dirname "$BIN")"
+xcrun clang++ -target "$TARGET" -isysroot "$SDK" -arch arm64e -bundle -Wl,-undefined,error -Wl,-dead_strip \
+    -Wl,-map,"$OUT/link.map" -F"$SDK/System/Library/PrivateFrameworks" -framework IOGPU -framework Metal -framework IOSurface \
+    -framework IOKit -framework Foundation -framework CoreFoundation -lz "$OUT/objs/"*.o "$OUT/librust_pac.a" "${MESA_LIBS[@]}" -o "$BIN"
+
+step "[5/6] Pointer authentication and hygiene"
+curl -fsSL --retry 4 --retry-all-errors "$PAC_REWRITE" -o "$OUT/rust-pac-rewrite.py"
+[ "$(shasum -a 256 "$OUT/rust-pac-rewrite.py" | cut -d' ' -f1)" = "$PAC_REWRITE_SHA256" ] || { echo "FAIL: not the pinned rust-pac-rewrite.py" >&2; exit 1; }
+python3 "$OUT/rust-pac-rewrite.py" "$BIN" "$OUT/link.map" librust_pac.a | tee "$OUT/pac-rewrite.txt"
+grep -q '^PASS' "$OUT/pac-rewrite.txt"
+cp "$BIN" "$OUT/NMAdrenoMetal.unstripped"   # for symbolicating crash reports
+strip -x "$BIN"
+test "$(lipo -archs "$BIN")" = arm64e
+xcrun vtool -show-build "$BIN" | grep -q 'minos 27.0'
+otool -L "$BIN" > "$OUT/otool-L.txt"; nm -m "$BIN" > "$OUT/nm.txt"
+if grep -iE 'vulkan|turnip|llvm|homebrew' "$OUT/otool-L.txt"; then echo "FAIL: unexpected library" >&2; exit 1; fi
+if grep -E '(^|[ _])(vk[A-Z]|_?tu_|LLVM)' "$OUT/nm.txt"; then echo "FAIL: unexpected symbol" >&2; exit 1; fi
+
+step "[6/6] Bundle"
+cat > "$B/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>NMAdrenoMetal</string>
+<key>CFBundleIdentifier</key><string>local.a829.NMAdrenoMetal</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>27.0</string>
+<key>MetalPluginClassName</key><string>NMAdrenoMetalDevice</string>
+<key>MetalPluginName</key><string>NMAdrenoMetal</string>
+<key>NSPrincipalClass</key><string>NMAdrenoMetalDevice</string>
+</dict></plist>
+PLIST
+codesign --force --sign - --pagesize 4096 --identifier local.a829.NMAdrenoMetal "$B"
+codesign --verify --strict "$B"
+{
+    echo "source=$(git rev-parse HEAD)"
+    echo "mesa=$MESA_BASE"
+    echo "shader_tag=$TAG"
+    echo "rustc=$(rustc +1.98.0 --version)"
+    echo "xcode=$(xcodebuild -version | tr '\n' ' ')"
+    echo "sha256=$(shasum -a 256 "$BIN" | cut -d' ' -f1)"
+    echo "cdhash=$(codesign -dvvv "$B" 2>&1 | sed -n 's/^CDHash=//p')"
+} | tee "$OUT/build.txt"
+echo "OK $B"

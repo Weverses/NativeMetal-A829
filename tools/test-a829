@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# The host tests for the Adreno 829, on a Mac with Xcode. No tablet and no GPU is used.
+#   emitter   the command stream emitter under ASan and UBSan, and its numbers against Mesa's own for this chip
+#   shaders   shader libraries of this Mac's macOS compiled for the chip
+#   front     the Metal front end on a mocked kernel, as A829, A840 and A740
+#   rust      the unit tests of the planner, the kernel transport and their C interface
+# Needs the same tools as tools/build-bundle-a829, and downloads Mesa (50 MB) into the work directory the first time.
+#
+# usage: tools/test-a829 [work directory, kept for the next run]        default: build/test-a829
+#   MESA_REMOTE   where to fetch the pinned Mesa commit from, for example a local clone
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tools/a830-build-config
+for d in /opt/homebrew/opt/bison/bin /opt/homebrew/opt/flex/bin; do if [ -d "$d" ]; then PATH="$d:$PATH"; fi; done
+missing=()
+for t in meson ninja flex bison python3 cargo; do command -v "$t" > /dev/null || missing+=("$t"); done
+python3 -c 'import mako, yaml, packaging' 2> /dev/null || missing+=("the Python modules mako, pyyaml and packaging")
+if [ ${#missing[@]} -gt 0 ]; then printf 'missing: %s\n' "${missing[@]}" >&2; exit 1; fi
+mkdir -p "${1:-build/test-a829}"; W=$(cd "${1:-build/test-a829}" && pwd)
+MESA="$W/mesa"; MB="$W/mesa-host"
+export ASAN_OPTIONS=detect_leaks=0
+
+if [ ! -s "$MB/${MESA_TARGETS[0]}" ]; then
+    echo "== Mesa for this Mac (once)"
+    [ -d "$MESA/.git" ] || git init -q "$MESA"
+    { for i in 1 2 3 4; do
+          if git -C "$MESA" fetch --depth 1 "${MESA_REMOTE:-https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa}" "$MESA_BASE"; then break; fi
+          sleep 3
+      done
+      git -C "$MESA" checkout -qf FETCH_HEAD
+      [ "$(git -C "$MESA" rev-parse 'HEAD^{tree}')" = "$MESA_TREE" ]
+      prepare_mesa "$MESA" "$MB" -Dlibunwind=disabled -Dspirv-tools=disabled
+      ninja -C "$MB" $(ninja -C "$MB" -t targets all | sed -n 's#^\(src/freedreno/registers/adreno/[a-z0-9_]*\.xml\.h\):.*#\1#p'); } > "$W/mesa.log" 2>&1 || { tail -30 "$W/mesa.log"; exit 1; }
+fi
+all() { local p; for p in "$@"; do wait "$p"; done; }
+
+emitter() {
+    local o="$W/emitter" s t pids=()
+    local cxx=(clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-missing-field-initializers -fsanitize=address,undefined
+        -fno-sanitize-recover=all "${PM4_FLAGS[@]}")
+    mkdir -p "$o/obj" "$o/rd"
+    for s in "${PM4_SOURCES[@]}"; do "${cxx[@]}" -c "$s" -o "$o/obj/${s##*/}.o" & pids+=($!); done
+    all "${pids[@]}"; pids=()
+    for t in desc_rd desc_route pipe_limits perf_rules; do
+        "${cxx[@]}" "cpp/pm4-a8xx/tests/a8xx_${t}_test.cpp" "$o"/obj/*.o -o "$o/$t" & pids+=($!)
+    done
+    clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wno-everything -I"$MESA/include" -I"$MESA/src" -I"$MESA/src/freedreno" \
+        -I"$MB/src" -I"$MB/src/freedreno" -I"$MB/src/freedreno/registers/adreno" -I"$MB/src/freedreno/common" -Icpp/pm4-a8xx/tests \
+        -DHAVE_PTHREAD=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DHAVE_STRUCT_TIMESPEC=1 -DHAVE_TIMESPEC_GET=1 \
+        -c cpp/pm4-a8xx/tests/mesa_chip_reference.cc -o "$o/mesa_chip_reference.o"
+    "${cxx[@]}" -Wno-unused-function -Icpp/pm4-a8xx/tests cpp/pm4-a8xx/tests/a8xx_mesa_crosscheck_test.cpp "$o/mesa_chip_reference.o" \
+        "$o"/obj/*.o "$MB/src/freedreno/common/libfreedreno_common.a" "$MB/src/util/libmesa_util.a" \
+        "$MB/src/c11/impl/libmesa_util_c11.a" "$MB/src/util/blake3/libblake3.a" -lz -o "$o/crosscheck"
+    all "${pids[@]}"
+    "$o/desc_rd" "$o/rd/desc.rd"
+    "$o/desc_route" "$o/rd/route.rd"
+    "$o/pipe_limits" "$o/rd/limits.rd"
+    "$o/crosscheck"
+    # The performance rules read their switches once per process: one run for each documented mode.
+    mode() { local m=$1; shift; env "$@" "$o/perf_rules" "$m" > "$o/$m.txt" 2>&1 || { tail -5 "$o/$m.txt"; echo "FAIL $m"; return 1; }; echo "PASS rules $m"; }
+    mode on            A=1
+    mode off           NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 NATIVE_METAL_DISABLE_LRZ=1 \
+                       NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 \
+                       NATIVE_METAL_DISABLE_FAST_SYNC=1 NATIVE_METAL_A840_SYSMEM_FIRST=0
+    mode comp-off      NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1
+    mode lrz-off       NATIVE_METAL_DISABLE_LRZ=1
+    mode clear-off     NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1
+    mode clip-off      NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1
+    mode fsync-on      NATIVE_METAL_ENABLE_FAST_SYNC=1
+    mode fsync-refused NATIVE_METAL_ENABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_FAST_SYNC=1
+    mode fsync-off     NATIVE_METAL_DISABLE_FAST_SYNC=1
+    mode fbd-off       NATIVE_METAL_FB_FETCH_DRAIN=0
+    mode fbd-all       NATIVE_METAL_FB_FETCH_DRAIN=2
+    mode fbd-spm       NATIVE_METAL_FB_FETCH_SPM=1
+    mode first-off     NATIVE_METAL_A840_SYSMEM_FIRST=0
+    mode first-2       NATIVE_METAL_A840_SYSMEM_FIRST=2
+}
+
+shaders() {
+    local o="$W/shaders" s f pids=() libs=() S=/System/Library found=()
+    rm -rf "${o:?}"; mkdir -p "$o/obj" "$o/cache"
+    compiler_flags "$MESA" "$MB" "$(cat "${AIR_SOURCES[@]}" | shasum -a 256 | cut -c1-12)"
+    for s in "${MESA_TARGETS[@]}"; do libs+=("$MB/$s"); done
+    local cxx=(clang++ -std=c++20 -O1 -g -Wno-deprecated-declarations "${AIR_FLAGS[@]}")
+    for s in "${AIR_SOURCES[@]}"; do "${cxx[@]}" -c "$s" -o "$o/obj/${s##*/}.o" & pids+=($!); done
+    all "${pids[@]}"
+    "${cxx[@]}" cpp/air-to-nir/tests/test_a830_backend.cpp "$o"/obj/*.o "${libs[@]}" "${libs[@]}" -lz -o "$o/backend"
+    "${cxx[@]}" cpp/air-to-nir/tests/test_air_a8xx_gen2.cpp "$o"/obj/*.o "${libs[@]}" "${libs[@]}" -lz -o "$o/gen2"
+    for f in PrivateFrameworks/CoreUI.framework/Versions/A/Resources/default.metallib \
+             Frameworks/Metal.framework/Versions/A/Resources/default.metallib \
+             PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib \
+             PrivateFrameworks/RenderBox.framework/Versions/A/Resources/default.metallib \
+             Frameworks/CoreImage.framework/Versions/A/Resources/default.metallib \
+             Frameworks/CoreImage.framework/Versions/A/CoreImage.metallib \
+             Frameworks/CoreImage.framework/Versions/A/Resources/ci_filters.metallib \
+             Frameworks/CoreImage.framework/Versions/A/Resources/ci_ubershader.metallib \
+             Frameworks/VideoToolbox.framework/Versions/A/Resources/default.metallib \
+             Frameworks/Vision.framework/Versions/A/Resources/default.metallib \
+             Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSFunctions.framework/Versions/A/Resources/default.metallib; do
+        if [ -r "$S/$f" ]; then found+=("$S/$f"); fi
+    done
+    "$o/backend" "$o/cache"
+    "$o/gen2" "${found[@]}"
+}
+
+front() {
+    local o="$W/front" sdk s m pids=()
+    mkdir -p "$o/obj"; sdk=$(xcrun --sdk macosx --show-sdk-path)
+    CARGO_TARGET_DIR="$o/cargo" cargo +1.98.0 build --locked -p native-metal-v2-ffi --features host-mock
+    local cxx=(xcrun clang++ -std=c++20 -isysroot "$sdk" -O0 -g -w -DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1 "${PM4_FLAGS[@]}"
+        -Iobjc/NativeAdrenoMetalV2 -Icpp/air-to-nir/include)
+    printf '#import <Metal/Metal.h>\nMTLForwardProgressUsage probe;\n' > "$o/probe.mm"
+    "${cxx[@]}" -fsyntax-only "$o/probe.mm" 2> /dev/null || cxx+=(-DNM_SDK_NO_FORWARD_PROGRESS_USAGE)
+    for s in "${PM4_SOURCES[@]}"; do "${cxx[@]}" -c "$s" -o "$o/obj/${s##*/}.o" & pids+=($!); done
+    for s in NativeAdrenoMetalV2.mm tests/nmv2_objc_runtime_test.mm; do
+        "${cxx[@]}" -fobjc-arc -c "objc/NativeAdrenoMetalV2/$s" -o "$o/obj/${s##*/}.o" & pids+=($!)
+    done
+    all "${pids[@]}"
+    xcrun clang++ -isysroot "$sdk" "$o"/obj/*.o "$o/cargo/debug/libnative_metal_v2_ffi.a" -framework Foundation -framework Metal \
+        -framework IOSurface -framework IOKit -framework CoreFoundation -framework QuartzCore -framework CoreGraphics -framework OSLog \
+        -F"$sdk/System/Library/PrivateFrameworks" -framework IOGPU -lz -o "$o/test"
+    for m in a829 a840 a740; do
+        NM_V2_MOCK_DEVICE=$m "$o/test" > "$o/$m.txt" 2>&1 || { tail -5 "$o/$m.txt"; echo "FAIL front end as $m"; return 1; }
+        echo "PASS front end as $m: $(grep -c '^PASS' "$o/$m.txt") tests"
+    done
+}
+
+rust() {
+    CARGO_TARGET_DIR="$W/rust" cargo +1.98.0 test --locked -p native-metal-schema -p metal-plan -p backend-xnu-adreno -p native-metal-v2-ffi
+}
+
+pids=(); names=(emitter shaders front rust); began=$SECONDS
+for n in "${names[@]}"; do ( set -e; "$n" ) > "$W/$n.txt" 2>&1 & pids+=($!); done
+rc=0
+for i in "${!names[@]}"; do
+    n=${names[$i]}
+    if wait "${pids[$i]}"; then echo "PASS $n"; else echo "FAIL $n, see $W/$n.txt"; tail -15 "$W/$n.txt" | sed 's/^/    /'; rc=1; fi
+done
+grep -hE "^PASS (front|rules)|shaders? compiled|functions|crosscheck|test result: ok" "$W"/{emitter,shaders,front,rust}.txt | sort | uniq -c | sed 's/^/    /' | head -40
+echo "$((SECONDS - began)) s"
+exit $rc
