@@ -629,6 +629,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
         if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
+        if (const char *retry = std::getenv("NM_AIR_RETRY_MAX_INSNS")) tag += std::string("-retry") + retry;
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
@@ -2692,6 +2693,13 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+    if (res.status != NM_AIR_OK && !lopts.flat_cfg && res.error_detail.rfind(nm::air::kIr3BudgetExceeded, 0) == 0) {
+        // Structured control flow makes some shaders (MPSRNNLSTMRecursion*) larger than the flat form it replaced.
+        lopts.flat_cfg = true;
+        nm::air::LoweringResult flat = nm::air::compile_air_entry_to_ir3(
+            ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+        if (flat.status == NM_AIR_OK) res = std::move(flat);
+    }
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);

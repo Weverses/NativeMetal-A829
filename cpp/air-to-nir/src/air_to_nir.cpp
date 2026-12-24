@@ -14248,6 +14248,7 @@ private:
             const char *e = std::getenv("NM_AIR_DISABLE_STRUCTURED_CFG");
             return e && e[0] != '\0' && e[0] != '0';
         }();
+        const bool structured_cfg = !s_disable_structured_cfg && !opts_.flat_cfg;
         auto emit_structured_dag =
             [&](const std::vector<DagSuperNode> &snodes,
                 const std::unordered_map<uint32_t, uint32_t> &bb_to_sn,
@@ -15059,7 +15060,7 @@ private:
         };
 
         if (is_dag) {
-            if (!s_disable_structured_cfg) {
+            if (structured_cfg) {
                 std::vector<DagSuperNode> snodes;
                 std::unordered_map<uint32_t, uint32_t> bb_to_sn;
                 snodes.reserve(topo.size());
@@ -15404,7 +15405,7 @@ private:
                     }
 
                     if (!irreducible) {
-                        if (!s_disable_structured_cfg) {
+                        if (structured_cfg) {
                             std::vector<DagSuperNode> dnodes;
                             dnodes.reserve(snodes.size());
                             for (const auto &sn : snodes) {

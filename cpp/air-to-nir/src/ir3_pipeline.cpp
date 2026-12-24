@@ -2566,7 +2566,7 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
             }
         }
         if (ir3_spill_matrix_exceeds_budget(nblocks, ndefs, limit)) {
-            detail = std::string("IR3 spill-matrix complexity budget exceeded (") + phase +
+            detail = std::string(kIr3BudgetExceeded) + " (" + phase +
                      ", blocks=" + std::to_string(nblocks) +
                      ", defs=" + std::to_string(ndefs) +
                      ", limit=" + std::to_string(limit) + ")";
@@ -11457,8 +11457,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // ir3_shader_from_nir -> ir3_ra -> ir3_spill::compute_next_distance() allocates
     // 2 * sizeof(unsigned) * block_count * definitions_count (~8B per pair).
     std::string spill_budget_err;
-    const uint64_t post_limit = ir3_spill_matrix_limit_for_stage(
+    uint64_t post_limit = ir3_spill_matrix_limit_for_stage(
         nir->info.stage == MESA_SHADER_COMPUTE, true);
+    // The second and last chance (nm_air_compile). Two MPSRNNLSTMRecursion*_82_1 miss the limit by up to 2.4%.
+    if (opts.flat_cfg) post_limit += post_limit / 16u;
     if (exceeds_ir3_spill_matrix_budget(nir, post_limit, "post-finalize", spill_budget_err)) {
         ralloc_free(nir);
         if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
@@ -11701,6 +11703,21 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno IR3 binary";
         return res;
+    }
+
+    // Each retry below compiles the whole shader again. The largest ones (recurrent networks of MPS, tens of thousands of
+    // instructions) spill in every form and went through all of them. Over 115 kernels of MPS the limit saves 87% of the
+    // time and costs 0.3% of code. NM_AIR_RETRY_MAX_INSNS=0 tries everything.
+    static const uint32_t s_retry_max_insns = []() -> uint32_t {
+        const char *e = std::getenv("NM_AIR_RETRY_MAX_INSNS");
+        return (e && e[0]) ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 6000u;
+    }();
+    if (s_retry_max_insns != 0u && v->info.sizedwords / 2u > s_retry_max_insns) {
+        for (nir_shader **retry : {&pre_lsr_unroll_nir, &pre_licm_nir, &pre_f2f32_phi_nir, &pre_hoist_nir,
+                                   &pre_global_ir3_nir, &spill_retry_nir, &w128_retry_nir}) {
+            if (*retry) ralloc_free(*retry);
+            *retry = nullptr;
+        }
     }
 
     struct ir3_shader_options final_sh_opts = sh_opts;

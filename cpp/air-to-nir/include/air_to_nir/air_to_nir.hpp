@@ -53,6 +53,7 @@ struct LoweringOptions {
     bool capture_nir = false;
     bool capture_disasm = false;
     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
+    bool flat_cfg = false;      // as NM_AIR_DISABLE_STRUCTURED_CFG=1, for this shader
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     uint32_t global_addr_buffer_mask = 0u;
@@ -189,6 +190,8 @@ inline constexpr uint64_t ir3_spill_matrix_limit_for_stage(bool is_compute,
     }
     return is_post_finalize ? kIr3GfxPostFinalizeBlockDefLimit : kIr3GfxPreFinalizeBlockDefLimit;
 }
+
+inline constexpr char kIr3BudgetExceeded[] = "IR3 spill-matrix complexity budget exceeded";
 
 inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
                                             uint64_t num_defs,
