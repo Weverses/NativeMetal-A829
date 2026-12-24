@@ -17343,12 +17343,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (singleSampleMode) {
             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
         }
-        static const BOOL sTier2ArgbufEnv = []() {
+        // How a shader reaches what is in an argument buffer. With the flag it takes addresses and numbers in the
+        // texture and sampler tables from the argument buffer, where NMV2ArgumentEncoder writes them. Without it, it
+        // expects a descriptor for each member in the slots from NM_A740_SLOT_ARGBUF_BASE on, and nothing in this
+        // file writes those: reads give zero and writes are lost. Tried on the Adreno 829; the other gen8 chips
+        // keep NATIVE_METAL_TIER2_ARGBUF=1 as a switch. The tier told to applications does not change.
+        static const int sTier2ArgbufEnv = []() {
             const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+            return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
         }();
         id<MTLDevice> airDev = fn->_device;
-        if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
+        if (sTier2ArgbufEnv == 1 || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2) ||
+            (sTier2ArgbufEnv != 0 && st && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID)) {
             req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
         }
         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {

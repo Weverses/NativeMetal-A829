@@ -25,7 +25,7 @@
 static const char *not_filled_in(const NmAirBinding &b) {
     if (b.desc_set > 1u) return "descriptor set";
     if (b.kind == NM_AIR_BIND_BUFFER_THREADGROUP) return nullptr;   // no descriptor
-    if (b.desc_slot >= 256u) return nullptr;                        // field of a direct argument buffer: 256 + B * 32 + id
+    if (b.desc_slot >= 256u) return "slot of an argument buffer's member";   // 256 + B * 32 + id
     switch (b.kind) {
         case NM_AIR_BIND_BUFFER_DEVICE:
         case NM_AIR_BIND_BUFFER_CONSTANT:
@@ -81,7 +81,7 @@ int main(int argc, char **argv) {
             req.metallib_bytes = lib.data();
             req.metallib_size = lib.size();
             req.function_name = d.name;
-            req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+            req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF;   // as the front end on the A829
             if (d.stage == NM_AIR_STAGE_FRAGMENT) req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
             // Function constants, when the function has any: every one of them 1 (true).
             std::vector<NmAirFuncConstValue> fcs;

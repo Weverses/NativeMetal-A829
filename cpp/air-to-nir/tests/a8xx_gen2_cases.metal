@@ -55,3 +55,22 @@ kernel void walk(const device float *a [[buffer(0)]], device float *o [[buffer(1
     for (int i = int(g.x); i < w.count; i += step.x) sum += a[i * stride.x + offset.y] * a[(i + offset.x) * stride.x + step.y] + float(stride.z);
     o[g.x] = sum;
 }
+
+// Resources in an argument buffer: found through what the argument buffer holds, not through slots of their own.
+struct Inner { float4 scale [[id(0)]]; device float4 *out [[id(1)]]; };
+struct Table {
+    array<texture2d<float>, 64> t [[id(0)]];
+    texture2d<float, access::write> w [[id(64)]];
+    constant Inner *inner [[id(65)]];
+    float4 add [[id(66)]];
+    sampler s [[id(67)]];
+};
+kernel void argument_buffer(constant Table &a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    const float4 c = a.t[i].sample(a.s, float2(0.5), level(0)) * a.inner->scale + a.add;
+    a.inner->out[i] = c;
+    a.w.write(c, uint2(i % 8, i / 8));
+}
+struct Few { texture2d<float> t [[id(0)]]; device float4 *out [[id(1)]]; sampler s [[id(2)]]; };
+kernel void argument_buffer_small(constant Few &a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    a.out[i] = a.t.sample(a.s, float2(0.5), level(0));
+}
