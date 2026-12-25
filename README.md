@@ -1,50 +1,69 @@
 # NativeMetal-A829
 
-macOS 27 在 **Adreno 829**（骁龙 8 Gen 5 / SM8845P，OPPO Pad Mini / OPD2515）上的原生 Metal 驱动。应用的 Metal 着色器和绘图命令直接编译成显卡指令，
-不经过 metal2vulkan 和 Turnip。实验性质，用之前请先看下面的“还不行的地方”。
+为 **OPPO Pad Mini**（OPD2515，骁龙 8 Gen 5 / SM8845P）开发的实验性 macOS 27 显卡驱动。它将 Metal 着色器编译为 Adreno 829 指令，直接提交绘图和计算命令，不需要 metal2vulkan 或 Turnip。
 
-*A native Metal driver for the **Adreno 829** (Snapdragon 8 Gen 5 / SM8845P, OPPO Pad Mini) on macOS 27, without metal2vulkan or
-Turnip. Experimental. How it differs, how to build and how to try it, in English: [A829.md](A829.md).*
+[English: build, results and limitations](A829.md) · [编译和试用](#编译和试用) · [已知限制](#已知限制)
 
-## 实测
+## 真机验证
 
-同一台平板，macOS 27.3（26C5035r），[OPPO-Pad-Mini-macOS-Release](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) v0.5.2，2026-12-25：
+2026-12-25，在一台已安装 macOS 27.3（26C5035r）的 OPD2515 上，用 Pad Mini 内核 `a801d574` 和 [NativeMetal `ec0c8b7`](https://github.com/Weverses/NativeMetal-A829/commit/ec0c8b730cad2b79f5f29fc88271d4528b8e250b) 从内存启动。系统默认使用 `NMAdrenoMetal`，未启用额外提频。
 
-| | 自带驱动（metal2vulkan + Turnip） | NativeMetal-A829 |
-|---|---|---|
-| Geekbench 7.1.2 Metal | 12（11 项里 8 项报着色器编译错误） | **13431**（11 项全部跑完） |
-| 全屏动画 | 124 帧 | 143 帧 |
+| 检查 | 结果 |
+|---|---|
+| 系统默认 Metal 设备 | **34/34 通过**，覆盖计算、参数缓冲、SIMD 矩阵、IOSurface、分块渲染、深度和模板等 |
+| 微信输入法 3.0.4 | 拼音输入“你好”“中国”均成功上屏。启动后观察约 4 分钟，进程未重启，未见新增崩溃报告 |
+| 带线程组屏障的深分支着色器 | 该测试管线报告每组上限 896 个线程，实际运行的 128 个线程输出全部正确 |
+| 桌面与 GPU | WindowServer、Dock、Finder 进程未重启；测试结束时 GPU 任务提交与完成计数相同，未记录 SMMU 错误 |
 
-- 整个系统都在用它：桌面、系统设置、调度中心、Safari、地图、国际象棋、H.264 / HEVC 视频，画面正常，内核没有报错。
-- 2026-12-25 合入了上游的改动（见“来源”），12 月 24 日的第一版是 9952 分、142 帧。应用放在参数缓冲（argument buffer）里的纹理和缓冲，从这一版起才能用。
-- 新驱动的帧率要配合内核的启动参数 `ui-swap-boost=1`，见 [A829.md](A829.md#frame-rate)。不加的话显卡频率上不去，动画只有 55–58 帧。
-
-## 还不行的地方
-
-- 抗锯齿（2x / 4x MSAA）默认只按一个采样画。
-- 没有 OpenCL、PVRTC 纹理和 MTLBinaryArchive；动态航拍壁纸的视频格式不支持。
-- 没测过：游戏、外接屏、睡眠唤醒、长时间使用，以及其他 Adreno 829 设备。
-- 平板的内核不会重启卡死的显卡。万一卡死，画面会冻结，要长按电源键重启。
+此前，IR3 编译器遇到需要同步、但超出 GPU 并发容量的线程组时，会直接终止应用，微信输入法启动时触发过这条路径。`ec0c8b7` 改为拒绝无法执行的固定尺寸，并在派发时检查动态尺寸。[查看编译器补丁](patches/0006-ir3-barrier-residency.patch)
 
 ## 编译和试用
 
+在装有 Xcode 和 macOS 27 SDK 的 Mac 上准备好[构建依赖](A829.md#build)，从干净的检出目录运行：
+
 ```bash
-tools/build-bundle-a829    # 生成 NMAdrenoMetal.bundle
-tools/test-a829            # 在 Mac 上跑全部测试，不需要平板
+rustup toolchain install 1.98.0 -c rust-src
+tools/build-bundle-a829    # 在 build/ 下生成 NMAdrenoMetal.bundle，打印路径和 CDHash
+tools/test-a829            # 可选：运行 Mac 主机测试，不需要平板
 ```
 
-需要装什么、怎么放进平板的启动镜像，见 [A829.md](A829.md)。建议先用 `fastboot boot` 从内存启动，重启就回到原来的系统。
+**构建前请核对来源。** 这是 Weverses 维护的实验分支。[构建脚本](tools/build-bundle-a829) 以当前用户权限运行，会获取 Mesa 和 UniXNU 的 Python 脚本。固定版本和校验值见[构建依赖与信任边界](A829.md#build-inputs-and-trust)。
 
-## 来源
+**试用前请保留可启动的 Turnip 镜像。** 如果平板已能运行 macOS，可[手动制作 RAM 镜像](A829.md#try-it-on-a-tablet)。[Pad Mini PR #137](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/137) 提供可选打包入口；使用时先核对该分支 `scripts/nativemetal.py` 的 `REVISION`。打包器会另行下载指定版本，不使用本地源码。
 
-基于 [deanu/NativeMetal-A830](https://github.com/deanu/NativeMetal-A830) `9cf9cce8`，它又来自
-[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)。2026-12-25 又合入了 [22p-Alex/NativeMetal-A830](https://github.com/22p-Alex/NativeMetal-A830)
-的 16 个提交，以及 UniXNU/NativeMetal `349bfcf` 的着色器编译器和它的 PR 87、88、108。完整的提交历史和作者都保留着，出处和许可证见 [A829.md](A829.md#source-and-licence)。
-下面是原项目的说明，写的是 Adreno 740；Adreno 830 的说明在 [A830.md](A830.md)。
+> 例如，[PR 提交 `d7d4c20`](https://github.com/Weverses/OPPO-Pad-Mini-macOS-Release/blob/d7d4c20b02260d2642e416091919685fa6b36b90/scripts/nativemetal.py#L15-L16) 固定的是 `9f21973`，不包含上述微信输入法修复。
 
----
+在平板终端运行 `ioreg -rc IOAccelerator -l | grep MetalPluginName`，确认显示 `NMAdrenoMetal`。要回退，请重启并选择已验证的 Turnip 镜像，确认显示 `NativeAdrenoMetal`。
 
-# NativeMetal
+## 已知限制
+
+- 2× / 4× MSAA 默认按单采样绘制。参数缓冲对应用报告为 Tier 1。
+- 不支持 OpenCL、PVRTC、`MTLBinaryArchive` 和动态航拍壁纸的视频格式。
+- 尚未验证游戏、外接屏、睡眠唤醒、长时间使用或其他 Adreno 829 设备。
+- 内核无法自动恢复卡死的 GPU。试用前请保存工作，画面冻结时可能需要长按电源键重启。
+
+## 性能记录
+
+以下数据来自同一台平板上较早的 Pad Mini v0.5.2 测试。全屏动画在 144 Hz 屏幕上运行，NativeMetal 两次均启用了额外的 GPU 提频策略。
+
+| 项目 | metal2vulkan + Turnip | NativeMetal 12 月 24 日 | NativeMetal 12 月 25 日合入上游改动后 |
+|---|---:|---:|---:|
+| Geekbench 7.1.2 Metal | 12 | 9952 | 13431 |
+| 跑完的子测试 | 3/11 | 11/11 | 11/11 |
+| 全屏动画（帧/秒） | 124 | 142 | 143 |
+
+Turnip 有 8 项因着色器编译错误未完成，不能用总分比值推算加速倍数。NativeMetal 未提频时该动画为 55–58 帧/秒；持续动画下，提频会额外消耗约 2.9 W。[测试条件和提频方法](A829.md#frame-rate)
+
+同一阶段还试过系统设置、调度中心、Safari、地图、国际象棋和 H.264 / HEVC 视频，画面正常。
+
+## 来源与许可
+
+基于 [deanu/NativeMetal-A830](https://github.com/deanu/NativeMetal-A830) 的 `9cf9cce8`，源自 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)。后续合入 [22p-Alex/NativeMetal-A830](https://github.com/22p-Alex/NativeMetal-A830) 的 16 个提交，以及 UniXNU 的着色器编译器（`349bfcf`）和 PR #87、#88、#108。
+
+上游采用 [BSD-2-Clause-Patent](LICENSE)，A829 新增代码采用 MIT。各文件许可和例外见[来源说明](A829.md#source-and-licence)。Adreno 830 的说明见 [A830.md](A830.md)。
+
+<details>
+<summary>原项目文档：Adreno 740 / Xiaomi Pad 6S Pro（不是 A829 的构建指南）</summary>
 
 Standalone native **Metal → Adreno 740** GPU driver for Xiaomi Pad 6S Pro (`sheng`, Qualcomm SM8550, Adreno 740 `chip_id = 0x43050a01`, `3048×2032 @ 120 Hz`) running macOS on UniXNU — with **zero** `metal2vulkan`, Vulkan/Turnip runtime, or `libLLVM` dependency.
 
@@ -107,3 +126,5 @@ python3 tools/run_objc_tests.py   # macOS only: ObjC++ runtime against the host-
 ## License
 
 BSD-2-Clause-Patent. See [LICENSE](LICENSE). Third-party files under `cpp/pm4-a740/third_party/mesa-registers/` remain under their upstream MIT license.
+
+</details>
