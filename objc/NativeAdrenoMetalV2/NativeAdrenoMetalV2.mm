@@ -51,6 +51,9 @@
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+#include "../../cpp/air-to-nir/include/air_to_nir/mip_write.hpp"
+#include "Tier2TextureSlots.hpp"
+#include "SurfaceTailWait.hpp"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
@@ -2867,13 +2870,13 @@ struct NMV2AirInFlightCompile {
     std::atomic<bool> _tier2HeapsReady;
     NmV2ResourceInfo _tier2TexHeap;
     NmV2ResourceInfo _tier2SmpHeap;
-    uint32_t _tier2TexNextSlot;
+    nm::Tier2TextureSlots _tier2TexSlots;
     uint32_t _tier2SmpNextSlot;
-    std::vector<uint32_t> _tier2TexFreeSlots;
     std::vector<uint32_t> _tier2SmpFreeSlots;
     // Fence-quarantined freed Tier-2 descriptor slots: never zeroed or recycled while prior GPU
     // submissions referencing their gpuResourceID may still be executing.
-    std::deque<std::pair<uint64_t, uint32_t>> _tier2TexRetireQueue;
+    struct RetiredTextureSpan { uint64_t fence; uint32_t first, count; };
+    std::deque<RetiredTextureSpan> _tier2TexRetireQueue;
     std::deque<std::pair<uint64_t, uint32_t>> _tier2SmpRetireQueue;
     NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: guards O(1) compiler lifecycle only (never held across nm_air_compile)
 #if NM_V2_HAS_AIR_COMPILER
@@ -2893,8 +2896,8 @@ struct NMV2AirInFlightCompile {
 #endif
 - (void)_dispatchCompletion:(dispatch_block_t)block;
 - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(uint32_t)perItem perWave:(BOOL)perWave;
-- (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords;
-- (void)_freeTier2TexSlot:(uint32_t)slot;
+- (uint32_t)_allocTier2TexSlots:(uint32_t)count descriptors:(const uint32_t *)words;
+- (void)_freeTier2TexSlot:(uint32_t)slot count:(uint32_t)count;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
 - (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot;
@@ -8613,18 +8616,16 @@ nmv2_ios_root_unlocked:
     }
 }
 - (BOOL)_ensureTier2HeapsLocked {
-    static constexpr uint32_t kTier2MaxTexSlots = 65536u;
     static constexpr uint32_t kTier2MaxSmpSlots = 4096u;
     if (!_dev) return NO;
     if (_tier2TexHeap.token_id == 0) {
-        const uint64_t texBytes = (uint64_t)kTier2MaxTexSlots * 64ULL;
+        const uint64_t texBytes = (uint64_t)nm::Tier2TextureSlots::capacity * NM_A740_BINDLESS_DESC_BYTES;
         if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, texBytes, 4096, NM_FMT_NONE,
                                  (uint32_t)texBytes, 1, (uint32_t)texBytes, 0, &_tier2TexHeap) != NM_V2_OK ||
             !_tier2TexHeap.cpu_ptr) {
             return NO;
         }
         memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
-        _tier2TexNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
     }
@@ -8643,18 +8644,20 @@ nmv2_ios_root_unlocked:
     _tier2HeapsReady.store(true, std::memory_order_release);
     return YES;
 }
+- (void)_releaseTier2TexSlotLocked:(uint32_t)slot count:(uint32_t)count {
+    memset((uint8_t *)_tier2TexHeap.cpu_ptr + slot * NM_A740_BINDLESS_DESC_BYTES, 0,
+           count * NM_A740_BINDLESS_DESC_BYTES);
+    _tier2TexSlots.release(slot, count);
+}
 - (void)_drainRetiredTier2SlotsLocked {
     if (!_dev) return;
     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
-    while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
-        const uint32_t s = _tier2TexRetireQueue.front().second;
+    while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().fence <= completed) {
+        const auto span = _tier2TexRetireQueue.front();
         _tier2TexRetireQueue.pop_front();
-        if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
-            _tier2TexFreeSlots.push_back(s);
-        }
+        [self _releaseTier2TexSlotLocked:span.first count:span.count];
     }
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
@@ -8665,40 +8668,28 @@ nmv2_ios_root_unlocked:
         }
     }
 }
-- (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
-    static constexpr uint32_t kTier2MaxTexSlots = 65536u;
-    if (!dwords) return 0u;
-    uint32_t slot = 0u;
+- (uint32_t)_allocTier2TexSlots:(uint32_t)count descriptors:(const uint32_t *)words {
     NMV2_LOCK_RAW(_tier2HeapLock) {
         if (![self _ensureTier2HeapsLocked]) return 0u;
-        if (_tier2TexFreeSlots.empty() && !_tier2TexRetireQueue.empty()) {
-            [self _drainRetiredTier2SlotsLocked];
-        }
-        if (!_tier2TexFreeSlots.empty()) {
-            slot = _tier2TexFreeSlots.back();
-            _tier2TexFreeSlots.pop_back();
-        } else if (_tier2TexNextSlot < kTier2MaxTexSlots) {
-            slot = _tier2TexNextSlot++;
-        } else {
-            return 0u;
-        }
-        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
+        if (!_tier2TexRetireQueue.empty()) [self _drainRetiredTier2SlotsLocked];
+        const uint32_t slot = _tier2TexSlots.allocate(count);
+        if (!slot) return 0u;
+        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + slot * NM_A740_BINDLESS_DESC_BYTES, words,
+               count * NM_A740_BINDLESS_DESC_BYTES);
         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+        return slot;
     }
-    return slot;
 }
-- (void)_freeTier2TexSlot:(uint32_t)slot {
-    if (slot == 0u || slot >= 65536u) return;
+- (void)_freeTier2TexSlot:(uint32_t)slot count:(uint32_t)count {
     uint64_t submitted = 0ULL, completed = 0ULL;
     const BOOL hasFence = (_dev && nm_v2_device_fence_state(_dev, &submitted, &completed) == NM_V2_OK);
     NMV2_LOCK_RAW(_tier2HeapLock) {
         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr) {
             if (hasFence && submitted > completed) {
-                _tier2TexRetireQueue.push_back({submitted, slot});
+                _tier2TexRetireQueue.push_back({submitted, slot, count});
             } else {
-                memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
-                _tier2TexFreeSlots.push_back(slot);
+                [self _releaseTier2TexSlotLocked:slot count:count];
             }
         }
     }
@@ -9684,13 +9675,24 @@ static void nm_v2_register_spi_protocols(void);
     // 0 = empty, 1 = being published, 2 = ready. Readers acquire on 2; the one publisher releases
     // after the descriptor words and VA are written, so no thread copies a half-written descriptor.
     std::atomic<uint8_t> _cachedA740DescState;
+    // Lazily packed tail (levels 1..N-1), shared by direct and argument-buffer
+    // bindings. The texture's purge lock protects both the cache and its backing.
+    std::unique_ptr<uint32_t[]> _mipDescriptorTail;
     uint32_t _tier2TexSlot;
     pid_t _responsiblePid;
     NMV2YCbCrConvBox *_ycbcrConv;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords level:(NSUInteger)level;
+- (BOOL)_copyMipTail:(uint32_t *)outDwords;
 @end
+
+static inline uint32_t nm_v2_tier2_tex_count(NMV2Texture *tex) {
+    MTLTextureDescriptor *d = tex->_desc;
+    if (d.usage != MTLTextureUsageUnknown && !(d.usage & MTLTextureUsageShaderWrite)) return 1;
+    return (uint32_t)std::max<NSUInteger>(1, d.mipmapLevelCount);
+}
 
 static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
     if (!tex) return 1u;
@@ -10097,6 +10099,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     BOOL _hasReflectedSlotMask;
     BOOL _usesArgbufSlots;
     BOOL _usesBufferVaTable;
+    nm::mip::Layout _mipWrites;
     uint32_t _dynTgSlotCount;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _usesDescSet1;
@@ -10275,6 +10278,7 @@ struct NMV2ArgBufTable {
     uint32_t _subgroupSize;
     BOOL _usesArgbufSlots;
     BOOL _usesBufferVaTable;
+    nm::mip::Layout _mipWrites;
     uint32_t _dynTgSlotCount;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _hasBindingReflection;
@@ -11053,6 +11057,11 @@ enum : uint32_t {
 @end
 
 static constexpr uint32_t kNMV2MaxTextureSlots = 128;
+static_assert(kNMV2MaxTextureSlots == nm::mip::textures);
+static_assert(NM_A740_BINDLESS_SLOT_COUNT == nm::mip::slot(2));
+static_assert(NM_A740_SLOT_ARGBUF_BASE >= nm::mip::slot(0) + nm::mip::levels);
+static_assert(NM_A740_BINDLESS_ARGBUF_SLOT_COUNT == nm::mip::after_arguments);
+static_assert(NM_A740_MAX_MIP_LEVELS <= nm::mip::levels);
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
 static constexpr uint32_t kNMV2MaxViewports = 16;
 
@@ -11169,7 +11178,11 @@ struct NMV2RenderSlotTable {
     BOOL _curBatchHasGpuBufferWrite;
     BOOL _hasEventWaits;
     BOOL _hasDirectCaptureWrite;   // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd / WebKit)
+    nm::SurfaceTailWait _surfaceTailWait;
     BOOL _wroteSurface;            // this CB writes an IOSurface, and this is not WindowServer
+#if defined(NM_V2_HOST_TEST)
+    std::atomic<uint32_t> _testTailWaitCalls;
+#endif
     uint64_t _lastFence;           // the fence of its last submission, known before it reports scheduled
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
@@ -11295,6 +11308,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 @public
     id<MTLResource> _resource;
     MTLResourceUsage _usage;
+    BOOL _writeConsumed;
 }
 @end
 @implementation NMV2DeclaredResourceEntry
@@ -13507,20 +13521,24 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
     if (slot == 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
-        uint32_t dwords[16];
-        if (st && [self _packA740Descriptor:dwords]) {
-            const uint32_t newSlot = [st _allocTier2TexSlotWithDwords:dwords];
+        const uint32_t count = nm_v2_tier2_tex_count(self);
+        uint32_t words[nm::mip::levels * 16];
+        if (count > nm::mip::levels) return MTLResourceID{0};
+        if (st && [self _packA740Descriptor:words] && (count == 1 || [self _copyMipTail:words + 16])) {
+            const uint32_t newSlot = [st _allocTier2TexSlots:count descriptors:words];
             if (newSlot != 0u) {
                 uint32_t expected = 0u;
                 if (__atomic_compare_exchange_n(&_tier2TexSlot, &expected, newSlot, false,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     slot = newSlot;
                 } else {
-                    [st _freeTier2TexSlot:newSlot];
+                    [st _freeTier2TexSlot:newSlot count:count];
                     slot = expected;
                 }
             }
         }
+        // A resource token is not a descriptor span and may name a different texture.
+        if (!slot && count > 1) return MTLResourceID{0};
     }
     if (slot != 0u) return MTLResourceID{(uint64_t)slot};
     uint64_t fallbackTok = 0ULL;
@@ -13634,6 +13652,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         _ownedPoolEpoch = 0ULL;
         _ownedPoolAllocBytes = 0ULL;
         oldSlot = __atomic_exchange_n(&_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+        _mipDescriptorTail.reset();
         _cachedA740DescGpuVa = 0ULL;
         _cachedA740DescState.store(0u, std::memory_order_release);
         _backingPurged = YES;
@@ -13644,7 +13663,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     }
     if (oldSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (st) [st _freeTier2TexSlot:oldSlot];
+        if (st) [st _freeTier2TexSlot:oldSlot count:nm_v2_tier2_tex_count(self)];
     }
     if (toDestroy.token_id != 0 && dev) {
         nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
@@ -13680,6 +13699,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                 _ownedPoolAllocBytes = 0ULL;
             }
             oldSlot = __atomic_exchange_n(&_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+            _mipDescriptorTail.reset();
             _cachedA740DescGpuVa = 0ULL;
             _cachedA740DescState.store(0u, std::memory_order_release);
             _backingPurged = YES;
@@ -13689,7 +13709,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         }
         if (st) {
             if (untrack) [st _untrackVolatileResource:self expectedGen:newGen];
-            if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot];
+            if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot count:nm_v2_tier2_tex_count(self)];
         }
         if (toDestroy.token_id != 0) {
             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -13785,6 +13805,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                                 _res = info;
                                 _backingPurged = NO;
                                 _purgeableState = MTLPurgeableStateNonVolatile;
+                                _mipDescriptorTail.reset();
                                 _cachedA740DescGpuVa = 0ULL;
                                 _cachedA740DescState.store(0u, std::memory_order_release);
                                 _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
@@ -14889,6 +14910,26 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
         return YES;
     }
+    return [self _packA740Descriptor:outDwords level:0];
+}
+- (BOOL)_copyMipTail:(uint32_t *)outDwords {
+    const NSUInteger count = _desc.mipmapLevelCount;
+    if (count <= 1) return YES;
+    NMV2_LOCK_RAW(_purgeLock) {
+        if (_backingPurged) return NO;
+        if (!_mipDescriptorTail) {
+            std::unique_ptr<uint32_t[]> words(new (std::nothrow) uint32_t[(count - 1) * 16]);
+            if (!words) return NO;
+            for (NSUInteger level = 1; level < count; ++level) {
+                if (![self _packA740Descriptor:words.get() + (level - 1) * 16 level:level]) return NO;
+            }
+            _mipDescriptorTail = std::move(words);
+        }
+        memcpy(outDwords, _mipDescriptorTail.get(), (count - 1) * NM_A740_BINDLESS_DESC_BYTES);
+        return YES;
+    }
+}
+- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords level:(NSUInteger)level {
     NmA740TextureDescParams p{};
     p.gpu_va = _res.gpu_va;
     p.plane1_gpu_va = _plane1Res.gpu_va;
@@ -14915,6 +14956,22 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
     p.chroma_midpoint_x = 1;
     p.chroma_midpoint_y = 1;
+    if (level) {
+        // Reuse the blit path's view-relative offsets, including array and 3D slice pitches.
+        uint64_t offset;
+        NSUInteger pitch, width, height;
+        if (![self _resolveMipLevel:level slice:0 outOffset:&offset outPitch:&pitch outWidth:&width outHeight:&height]) return NO;
+        p.gpu_va += offset;
+        p.width = (uint32_t)width;
+        p.height = (uint32_t)height;
+        p.stride_bytes = (uint32_t)pitch;
+        p.mip_levels = 1;
+        if (p.tex_type == NM_A740_TEX_3D) p.depth_or_layers = std::max(1u, p.depth_or_layers >> level);
+        if (needsExplicitArrayPitch) {
+            p.array_pitch_bytes = (uint32_t)[self _sliceStrideForMipLevel:level pitch:pitch height:height];
+        }
+        return nm_v2_pack_texture_descriptor_ex(&p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;
+    }
     // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
     // must never write the shared cache while another thread copies it.
     uint32_t localDesc[16];
@@ -14934,7 +14991,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
 - (void)dealloc {
     if (_tier2TexSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (st) [st _freeTier2TexSlot:_tier2TexSlot];
+        if (st) [st _freeTier2TexSlot:_tier2TexSlot count:nm_v2_tier2_tex_count(self)];
         _tier2TexSlot = 0u;
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -17652,6 +17709,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             return NO;
         }
 
+        const NmAirReflection &r = compiled.reflection;
+        nm::mip::Layout mipWrites{};
+        for (uint32_t i = 0; i < r.binding_count && r.bindings; ++i) {
+            const NmAirBinding &b = r.bindings[i];
+            if (b.kind != NM_AIR_BIND_TEX_MIP_TABLE) continue;
+            if (r.stage != NM_AIR_STAGE_COMPUTE || b.desc_set != 0 || b.access != NM_AIR_ACCESS_WRITE ||
+                !mipWrites.append(b.metal_index, b.desc_slot, b.buffer_size)) {
+                nm_air_shader_free(&compiled);
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"invalid compute mip table");
+                return NO;
+            }
+        }
         if (fn->_hasAirCompiled) {
             if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
             fn->_airCompiledOwner = nil;
@@ -17660,7 +17729,6 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_airCompiled = compiled;
         memcpy(fn->_fcHash, localFcHash, 32);
 
-        const NmAirReflection &r = compiled.reflection;
         memcpy(fn->_bitCodeHash, r.binary_sha256, 32);
         fn->_constlenVec4s = r.constlen_vec4s;
         fn->_instrlenBlocks = r.instrlen_blocks ? r.instrlen_blocks : (uint32_t)((compiled.ir3_byte_count + 127u) / 128u);
@@ -17771,6 +17839,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_hasReflectedSlotMask = YES;
         fn->_usesArgbufSlots = NO;
         fn->_usesBufferVaTable = NO;
+        fn->_mipWrites = mipWrites;
         fn->_dynTgSlotCount = 0u;
         fn->_usesDescSet1 = ((req.flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0u);
         fn->_hasBindingReflection = YES;
@@ -17789,6 +17858,12 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             const NmAirBinding &b = r.bindings[i];
             if (b.desc_set == 1u) {
                 fn->_usesDescSet1 = YES;
+            }
+            // Tables beyond slot 1279 are still direct texture bindings.
+            if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+                if (b.metal_index < 64u) fn->_rwTexSlotMaskLo |= (1ULL << b.metal_index);
+                else fn->_rwTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
+                continue;
             }
             if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE) {
                 fn->_usesArgbufSlots = YES;
@@ -19270,6 +19345,7 @@ static void nm_v2_copy_compiled_shader_state(NMV2Function *dst, NMV2Function *sr
     dst->_hasReflectedSlotMask = src->_hasReflectedSlotMask;
     dst->_usesArgbufSlots = src->_usesArgbufSlots;
     dst->_usesBufferVaTable = src->_usesBufferVaTable;
+    dst->_mipWrites = src->_mipWrites;
     dst->_dynTgSlotCount = src->_dynTgSlotCount;
     memcpy(dst->_dynTgSlots, src->_dynTgSlots, sizeof(dst->_dynTgSlots));
     dst->_usesDescSet1 = src->_usesDescSet1;
@@ -21118,7 +21194,53 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
     }
 }
 
+#if defined(NM_V2_HOST_TEST)
+extern "C" uint32_t nm_v2_host_test_tail_wait_calls(id<MTLCommandBuffer> cb) {
+    return ((NMV2CommandBuffer *)cb)->_testTailWaitCalls.load();
+}
+#endif
+
+// Use the existing opt-in trace, not LOG_SLOW_SUBMIT_MS (which itself waits for the GPU).
+static void nm_v2_trace_fence(uint64_t seq, const char *reason, uint64_t fence, uint64_t start, int32_t rc,
+                              bool shared = false) {
+    const uint64_t end = nm_v2_uptime_ns();
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    nm_v2_tracef("TRC fence cb=%llu fence=%llu tid=%llu reason=%s start=%llu ns=%llu rc=%d shared=%d",
+                 seq, fence, tid, reason, start, end - start, rc, shared);
+}
+
+static int32_t nm_v2_wait_traced(NmV2Device *dev, uint64_t fence, uint64_t budget,
+                                 uint64_t seq, const char *reason) {
+    if (!nm_v2_diag_trace_enabled()) return nm_v2_wait_fence(dev, fence, budget);
+    const uint64_t start = nm_v2_uptime_ns();
+    const int32_t rc = nm_v2_wait_fence(dev, fence, budget);
+    nm_v2_trace_fence(seq, reason, fence, start, rc);
+    return rc;
+}
+
 @implementation NMV2CommandBuffer
+- (int32_t)_waitForTail:(uint64_t)fence device:(NmV2Device *)dev budget:(uint64_t)budget reason:(const char *)reason {
+    const bool trace = nm_v2_diag_trace_enabled();
+    const uint64_t start = trace ? nm_v2_uptime_ns() : 0;
+    bool shared = true;
+    auto waitFence = [&](uint64_t remaining) {
+        shared = false;
+#if defined(NM_V2_HOST_TEST)
+        ++_testTailWaitCalls;
+#endif
+        return nm_v2_wait_fence(dev, fence, remaining);
+    };
+    // Published before _markSubmitDone / _markScheduledHandlersDone. Only
+    // waitUntilScheduled and retirement of this exact tail can share success.
+    const bool eligible = _wroteSurface && fence == _lastFence && dev == _deviceState->_dev;
+    const int32_t rc = eligible ? _surfaceTailWait.wait(budget, waitFence) : waitFence(budget);
+    if (trace) {
+        nm_v2_trace_fence(_cbSeqId, reason, fence, start, rc, shared);
+    }
+    return rc;
+}
+
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
@@ -23001,10 +23123,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     }
                     uint64_t segFence = 0;
                     BOOL segPreFault = NO;
+                    const uint64_t segStart = nm_v2_diag_trace_enabled() ? nm_v2_uptime_ns() : 0;
                     const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
                                                                   batch:seg->_batch
                                                                outFence:&segFence
                                                              outFaulted:&segPreFault];
+                    if (segStart) nm_v2_trace_fence(_cbSeqId, "submit-segment", segFence, segStart, crc);
                     if (segPreFault) {
                         if (segLeaseId != 0ULL) [st _endInFlightDirectLease:segLeaseId fenceRetired:YES];
                         if (segResHeld) [st _releaseShadowReservationsForEntries:mergedSegSyncs];
@@ -23041,7 +23165,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     int32_t segWaitRc = NM_V2_OK;
                     if (segFence != 0) {
                         if (needSyncSegWait) {
-                            segWaitRc = nm_v2_wait_fence(st->_dev, segFence, remainingWaitNs());
+                            segWaitRc = nm_v2_wait_traced(st->_dev, segFence, remainingWaitNs(), _cbSeqId, "segment");
                             if (segWaitRc != NM_V2_OK) {
                                 segRetired = NO;
                                 allSubmittedFencesRetired = NO;
@@ -23097,10 +23221,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                         if (!needSyncSegWait && segFence != 0 && st->_completionQueue) {
                             NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
                             const uint64_t waitSegFence = segFence;
+                            const uint64_t signalSeq = _cbSeqId;
                             NMV2BackendBox *sigBox = st->_backendBox;
                             dispatch_block_t sigBlock = ^{
                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
-                                if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
+                                if (sigDev && nm_v2_wait_traced(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns(), signalSeq, "signal") == NM_V2_OK) {
                                     for (NMV2PendingEventOp *sig in asyncSigs) {
                                         if (sig->_event) {
                                             [sig->_event _signalFromGpuOrCpu:sig->_value];
@@ -23311,10 +23436,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _committingTailBatch = YES;
         }
         BOOL tailPreFault = NO;
+        const uint64_t tailStart = nm_v2_diag_trace_enabled() ? nm_v2_uptime_ns() : 0;
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
                                           outFence:&submittedFence
                                         outFaulted:&tailPreFault];
+        if (tailStart) nm_v2_trace_fence(_cbSeqId, "submit", submittedFence, tailStart, commitRc);
         if (tailPreFault) {
             if (tailDirectLeaseId != 0ULL) {
                 [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
@@ -23369,7 +23496,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if ((sSyncSubmit || sSlowSubmitMs > 0.0) &&
             commitRc == NM_V2_OK && submittedFence != 0ULL) {
             const double tWait0 = nm_v2_uptime_sec();
-            const int32_t swrc = nm_v2_wait_fence(st->_dev, submittedFence, nm_v2_fence_wait_timeout_ns());
+            const int32_t swrc = nm_v2_wait_traced(st->_dev, submittedFence, nm_v2_fence_wait_timeout_ns(), _cbSeqId, "diagnostic");
             const double waitMs = (nm_v2_uptime_sec() - tWait0) * 1000.0;
             if (sLogAllSubmits || (sSlowSubmitMs > 0.0 && waitMs >= sSlowSubmitMs)) {
                 nm_v2_diag_logf("FENCE-DONE #%llu fence=%llu wrc=%d ms=%.2f draws=%u dispatches=%u segs=%lu rp=%ux%u(mrt=%u,lay=%u) cs=(%ux%u@%ux%u,pvt=%u,reg=%u)",
@@ -23404,7 +23531,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent && commitRc == NM_V2_OK && st && st->_dev, 0)) {
         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
         if (capFence != 0ULL) {
-            (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
+            (void)nm_v2_wait_traced(st->_dev, capFence, nm_v2_fence_wait_timeout_ns(), _cbSeqId, "capture");
         }
     }
 
@@ -23510,7 +23637,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         int32_t finalRc = commitRc;
         BOOL allRetired = allSubmittedFencesRetired;
         if (submittedFence != 0 && st && st->_dev) {
-            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+            const int32_t wrc = [self _waitForTail:submittedFence device:st->_dev budget:remainingWaitNs() reason:"shadow"];
             const BOOL tailRetired = (wrc == NM_V2_OK);
             allRetired = (allSubmittedFencesRetired && tailRetired);
             finalRc = (wrc == NM_V2_ERR_TIMEOUT)
@@ -23574,7 +23701,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     } else if (submittedFence != 0 && st && st->_dev) {
         if (st->_completionQueue) {
             [st _dispatchCompletion:^{
-                const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+                const int32_t wrc = [self _waitForTail:submittedFence device:st->_dev budget:remainingWaitNs() reason:"completion"];
                 const BOOL tailRetired = (wrc == NM_V2_OK);
                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
                     ? NM_V2_ERR_TIMEOUT
@@ -23588,7 +23715,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                           tailDirectLeaseId:tailDirectLeaseId];
             }];
         } else {
-            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+            const int32_t wrc = [self _waitForTail:submittedFence device:st->_dev budget:remainingWaitNs() reason:"inline"];
             const BOOL tailRetired = (wrc == NM_V2_OK);
             const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
                 ? NM_V2_ERR_TIMEOUT
@@ -23884,7 +24011,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         fence = _lastFence;
     }
     if (wroteSurface && fence != 0ULL && st && st->_dev) {
-        (void)nm_v2_wait_fence(st->_dev, fence, nm_v2_fence_wait_timeout_ns());
+        (void)[self _waitForTail:fence device:st->_dev budget:nm_v2_fence_wait_timeout_ns() reason:"scheduled"];
     }
 }
 - (void)waitUntilCompleted {
@@ -27776,6 +27903,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!_csHasEmittedBindless || !_lastCsBindlessPso ||
         _lastCsBindlessPso->_usesArgbufSlots != pso->_usesArgbufSlots ||
         _lastCsBindlessPso->_usesBufferVaTable != pso->_usesBufferVaTable ||
+        !_lastCsBindlessPso->_mipWrites.matches(pso->_mipWrites) ||
         pso->_dynTgSlotCount >= 2u ||
         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
         _lastCsBindlessPso->_maxBindlessSlot < pso->_maxBindlessSlot ||
@@ -28086,45 +28214,34 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _tier2HeapsBound = NO;
     _hasLastDpWords = NO;
 }
+- (BOOL)_recordComputeDeclaration:(NMV2DeclaredResourceEntry *)entry {
+    const BOOL write = (entry->_usage & MTLResourceUsageWrite) != 0;
+    auto record = [&](const NmV2ResourceInfo &r) -> BOOL {
+        if (!r.token_id) return YES;
+        const int32_t rc = nm_v2_batch_use_resource(_cmdBuf->_batch, r.token_id, r.token_generation,
+                                                     r.token_kind, r.token_flags, write);
+        if (rc == NM_V2_OK) return YES;
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute useResource failed");
+        }
+        return NO;
+    };
+    if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
+        if (!record(((NMV2Buffer *)entry->_resource)->_res)) return NO;
+        if (write) _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+    } else {
+        NMV2Texture *t = (NMV2Texture *)entry->_resource;
+        if (!record(t->_res) || !record(t->_plane1Res)) return NO;
+        nm_v2_pin_ycbcr_backings_for_use_resource(_cmdBuf, t, write, @"compute useResource YCbCr backing failed");
+    }
+    entry->_writeConsumed = NO;
+    return YES;
+}
 - (void)_replayDeclaredResourcesToCurrentBatch {
     _tier2HeapsBound = NO;
     if (!_cmdBuf || !_cmdBuf->_batch) return;
     for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
-        if (!entry || !entry->_resource) continue;
-        const uint32_t isWrite = (entry->_usage & MTLResourceUsageWrite) ? 1u : 0u;
-        if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
-            NMV2Buffer *b = (NMV2Buffer *)entry->_resource;
-            if (b->_res.token_id != 0) {
-                nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
-                                         b->_res.token_kind, b->_res.token_flags, isWrite);
-                if (isWrite != 0u) {
-                    _cmdBuf->_curBatchHasGpuBufferWrite = YES;
-                }
-            }
-        } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
-            NMV2Texture *t = (NMV2Texture *)entry->_resource;
-            if (t->_res.token_id != 0) {
-                const int32_t rc = nm_v2_batch_use_resource(
-                    _cmdBuf->_batch, t->_res.token_id, t->_res.token_generation,
-                    t->_res.token_kind, t->_res.token_flags, isWrite);
-                if (rc != NM_V2_OK) {
-                    NMV2_LOCK(_cmdBuf) {
-                        if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute replay useResource texture failed");
-                    }
-                }
-            }
-            if (t->_plane1Res.token_id != 0) {
-                const int32_t p1rc = nm_v2_batch_use_resource(
-                    _cmdBuf->_batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                    t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWrite);
-                if (p1rc != NM_V2_OK) {
-                    NMV2_LOCK(_cmdBuf) {
-                        if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(p1rc, @"compute replay useResource YCbCr plane1 failed");
-                    }
-                }
-            }
-            nm_v2_pin_ycbcr_backings_for_use_resource(_cmdBuf, t, isWrite, @"compute replay useResource YCbCr backing failed");
-        }
+        if (![self _recordComputeDeclaration:entry]) return;
     }
     for (NMV2Heap *h in _declaredHeaps) {
         if (h && h->_res.token_id != 0) {
@@ -28143,7 +28260,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
-    const uint32_t isWrite = isWriteBool ? 1u : 0u;
+    if (!isWriteBool) usage &= ~MTLResourceUsageWrite;
     std::vector<NMV2CmdPhysAccess> resAcc;
     if ([resource isKindOfClass:[NMV2Buffer class]]) {
         NMV2Buffer *b = (NMV2Buffer *)resource;
@@ -28214,50 +28331,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     if (!_declaredResources) _declaredResources = [[NSMutableArray alloc] init];
-    if (existingEntry) {
-        existingEntry->_usage |= usage;
-    } else {
-        NMV2DeclaredResourceEntry *ne = [[NMV2DeclaredResourceEntry alloc] init];
-        ne->_resource = resource;
-        ne->_usage = usage;
-        [_declaredResources addObject:ne];
+    if (!existingEntry) {
+        existingEntry = [[NMV2DeclaredResourceEntry alloc] init];
+        existingEntry->_resource = resource;
+        [_declaredResources addObject:existingEntry];
     }
+    existingEntry->_usage |= usage;
     [_cmdBuf->_retainedObjects addObject:resource];
 
     if (didSplit) {
         [self _resetComputeBatchStateOnSplit];
         [self _replayDeclaredResourcesToCurrentBatch];
-        return;
-    }
-
-    if ([resource isKindOfClass:[NMV2Buffer class]]) {
-        NMV2Buffer *b = (NMV2Buffer *)resource;
-        nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
-                                 b->_res.token_kind, b->_res.token_flags, isWrite);
-        if (isWrite != 0u) {
-            _cmdBuf->_curBatchHasGpuBufferWrite = YES;
-        }
-    } else if ([resource isKindOfClass:[NMV2Texture class]]) {
-        NMV2Texture *t = (NMV2Texture *)resource;
-        const int32_t rc = nm_v2_batch_use_resource(
-            _cmdBuf->_batch, t->_res.token_id, t->_res.token_generation,
-            t->_res.token_kind, t->_res.token_flags, isWrite);
-        if (rc != NM_V2_OK) {
-            NMV2_LOCK(_cmdBuf) {
-                if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute useResource texture failed");
-            }
-        }
-        if (t->_plane1Res.token_id != 0) {
-            const int32_t p1rc = nm_v2_batch_use_resource(
-                _cmdBuf->_batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWrite);
-            if (p1rc != NM_V2_OK) {
-                NMV2_LOCK(_cmdBuf) {
-                    if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(p1rc, @"compute useResource YCbCr plane1 failed");
-                }
-            }
-        }
-        nm_v2_pin_ycbcr_backings_for_use_resource(_cmdBuf, t, isWrite, @"compute useResource YCbCr backing failed");
+    } else {
+        [self _recordComputeDeclaration:existingEntry];
     }
 }
 - (void)useResources:(const id<MTLResource> __nonnull [__nonnull])resources
@@ -28425,6 +28511,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
+    // useResource: persists across dispatches, but the planner consumes a
+    // declaration once. Re-record subsequent indirect writes so that it sees
+    // the dependency even when no direct texture or descriptor has changed.
+    for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
+        if (!(entry->_usage & MTLResourceUsageWrite)) continue;
+        if (entry->_writeConsumed && ![self _recordComputeDeclaration:entry]) return;
+        entry->_writeConsumed = YES;
+    }
     const BOOL pipelineJustChanged = _computePipelineDirty;
     if (![self _flushComputePipeline]) return;
     if (indirectBuf) {
@@ -28509,6 +28603,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 csPoolBytes = (size_t)NM_A740_BINDLESS_TABLE_BYTES;
             }
         }
+        csPoolBytes = std::max(csPoolBytes, (size_t)_pipeline->_mipWrites.end() * NM_A740_BINDLESS_DESC_BYTES);
         (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, csPoolBytes, YES, &descPool, &descPoolOff);
         if (!descPool || !descPool->_res.cpu_ptr) {
             NMV2_LOCK(_cmdBuf) {
@@ -28719,18 +28814,38 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
             if (!tex) return YES;
             anyBoundTex = YES;
-            if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
+            const uint32_t base = _pipeline->_mipWrites.base[t];
+            uint32_t *descriptor = slotPtr(NM_A740_SLOT_TEXTURE_BASE + t);
+            if (![tex _packA740Descriptor:descriptor]) {
                 nm_v2_oslog_err("cs.packTexDesc FAIL slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
                                 t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.pixelFormat,
                                 (unsigned long)tex->_desc.textureType,
                                 (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
                                 (unsigned long)tex->_bytesPerRow, (unsigned long long)tex->_res.gpu_va,
                                 (unsigned)tex->_layout);
-                if (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
+                if (base || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
                     NMV2_LOCK(_cmdBuf) {
                         _cmdBuf->_error = nm_make_error(
                             NM_V2_ERR_INVALID_ARG,
-                            [NSString stringWithFormat:@"compute shadowed texture slot %u descriptor pack failed", t]);
+                            [NSString stringWithFormat:@"compute texture slot %u descriptor pack failed", t]);
+                    }
+                    return NO;
+                }
+            }
+            if (base) {
+                const NSUInteger count = tex->_desc.mipmapLevelCount;
+                if (count > nm::mip::levels || (base + nm::mip::levels) * NM_A740_BINDLESS_DESC_BYTES > csPoolBytes) {
+                    NMV2_LOCK(_cmdBuf) {
+                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"invalid compute mip table size");
+                    }
+                    return NO;
+                }
+                memcpy(slotPtr(base), descriptor, NM_A740_BINDLESS_DESC_BYTES);
+                // Unused entries remain null in the zero-initialized slice.
+                if (![tex _copyMipTail:slotPtr(base + 1)]) {
+                    NMV2_LOCK(_cmdBuf) {
+                        _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                            [NSString stringWithFormat:@"cannot pack mip descriptors for texture %u", t]);
                     }
                     return NO;
                 }
@@ -38675,6 +38790,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
     NMV2_LOCK(src) {
+        fn->_mipWrites = src->_mipWrites;
         fn->_appleFunction = src->_appleFunction;
         fn->_glirData = src->_glirData;
         fn->_glirPluginData = src->_glirPluginData;
@@ -38834,6 +38950,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
         const uint64_t rwTexMasks[2] = { fn->_rwTexSlotMaskLo, fn->_rwTexSlotMaskHi };
         CC_SHA256_Update(&ctx, rwTexMasks, (CC_LONG)sizeof(rwTexMasks));
+        if (fn->_mipWrites.count) {
+            CC_SHA256_Update(&ctx, fn->_mipWrites.base, (CC_LONG)sizeof(fn->_mipWrites.base));
+        }
         const uint32_t tgCnt = std::min(fn->_dynTgSlotCount, kNMV2MaxComputeBufferSlots);
         CC_SHA256_Update(&ctx, &tgCnt, (CC_LONG)sizeof(tgCnt));
         if (tgCnt > 0u) {
@@ -38972,6 +39091,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_simdgroups32 = ((fn->_shaderFlags & (1u << 6)) != 0u);
     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
+    pso->_mipWrites = fn->_mipWrites;
     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
     memcpy(pso->_reflectedSlotMask, fn->_reflectedSlotMask, sizeof(pso->_reflectedSlotMask));
     pso->_hasReflectedSlotMask = fn->_hasReflectedSlotMask;

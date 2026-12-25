@@ -12,6 +12,8 @@
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/air_to_nir_cabi.h"
 
+#include "air_to_nir/mip_write.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -42,6 +44,13 @@ static const char *not_filled_in(const NmAirBinding &b) {
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    // A stale or malformed cache record must not address someone else's slots.
+    nm::mip::Layout layout{};
+    if (layout.append(128, 232, 16) || layout.append(0, 256, 16) || layout.append(0, 232, 15) ||
+        !layout.append(0, 232, 16) || layout.append(0, 216, 16) || layout.end() != 248) {
+        std::fprintf(stderr, "FAIL: mip table validation\n");
+        return 1;
+    }
     const uint32_t chips[3] = {NM_AIR_CHIP_ADRENO_829, NM_AIR_CHIP_ADRENO_840, NM_AIR_CHIP_ADRENO_830_KGSL};
     NmAirCompiler *comp[3] = {};
     for (int i = 0; i < 3; ++i) {
@@ -135,14 +144,29 @@ int main(int argc, char **argv) {
                     if (fixed(1024) != NM_AIR_ERR_IR3_COMPILE_FAILED) fail("unsafe fixed group accepted");
                     if (fixed(128) != NM_AIR_OK) fail("valid group failed after rejected variant");
                 }
+                nm::mip::Layout tables{};
                 for (uint32_t bi = 0; bi < a.reflection.binding_count; ++bi) {
                     const NmAirBinding &bd = a.reflection.bindings[bi];
+                    if (bd.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+                        if (d.stage != NM_AIR_STAGE_COMPUTE || bd.desc_set || bd.access != NM_AIR_ACCESS_WRITE ||
+                            !tables.append(bd.metal_index, bd.desc_slot, bd.buffer_size)) fail("invalid mip table");
+                        continue;
+                    }
                     if (const char *what = not_filled_in(bd)) {
                         char why[160];
                         std::snprintf(why, sizeof(why), "the front end does not fill this %s: kind %u index %u set %u slot %u",
                                       what, bd.kind, bd.metal_index, bd.desc_set, bd.desc_slot);
                         fail(why);
                     }
+                }
+                if (own && !std::strcmp(d.name, "mip_indirect")) {
+                    if (tables.count != 2 || tables.base[6] != 232 || tables.base[2] != 216)
+                        fail("indirect mip store must not allocate a direct table");
+                }
+                if (own && !std::strcmp(d.name, "mip_stores")) {
+                    if (tables.count != 4 || tables.base[3] != 232 || tables.base[0] != 216 ||
+                        tables.base[65] != 200 || tables.base[7] != 1280 || tables.base[1] ||
+                        tables.end() != 1296) fail("mip table order, reuse or size");
                 }
                 if (st[2] == NM_AIR_OK && (s[2].ir3_byte_count != a.ir3_byte_count ||
                                            std::memcmp(s[2].ir3_bytes, a.ir3_bytes, a.ir3_byte_count) != 0))

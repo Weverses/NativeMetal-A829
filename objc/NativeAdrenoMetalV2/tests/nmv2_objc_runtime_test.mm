@@ -28,6 +28,8 @@
 #include <pthread.h>
 
 #include "NativeMetalV2FFI.h"
+#include "../Tier2TextureSlots.hpp"
+#include "../SurfaceTailWait.hpp"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
@@ -3519,6 +3521,24 @@ static void test_small_multisample_targets_lowered_to_one_sample(id<MTLDevice> d
     printf("PASS: small 2x / 4x targets lowered to one sample report it and share a pass\n");
 }
 
+static void test_surface_tail_deadlines() {
+    nm::SurfaceTailWait failed;
+    assert(failed.wait(100, [](uint64_t) { return NM_V2_ERR_FAULT; }) == NM_V2_ERR_FAULT);
+    assert(failed.wait(100, [](uint64_t) { return NM_V2_ERR_TIMEOUT; }) == NM_V2_ERR_TIMEOUT);
+
+    nm::SurfaceTailWait held;
+    assert(held.wait(0, [](uint64_t ns) { assert(ns == 0); return NM_V2_ERR_TIMEOUT; }) == NM_V2_ERR_TIMEOUT);
+    // An overlapping, shorter wait must time out without retiring the owner's fence.
+    assert(held.wait(NSEC_PER_SEC, [&](uint64_t) {
+        assert(held.wait(NSEC_PER_MSEC, [](uint64_t) { return NM_V2_ERR_TIMEOUT; }) == NM_V2_ERR_TIMEOUT);
+        return NM_V2_OK;
+    }) == NM_V2_OK);
+    assert(held.wait(NSEC_PER_SEC, [](uint64_t) { return NM_V2_ERR_FAULT; }) == NM_V2_OK);
+    printf("PASS: surface tail timeout, fault and zero-budget poll do not grant retirement\n");
+}
+
+extern "C" uint32_t nm_v2_host_test_tail_wait_calls(id<MTLCommandBuffer> cb);
+
 // Metal lets a caller read an IOSurface once the command buffer that wrote it is scheduled. Where the kernel's IOSurface
 // lock does not wait for the GPU, -waitUntilScheduled has to: until the GPU is done if the buffer wrote a surface, and
 // not at all otherwise.
@@ -3571,6 +3591,10 @@ static void test_wait_until_scheduled_covers_iosurface_writes(id<MTLDevice> dev)
         }
         [cb waitUntilCompleted];
         assert(cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+        [cb waitUntilScheduled]; // AppKit asks again on the main thread after the worker.
+        const uint32_t calls = nm_v2_host_test_tail_wait_calls(cb);
+        printf("IOSurface=%d underlying tail waits=%u\n", (int)surface, calls);
+        assert(calls == 1);
     }
     CFRelease(surf);
     printf("PASS: -waitUntilScheduled waits for the GPU after IOSurface writes, and only then\n");
@@ -4081,6 +4105,31 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
         }
     }
     printf("PASS: depth/stencil buffer-texture copies green\n");
+}
+
+static void test_tier2_mip_spans(id<MTLDevice> dev) {
+    nm::Tier2TextureSlots slots;
+    const uint32_t end = nm::Tier2TextureSlots::capacity;
+    assert(slots.allocate(1) == 1 && slots.allocate(5) == 2 && slots.allocate(2) == 7);
+    assert(slots.allocate(end - 9) == 9 && !slots.allocate(1));
+    slots.release(2, 5);
+    slots.release(9, end - 9);
+    assert(slots.allocate(6) == 9);
+    slots.release(9, 6);
+    slots.release(7, 2); // joins both neighbours
+    slots.release(1, 1);
+    assert(slots.allocate(end - 1) == 1 && !slots.allocate(1));
+
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:64 height:64 mipmapped:YES];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> a = [dev newTextureWithDescriptor:d];
+    id<MTLTexture> b = [dev newTextureWithDescriptor:d];
+    const uint64_t i = a.gpuResourceID._impl, j = b.gpuResourceID._impl;
+    assert(i && j && i + d.mipmapLevelCount <= end && j + d.mipmapLevelCount <= end);
+    assert(i + d.mipmapLevelCount <= j || j + d.mipmapLevelCount <= i);
+    assert(a.gpuResourceID._impl == i && b.gpuResourceID._impl == j);
+    printf("PASS: Tier-2 mip spans are stable, disjoint and coalesce after release\n");
 }
 
 static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
@@ -6242,6 +6291,7 @@ int main() {
         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
         NMV2_RUN_TEST(test_small_multisample_targets_lowered_to_one_sample, dev);
+        NMV2_RUN_TEST(test_surface_tail_deadlines);
         NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
         NMV2_RUN_TEST(test_simdgroups_of_32_threads_are_reported, dev);
         NMV2_RUN_TEST(test_w4_pso_lru_and_air_mem_cache, dev);
@@ -6254,6 +6304,7 @@ int main() {
         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
 #endif
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
+        NMV2_RUN_TEST(test_tier2_mip_spans, dev);
         NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);
         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);

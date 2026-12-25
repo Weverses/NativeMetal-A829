@@ -70,7 +70,7 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *lod=nir_u2u32(&b_,args[6].ssa);
     const auto &ptr=args[1].ptr;
     nir_def *base=threadgroup_offset(ptr,ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_,0));
-    nir_def *texture=make_tex_mip_write_bindless_handle(args[0].ptr,lod);
+    nir_def *texture=make_tex_mip_write_bindless_handle(args[0].ptr,lod,GLSL_SAMPLER_DIM_2D,false);
     if (!texture) return false;
     meta_.has_imageblock_write = true;
     auto begin_axis = [&](unsigned axis) {

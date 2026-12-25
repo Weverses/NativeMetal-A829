@@ -92,3 +92,31 @@ kernel void deep_barrier(device uint *data [[buffer(0)]], uint i [[thread_positi
 #undef STEP
     data[i] = x;
 }
+
+// Two stores through a, a nonzero constant level, a high texture index,
+// and a fourth table above Tier 1. e only writes level zero.
+kernel void mip_stores(texture2d<float, access::write> a [[texture(3)]],
+                       texture2d<float, access::write> b [[texture(0)]],
+                       texture2d<float, access::write> c [[texture(65)]],
+                       texture2d<float, access::write> d [[texture(7)]],
+                       texture2d<float, access::write> e [[texture(1)]],
+                       uint i [[thread_position_in_grid]]) {
+    uint2 p(i & 7, 0);
+    a.write(float4(1), p, (i >> 3) & 3);
+    b.write(float4(2), p, 2);
+    c.write(float4(3), p, (i >> 3) & 3);
+    a.write(float4(4), p + uint2(0, 1), (i >> 3) & 3);
+    d.write(float4(5), p, (i >> 3) & 3);
+    e.write(float4(6), p);
+}
+
+struct MipOut { texture2d<float, access::write> t [[id(0)]]; };
+kernel void mip_indirect(constant MipOut &a [[buffer(1)]],
+                         texture2d_array<float, access::write> layers [[texture(6)]],
+                         texture3d<float, access::write> volume [[texture(2)]],
+                         uint i [[thread_position_in_grid]]) {
+    uint2 p(i >> 2, 0);
+    a.t.write(float4(1), p, i & 3);
+    layers.write(float4(2), p, 1, i & 3);
+    volume.write(float4(3), uint3(p, 1), i & 3);
+}

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#include "air_to_nir/mip_write.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -16,7 +17,7 @@
 
 // The front end of this repository writes descriptors at fixed slots (interface version 5). What the main repository's
 // compiler can place elsewhere needs the main repository's front end: pointers and textures promoted out of argument
-// buffers, buffers bound as ST6 UBOs, compacted slots, the table for writes to a chosen mip level, and imageblocks. All
+// buffers, buffers bound as ST6 UBOs, compacted slots, and imageblocks. Compute mip tables use only free slots. All
 // of it stays off, or is refused, until the front end here fills it in. 0 gives the main repository's behaviour, which
 // its unit tests expect.
 #ifndef NM_AIR_FRONT_FIXED_SLOTS
@@ -711,14 +712,14 @@ public:
             meta_.bindings.push_back(vb);
         }
 
-        if (mip_write_tex_index_ >= 0) {
+        for (uint32_t i = 0; i < mip_writes_.count; ++i) {
             NmAirBinding mb{};
             mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;
             mb.access = NM_AIR_ACCESS_WRITE;
-            mb.metal_index = static_cast<uint32_t>(mip_write_tex_index_);
+            mb.metal_index = mip_order_[i];
             mb.desc_set = stage_desc_set();
-            mb.desc_slot = 232u;
-            mb.buffer_size = 16u;
+            mb.desc_slot = mip_writes_.base[mb.metal_index];
+            mb.buffer_size = mip::levels;
             std::snprintf(mb.name, sizeof(mb.name), "%s", "__nm_tex_mip_table");
             meta_.bindings.push_back(mb);
         }
@@ -740,7 +741,8 @@ private:
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
     uint32_t imageblock_stride_ = 0;
-    int32_t mip_write_tex_index_ = -1;
+    mip::Layout mip_writes_{};
+    uint8_t mip_order_[mip::textures]{};
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -3183,27 +3185,55 @@ private:
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
     }
 
-    // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
-    // the descriptor's base mip level. For non-zero/dynamic lod writes on a direct bindless
-    // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
-    nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p, nir_def *lod) {
-        uint64_t lod_const = 0;
-        if (NM_AIR_FRONT_FIXED_SLOTS != 0 || !lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
+    // Image stores target the descriptor's base level. Select the level
+    // before the store, leaving ordinary level-zero stores on their fast path.
+    nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p, nir_def *lod,
+                                                 glsl_sampler_dim dim, bool is_array) {
+        uint64_t constant = 0;
+        if (!lod || (eval_const_u64(lod, constant) && constant == 0u) ||
+            (NM_AIR_FRONT_FIXED_SLOTS && entry_.stage != AirStage::Compute)) {
             return make_tex_bindless_handle(p);
         }
-        if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
-            if (mip_write_tex_index_ < 0) {
-                mip_write_tex_index_ = static_cast<int32_t>(p.metal_index);
-            } else if (mip_write_tex_index_ != static_cast<int32_t>(p.metal_index)) {
-                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                     "multiple distinct textures with non-zero/dynamic lod image writes in one shader");
+        // A writable Tier 2 texture owns a contiguous run in set 2. Its first
+        // descriptor still describes the entire view, so the hardware level
+        // count bounds the index even when the next slot is another texture.
+        if (NM_AIR_FRONT_FIXED_SLOTS && opts_.tier2_argbuf && p.kind == PtrKind::GlobalAddr) {
+            nir_def *base = make_clamped_tier2_slot(p, kTier2MaxTexSlots);
+            nir_tex_instr *query = nir_tex_instr_create(b_.shader, 1);
+            query->op = nir_texop_query_levels;
+            query->sampler_dim = dim;
+            query->is_array = is_array;
+            query->dest_type = nir_type_uint32;
+            query->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_bindless_handle_dynamic(2u, base));
+            nir_def_init(&query->instr, &query->def, 1, 32);
+            nir_builder_instr_insert(&b_, &query->instr);
+            nir_def *level = as_u32(lod);
+            nir_def *slot = nir_iadd(&b_, base, level);
+            nir_def *valid = nir_iand(&b_, nir_ine_imm(&b_, base, 0), nir_ult(&b_, level, &query->def));
+            valid = nir_iand(&b_, valid, nir_ult_imm(&b_, slot, kTier2MaxTexSlots));
+            return make_bindless_handle_dynamic(2u, nir_bcsel(&b_, valid, slot, nir_imm_int(&b_, 0)));
+        }
+        if (p.kind != PtrKind::Texture || (NM_AIR_FRONT_FIXED_SLOTS && p.desc_slot != 32u + p.metal_index)) {
+            return make_tex_bindless_handle(p);
+        }
+
+        const uint32_t t = p.metal_index;
+        if (t >= mip::textures) {
+            fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "mip write texture index out of range");
+            return nullptr;
+        }
+        if (!mip_writes_.base[t]) {
+            const uint32_t i = mip_writes_.count;
+            // The upstream compact allocator may already own slots 200..231.
+            if ((!NM_AIR_FRONT_FIXED_SLOTS && i) || !mip_writes_.append(t, mip::slot(i), mip::levels)) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "cannot allocate mip write table");
                 return nullptr;
             }
-            meta_.uses_bindless = true;
-            nir_def *clamped_lod = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, 15));
-            return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, clamped_lod, 232));
+            mip_order_[i] = static_cast<uint8_t>(t);
         }
-        return make_tex_bindless_handle(p);
+        meta_.uses_bindless = true;
+        nir_def *level = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, mip::levels - 1));
+        return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, level, mip_writes_.base[t]));
     }
 
     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
@@ -6981,7 +7011,7 @@ private:
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
             if (opts_.bindless) {
-                nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod);
+                nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod, store_dim, is_array);
                 if (!h) return false;
                 struct _nir_bindless_image_store_indices idx{};
                 idx.image_dim = store_dim;
