@@ -3600,6 +3600,64 @@ static void test_wait_until_scheduled_covers_iosurface_writes(id<MTLDevice> dev)
     printf("PASS: -waitUntilScheduled waits for the GPU after IOSurface writes, and only then\n");
 }
 
+// The Pad Mini's kernel can wait for the GPU in the CPU's lock of an IOSurface. Then -waitUntilScheduled comes back while
+// the GPU is still writing the surface, as with Apple's drivers. Not where the GPU writes a shadow of the surface: that is
+// copied into it only after the GPU is done.
+static void test_kernel_surface_sync_replaces_the_wait() {
+    if (!nmv2_mock_is_a829()) return;
+    const std::string mock = getenv("NM_V2_MOCK_DEVICE");
+    setenv("NM_V2_MOCK_DEVICE", "a829-surface-sync", 1);
+    id<MTLDevice> dev = nm_v2_create_host_test_device();
+    setenv("NM_V2_MOCK_DEVICE", mock.c_str(), 1);
+    assert(dev != nil);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    for (const size_t rowBytes : {(size_t)256, (size_t)272}) {
+        const bool shadowed = (rowBytes & 63) != 0;
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth: @(64),
+            (id)kIOSurfaceHeight: @(64),
+            (id)kIOSurfaceBytesPerElement: @(4),
+            (id)kIOSurfaceBytesPerRow: @(rowBytes),
+            (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+        });
+        assert(surf != nullptr);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:64
+                                                                                     height:64
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> whole = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+        id<MTLTexture> view = [whole newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+        assert(whole != nil && view != nil);
+        for (id<MTLTexture> target : {whole, view}) {
+            nm_v2_host_mock_hold_fences(1);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = target;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            [cb commit];
+            dispatch_semaphore_t back = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [cb waitUntilScheduled];
+                dispatch_semaphore_signal(back);
+            });
+            const int64_t patience = shadowed ? 200 * (int64_t)NSEC_PER_MSEC : 3 * (int64_t)NSEC_PER_SEC;
+            const bool cameBack = dispatch_semaphore_wait(back, dispatch_time(DISPATCH_TIME_NOW, patience)) == 0;
+            const MTLCommandBufferStatus status = cb.status;
+            nm_v2_host_mock_hold_fences(0);
+            assert(cameBack != shadowed);
+            assert(status < MTLCommandBufferStatusCompleted);
+            if (shadowed) assert(dispatch_semaphore_wait(back, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC)) == 0);
+            [cb waitUntilCompleted];
+            assert(cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+        }
+        CFRelease(surf);
+    }
+    printf("PASS: a kernel that waits in the IOSurface lock takes the wait over, except for shadows\n");
+}
+
 // MetalPerformanceShaders lays its partial results out by threadExecutionWidth.
 static void test_simdgroups_of_32_threads_are_reported(id<MTLDevice> dev) {
     for (bool groups : {false, true}) {
@@ -6293,6 +6351,7 @@ int main() {
         NMV2_RUN_TEST(test_small_multisample_targets_lowered_to_one_sample, dev);
         NMV2_RUN_TEST(test_surface_tail_deadlines);
         NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
+        NMV2_RUN_TEST(test_kernel_surface_sync_replaces_the_wait);
         NMV2_RUN_TEST(test_simdgroups_of_32_threads_are_reported, dev);
         NMV2_RUN_TEST(test_w4_pso_lru_and_air_mem_cache, dev);
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);

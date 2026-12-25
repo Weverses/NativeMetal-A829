@@ -12,7 +12,7 @@ use native_metal_schema::{
 
 use crate::abi::{
     access_flags, as_bytes, device_flags, manifest_flags, method, params_flags, status_page,
-    NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+    NativeAdrenoAbiBindSurface, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
     NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply,
@@ -698,6 +698,10 @@ pub struct MockXnuTransport {
     pub last_flex_wire_bytes: usize,
     /// Refuse Method 21 with `kIOReturnUnsupported` although `params_flags` advertises it.
     pub reject_manifest_flex: bool,
+    /// Refuse Method 22, as the kernel does for pages it has to clean around each submission.
+    pub reject_bind_surface: bool,
+    /// Method 22: import handle -> IOSurface ID. An entry goes with its BO.
+    pub bound_surfaces: BTreeMap<u64, u32>,
     pub last_manifest_flags: u32,
     pub last_manifest_accesses: Vec<(u64, u32, u32, u64)>,
     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
@@ -755,6 +759,8 @@ impl Default for MockXnuTransport {
             manifest_flex_submit_calls: 0,
             last_flex_wire_bytes: 0,
             reject_manifest_flex: false,
+            reject_bind_surface: false,
+            bound_surfaces: BTreeMap::new(),
             last_manifest_flags: 0,
             last_manifest_accesses: Vec::new(),
             last_submitted_buffers: Vec::new(),
@@ -809,6 +815,14 @@ impl MockXnuTransport {
         }
     }
 
+    /// The same tablet with a kernel whose IOSurface locks wait for the GPU (Method 22).
+    #[must_use]
+    pub fn opd2515_a829_surface_sync() -> Self {
+        let mut mock = Self::opd2515_a829();
+        mock.params_flags |= params_flags::SURFACE_SYNC | params_flags::IMPORT_RW_COHERENT;
+        mock
+    }
+
     /// Host-mock device selection by name or chip ID. Keep the KGSL ID intact
     /// so both A830 dispatch paths can be tested with the stock Y900 ABI.
     #[must_use]
@@ -816,6 +830,7 @@ impl MockXnuTransport {
         match name {
             Some("a840") | Some("0x44050a31") => Self::iceland_a840(),
             Some("a829") | Some("0x44030a20") => Self::opd2515_a829(),
+            Some("a829-surface-sync") => Self::opd2515_a829_surface_sync(),
             Some("a830" | "y900" | "0x44050000") => Self::y900_stock_a830(),
             Some("0x44050001") => Self {
                 device_info_override: Some(NativeAdrenoAbiDeviceInfo {
@@ -1094,6 +1109,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
             method::BO_FREE => {
                 let mut req = NativeAdrenoAbiBoFree::default();
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                self.bound_surfaces.remove(&req.handle);
                 if let Some(bo) = self.bos.remove(&req.handle) {
                     if let Some(tok) = bo.cpu_token {
                         self.tokens.remove(&tok);
@@ -1422,6 +1438,24 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 let b = as_bytes(&rep);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())
+            }
+            method::BIND_SURFACE => {
+                let refused = |status: u32| Err(XnuAdrenoError::IoKitError { method: abi_method, status: status as i32 });
+                if (self.params_flags & params_flags::SURFACE_SYNC) == 0 || self.reject_bind_surface {
+                    return refused(0xe000_02c7); // kIOReturnUnsupported
+                }
+                let mut req = NativeAdrenoAbiBindSurface::default();
+                if input.len() != size_of::<NativeAdrenoAbiBindSurface>() || !output.is_empty() {
+                    return refused(0xe000_02c2); // kIOReturnBadArgument
+                }
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                // A mapped import, once.
+                let import = self.bos.get(&req.handle).is_some_and(|bo| bo.imported_ptr.is_some() && bo.iova.is_some());
+                if !import || req.surface_id == 0 || req.reserved != 0 || self.bound_surfaces.contains_key(&req.handle) {
+                    return refused(0xe000_02c2);
+                }
+                self.bound_surfaces.insert(req.handle, req.surface_id);
+                Ok(0)
             }
             method::WAIT_FENCE => {
                 self.wait_fence_calls += 1;

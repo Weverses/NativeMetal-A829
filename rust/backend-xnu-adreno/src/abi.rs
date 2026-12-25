@@ -47,6 +47,8 @@ pub mod method {
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+    /// OPPO Pad Mini (OPD2515) kernel only, behind `params_flags::SURFACE_SYNC`.
+    pub const BIND_SURFACE: u32 = 22;
 }
 
 pub mod params_flags {
@@ -65,6 +67,9 @@ pub mod params_flags {
     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
+    /// Method 22 (`NativeAdrenoAbiBindSurface`) accepted: `IOSurfaceLock` of a bound surface, in any process, waits for
+    /// the submissions whose manifest lists the import as written. Far from the bits upstream hands out in order.
+    pub const SURFACE_SYNC: u32 = 1 << 16;
 }
 
 pub mod manifest_flags {
@@ -300,6 +305,15 @@ pub struct NativeAdrenoAbiSurfaceGenReply {
     pub surface_gen: u64,
 }
 
+/// Method 22: the import `handle` holds the pages of the IOSurface `surface_id`. No reply.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBindSurface {
+    pub handle: u64,
+    pub surface_id: u32,
+    pub reserved: u32,
+}
+
 /// M4.9 R2-1: 64-byte seqlock cache-line record at offset 0 of the RO `STAT` shared status page.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -334,6 +348,7 @@ const _: () = {
     assert!(size_of::<NativeAdrenoAbiSubmitBuffer>() == size_of::<NativeAdrenoAbiSubmitAccess>());
     assert!(size_of::<NativeAdrenoAbiSurfaceGenQuery>() == 8);
     assert!(size_of::<NativeAdrenoAbiSurfaceGenReply>() == 8);
+    assert!(size_of::<NativeAdrenoAbiBindSurface>() == 16);
     assert!(size_of::<NativeAdrenoSharedStatus>() == 64);
 };
 
@@ -566,6 +581,7 @@ unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifest {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifestFlexHdr {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenQuery {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBindSurface {}
 unsafe impl AbiWirePod for NativeAdrenoSharedStatus {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitReply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiWaitFence {}

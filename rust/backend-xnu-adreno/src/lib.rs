@@ -24,7 +24,8 @@ use native_metal_schema::{
 
 use crate::abi::{
     access_flags, as_bytes, as_bytes_mut, manifest_flags, map_flag, map_perm, method, params_flags,
-    status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+    status_page, NativeAdrenoAbiBindSurface, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply,
+    NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
     NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
@@ -863,6 +864,25 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// preserving userspace `MANAGED_NOCOPY` cache maintenance.
     pub fn needs_iosurface_seeds(&self) -> bool {
         self.manifest_submit_active() || self.scoped_submit_supported
+    }
+
+    /// Tells the kernel that the import `token` holds the pages of the IOSurface `surface_id`. `true`: from here on a CPU
+    /// lock of that surface waits for this connection's writes to it, so nothing has to be held back until the GPU is done.
+    /// `false`: a kernel without this, an import it cannot promise it for, or no manifest to list the write in.
+    pub fn bind_surface(&mut self, token: NmResourceToken, surface_id: u32) -> bool {
+        if (self.params.flags & params_flags::SURFACE_SYNC) == 0 || !self.manifest_submit_active() || surface_id == 0 {
+            return false;
+        }
+        let Some(bo) = self.bos.get(&token.id).filter(|bo| {
+            bo.token == token
+                && bo.is_imported
+                && bo.as_generation == self.address_space_generation
+                && (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE) != 0
+        }) else {
+            return false;
+        };
+        let req = NativeAdrenoAbiBindSurface { handle: bo.handle, surface_id, reserved: 0 };
+        self.transport.call_tunnel(method::BIND_SURFACE, as_bytes(&req), &mut []).is_ok()
     }
 
     #[doc(hidden)]
@@ -5110,6 +5130,64 @@ mod tests {
         assert_eq!(desc3.visibility.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
         assert_eq!(backend3.transport().last_mapped_writeback, Some(0));
         assert_eq!(backend3.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
+    }
+
+    #[test]
+    fn method22_binds_a_written_surface_and_its_writes_are_listed() {
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut pages: Vec<Box<Page>> = (0..2).map(|_| Box::new(Page([0u8; 4096]))).collect();
+        let addr: Vec<u64> = pages.iter_mut().map(|p| p.0.as_mut_ptr() as u64).collect();
+        let import = |address: u64, gpu_access_mask: u32| ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 16,
+            height: 16,
+            stride_bytes: 64,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask,
+                capability_flags: 0,
+            },
+            external_handle: Some(address),
+        };
+        let rw = map_perm::READ | map_perm::WRITE;
+        let nop = [0x7010_0001u32, 0u32];
+        let open = |tr: MockXnuTransport| XnuAdrenoBackend::new(tr, 1).unwrap();
+
+        let mut backend = open(MockXnuTransport::opd2515_a829_surface_sync());
+        let written = backend.allocate_or_import(&import(addr[0], rw)).unwrap().token;
+        let read = backend.allocate_or_import(&import(addr[1], map_perm::READ)).unwrap().token;
+        assert!(backend.bind_surface(written, 0x2a));
+        assert!(!backend.bind_surface(written, 0x2a), "the kernel takes an import once");
+        assert!(!backend.bind_surface(read, 0x2b), "the GPU cannot write it");
+        assert!(!backend.bind_surface(written, 0), "no surface");
+        let handle = backend.bos[&written.id].handle;
+        assert_eq!(backend.transport().bound_surfaces.iter().collect::<Vec<_>>(), [(&handle, &0x2a)]);
+        // The kernel waits for what the manifest calls written: the coherent import has to be in it, with the write bit.
+        let access = |token, is_write| ScopedImportAccess { token, is_write, cpu_tag: 0 };
+        backend.submit_ibs_with_manifest(&[&nop], &[access(written, true), access(read, false)], None, 1_000_000).unwrap();
+        let listed = backend.transport().last_manifest_accesses.clone();
+        assert_eq!(listed.iter().map(|a| (a.0, a.2 & access_flags::WRITE != 0)).collect::<Vec<_>>(), [(handle, true)]);
+        assert_ne!(backend.transport().last_manifest_flags & manifest_flags::COMPLETE, 0);
+        // Sampling it later is no write.
+        backend.submit_ibs_with_manifest(&[&nop], &[access(written, false)], None, 1_000_000).unwrap();
+        assert_eq!(backend.transport().last_manifest_accesses[0].2 & access_flags::WRITE, 0);
+        backend.free_bo(written).unwrap();
+        assert!(backend.transport().bound_surfaces.is_empty());
+
+        // A kernel without the flag is never asked, and a refusal is an answer.
+        for (tr, refuse) in [(MockXnuTransport::opd2515_a829(), false), (MockXnuTransport::opd2515_a829_surface_sync(), true)] {
+            let mut backend = open(tr);
+            backend.transport_mut().reject_bind_surface = refuse;
+            let token = backend.allocate_or_import(&import(addr[0], rw)).unwrap().token;
+            assert!(!backend.bind_surface(token, 0x2a));
+            assert!(backend.transport().bound_surfaces.is_empty());
+        }
     }
 
     #[test]

@@ -2450,6 +2450,32 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
     })
 }
 
+/// Tells the kernel which IOSurface the import `token_*` is. `NM_V2_OK`: a CPU lock of that surface now waits for the GPU's
+/// writes through this import, so they may be handed on right after the submission. `NM_V2_ERR_UNSUPPORTED`: it does not
+/// (older kernel, read-only import, or pages the kernel cleans itself), and the caller has to wait for the GPU as before.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_bind_iosurface(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    surface_id: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 || surface_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        let root_tok = g.root_bo_token(tok);
+        if g.backend.bind_surface(root_tok, surface_id) { NM_V2_OK } else { NM_V2_ERR_UNSUPPORTED }
+    })
+}
+
 fn resource_create_view_impl(
     dev: *mut NmV2Device,
     parent_id: u64,

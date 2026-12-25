@@ -1803,6 +1803,7 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     BOOL _chargedToIdleBudget;
     BOOL _destroyInFlight;
     BOOL _isNoCopyReservation;
+    BOOL _lockWaitsForGpu; // Set before publication: the kernel makes a CPU lock wait for the GPU's writes through this import
     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
 }
 @end
@@ -2277,6 +2278,22 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     });
     return sIsWs;
 }
+// Where a surface's pixels lie is fixed for its life. A lock taken only to ask for that must not wait until the GPU has
+// written them: this one is refused instead while the GPU's writes are pending, and the answer is the same without it.
+struct NMV2SurfaceLayoutLock {
+    static constexpr IOSurfaceLockOptions kOptions = kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync;
+    IOSurfaceRef surface;
+    IOReturn rc;
+    explicit NMV2SurfaceLayoutLock(IOSurfaceRef s) : surface(s), rc(IOSurfaceLock(s, kOptions, nullptr)) {}
+    NMV2SurfaceLayoutLock(const NMV2SurfaceLayoutLock &) = delete;
+    NMV2SurfaceLayoutLock &operator=(const NMV2SurfaceLayoutLock &) = delete;
+    ~NMV2SurfaceLayoutLock() { unlock(); }
+    bool answers() const { return rc == kIOReturnSuccess || rc == kIOReturnCannotLock; }
+    void unlock() {
+        if (rc == kIOReturnSuccess) IOSurfaceUnlock(surface, kOptions, nullptr);
+        rc = kIOReturnCannotLock;
+    }
+};
 // S18 F160: replayd also hands capture IOSurfaces back over IPC at scheduled time.
 static inline BOOL nm_v2_is_replayd_proc(void) {
     static BOOL sIsReplayd = NO;
@@ -2599,8 +2616,9 @@ struct NMV2CmdPhysAccess {
     NMV2PhysRange range;                 // always valid (byteExtent > 0)
     NmV2ResourceInfo directToken;        // valid when shadowRoot == nil
     BOOL isWrite;
-    BOOL syncDirectWrite = NO;           // S18 F160: capture write, wait GPU fence before IPC return (WindowServer / replayd / WebKit)
-    BOOL surfaceWrite = NO;              // writes an IOSurface outside WindowServer: -waitUntilScheduled waits for the GPU
+    BOOL syncDirectWrite = NO;           // S18 F160: capture write, submitted before -commit returns (WindowServer / replayd / WebKit)
+    BOOL captureWait = NO;               // ... and finished as well: the surface's lock does not wait for it
+    BOOL surfaceWrite = NO;              // writes an IOSurface whose lock does not wait: -waitUntilScheduled waits for the GPU
 };
 
 @interface NMV2ShadowSyncEntry : NSObject {
@@ -6555,8 +6573,18 @@ nmv2_ios_root_unlocked:
         }
     }
 
+    // Not for the compositor, which waits for what it captures itself (captureWait).
+    static const bool sKernelSyncOff = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_KERNEL_SURFACE_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const BOOL lockWaits = !sKernelSyncOff && iosurfaceId != 0u && !nm_v2_is_window_server_proc() &&
+        nm_v2_resource_bind_iosurface(_dev, rootInfo.token_id, rootInfo.token_generation, rootInfo.token_kind,
+                                      rootInfo.token_flags, iosurfaceId) == NM_V2_OK;
+
     [_ioSurfaceRootCond lock];
     pending->_res = rootInfo;
+    pending->_lockWaitsForGpu = lockWaits;
     pending->_gpuAccessMask = effGpuAccess ? effGpuAccess : 3u;
     pending->_lastSyncedSeed = initSyncedSeed;
     pending->_cacheEpoch = importEpoch;
@@ -11178,8 +11206,9 @@ struct NMV2RenderSlotTable {
     BOOL _curBatchHasGpuBufferWrite;
     BOOL _hasEventWaits;
     BOOL _hasDirectCaptureWrite;   // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd / WebKit)
+    BOOL _captureWriteWaits;       // ... whose lock does not wait for the GPU
     nm::SurfaceTailWait _surfaceTailWait;
-    BOOL _wroteSurface;            // this CB writes an IOSurface, and this is not WindowServer
+    BOOL _wroteSurface;            // this CB writes an IOSurface whose lock does not wait, and this is not WindowServer
 #if defined(NM_V2_HOST_TEST)
     std::atomic<uint32_t> _testTailWaitCalls;
 #endif
@@ -11728,6 +11757,13 @@ static uint32_t nm_v2_capsync_extra_skip_fourcc(void) {
     });
     return sSkip;
 }
+// The kernel makes a CPU lock of this surface wait for the GPU, so it can be handed on as soon as the write is submitted. A
+// shadow is copied back only after the GPU is done with it.
+static inline BOOL nm_v2_surface_lock_waits_for_gpu(NMV2Texture *base) {
+    while (base->_parentTexture) base = base->_parentTexture;
+    return base->_iosurfaceRoot && base->_iosurfaceRoot->_lockWaitsForGpu && !base->_iosurfaceShadowRoot &&
+           !base->_plane1ShadowRoot;
+}
 static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc() && !nm_v2_is_webkit_proc(), 1)) return NO;
     static const bool sCapSyncOn = []() {
@@ -11766,8 +11802,9 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
 }
 
 // Metal lets a caller read an IOSurface once the command buffer that wrote it is scheduled: Apple's IOSurface lock waits for
-// the GPU. This kernel's does not, so outside WindowServer -waitUntilScheduled waits instead, as the metal2vulkan front end
-// of UniXNU does (drivers/AdrenoMetal NativeBridgeMetalFrontend.mm, "3D-5"). NATIVE_METAL_DISABLE_SURFACE_SYNC=1 turns it off.
+// the GPU. Where this kernel's does not (nm_v2_surface_lock_waits_for_gpu), -waitUntilScheduled waits instead outside
+// WindowServer, as the metal2vulkan front end of UniXNU does (drivers/AdrenoMetal NativeBridgeMetalFrontend.mm, "3D-5").
+// NATIVE_METAL_DISABLE_SURFACE_SYNC=1 turns that wait off, NATIVE_METAL_DISABLE_KERNEL_SURFACE_SYNC=1 brings it back.
 static inline BOOL nm_v2_is_client_iosurface_write(NMV2Texture *tex) {
     if (nm_v2_is_window_server_proc() || !tex) return NO;
     static const bool sOff = []() {
@@ -11777,7 +11814,7 @@ static inline BOOL nm_v2_is_client_iosurface_write(NMV2Texture *tex) {
     if (sOff) return NO;
     NMV2Texture *base = tex;
     while (base->_parentTexture) base = base->_parentTexture;
-    return base->_iosurface != nullptr;
+    return base->_iosurface != nullptr && !nm_v2_surface_lock_waits_for_gpu(base);
 }
 
 static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
@@ -11788,15 +11825,16 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         nm_v2_sync_buffer_shadow_tex(tex);
     }
     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
+    const BOOL captureWait = syncDirect && !nm_v2_surface_lock_waits_for_gpu(tex);
     const BOOL surfaceWrite = isWrite && nm_v2_is_client_iosurface_write(tex);
     // Plane 0 (shadow OR direct)
     if (tex->_iosurfaceShadowRoot) {
         out.push_back(NMV2CmdPhysAccess{
-            tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite, NO, surfaceWrite});
+            tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite, NO, NO, surfaceWrite});
     } else {
         NMV2PhysRange pr{};
         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
-            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect, surfaceWrite});
+            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect, captureWait, surfaceWrite});
         }
     }
     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
@@ -11806,7 +11844,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     } else if (tex->_plane1Res.token_id != 0) {
         NMV2PhysRange p1Pr{};
         if (nm_v2_texture_effective_plane1_phys_range(tex, &p1Pr)) {
-            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect, surfaceWrite});
+            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect, captureWait, surfaceWrite});
         }
     }
 }
@@ -21811,15 +21849,17 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
 
     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
     BOOL anyShadow = NO;
-    BOOL anySyncDirect = NO, anySurfaceWrite = NO;
+    BOOL anySyncDirect = NO, anyCaptureWait = NO, anySurfaceWrite = NO;
     for (const NMV2CmdPhysAccess &a : accesses) {
         if (a.shadowRoot != nil) anyShadow = YES;
         if (a.syncDirectWrite) anySyncDirect = YES;
+        if (a.captureWait) anyCaptureWait = YES;
         if (a.surfaceWrite) anySurfaceWrite = YES;
     }
     if (__builtin_expect(anySyncDirect || anySurfaceWrite, 0)) {
         NMV2_LOCK(self) {
             if (anySyncDirect) _hasDirectCaptureWrite = YES;   // S18 F160
+            if (anyCaptureWait) _captureWriteWaits = YES;
             if (anySurfaceWrite) _wroteSurface = YES;
         }
     }
@@ -22976,7 +23016,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     std::vector<NmV2ResourceInfo> sharedArenaDirtyBos;
     BOOL hasAnyPresent = NO;
     BOOL hasShadowedPresent = NO;
-    BOOL hasDirectCaptureWrite = NO;   // S18 F160
+    BOOL captureWriteWaits = NO;       // S18 F160
     NMV2DeviceState *st = nm_v2_state(_device);
     uint64_t submittedFence = 0;
     uint64_t lastAsyncSegFence = 0;
@@ -22998,7 +23038,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         tailDeferredUboCopies = (_curBatchDeferredUboCopies.count > 0) ? [_curBatchDeferredUboCopies copy] : nil;
         tailDirectAccesses = _curBatchDirectAccesses;
         hasAnyPresent = (_presentedDrawables.count > 0);
-        hasDirectCaptureWrite = _hasDirectCaptureWrite;   // S18 F160
+        captureWriteWaits = _captureWriteWaits;   // S18 F160
         for (NMV2PendingPresent *p in _presentedDrawables) {
             if (p && p->_texture && (p->_texture->_iosurfaceShadowRoot || p->_texture->_plane1ShadowRoot)) {
                 hasShadowedPresent = YES;
@@ -23527,8 +23567,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 
     // S18 F160 (PR #74 ade6b0b): a capture write (linear non-swapchain IOSurface in WindowServer / replayd) must be
     // retired before this CB reports scheduled, because the capture IOSurface goes back over IPC at scheduled time. A CB
-    // that presents a drawable keeps the present path's own ordering. nm-capsync=0 turns it off.
-    if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent && commitRc == NM_V2_OK && st && st->_dev, 0)) {
+    // that presents a drawable keeps the present path's own ordering. nm-capsync=0 turns it off. Not needed where the reader's
+    // lock waits; the submission is in the kernel's hands by now.
+    if (__builtin_expect(captureWriteWaits && !hasAnyPresent && commitRc == NM_V2_OK && st && st->_dev, 0)) {
         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
         if (capFence != 0ULL) {
             (void)nm_v2_wait_traced(st->_dev, capFence, nm_v2_fence_wait_timeout_ns(), _cbSeqId, "capture");
@@ -34847,12 +34888,11 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !iosurface) return nil;
-    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-        return nil;
-    }
+    NMV2SurfaceLayoutLock layout(iosurface);
+    if (!layout.answers()) return nil;
     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
     const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    layout.unlock();
     if (!surfBase || allocSize == 0) return nil;
 
     const uint64_t pageSz = nm_v2_import_page_size();
@@ -35687,9 +35727,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         if (plane != 0 || planeCount != 2 || desc.textureType != MTLTextureType2D ||
             desc.mipmapLevelCount > 1 || desc.arrayLength > 1 ||
             desc.width > 4096 || desc.height > 4096 ||
-            IOSurfaceGetPixelFormat(iosurface) != 0x62336138u ||
-            IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+            IOSurfaceGetPixelFormat(iosurface) != 0x62336138u) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr10a8_descriptor", desc, 0, -1);
+            return nil;
+        }
+        NMV2SurfaceLayoutLock layout(iosurface);
+        if (!layout.answers()) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)layout.rc);
             return nil;
         }
         const uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(iosurface);
@@ -35708,7 +35752,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
         const bool valid = base && IOSurfaceGetWidth(iosurface) == width &&
             IOSurfaceGetHeight(iosurface) == height && planes.fits(alloc, height);
-        IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+        layout.unlock();
         if (!valid) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr10a8_geometry", desc, 0, -1);
             return nil;
@@ -35775,9 +35819,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
-    const IOReturn lockRc = IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr);
-    if (lockRc != kIOReturnSuccess) {
-        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)lockRc);
+    NMV2SurfaceLayoutLock layout(iosurface);
+    if (!layout.answers()) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)layout.rc);
         return nil;
     }
     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
@@ -35824,7 +35868,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
         }
     }
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    layout.unlock();
 
     if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
@@ -36245,7 +36289,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) return nil;
-    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
+    NMV2SurfaceLayoutLock layout(iosurface);
+    if (!layout.answers()) return nil;
     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
     void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
     const size_t bpr = (planeCount > 0) ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
@@ -36265,7 +36310,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             if (oRel < nextPlaneRel) nextPlaneRel = oRel;
         }
     }
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    layout.unlock();
     if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) return nil;
 
     const uintptr_t surfAddr = (uintptr_t)surfBase;

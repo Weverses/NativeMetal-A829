@@ -187,6 +187,10 @@ int32_t nm_v2_resource_destroy(NmV2Device *dev, uint64_t token_id, uint32_t toke
 int32_t nm_v2_resource_destroy_ex(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                   uint16_t token_kind, uint16_t token_flags,
                                   uint32_t *out_status);
+/* NM_V2_OK: from here on the kernel lets a CPU lock of the IOSurface wait for the GPU's writes through this import, so a
+ * command buffer that wrote it need not be waited for. NM_V2_ERR_UNSUPPORTED: it does not; wait as before. */
+int32_t nm_v2_resource_bind_iosurface(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
+                                      uint16_t token_kind, uint16_t token_flags, uint32_t surface_id);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);
