@@ -237,6 +237,7 @@ uint32_t a840_fb_fetch_drain_mode() {
 std::atomic<uint64_t> g_pm4_a840_fbd_draws{0};
 std::atomic<uint64_t> g_pm4_a840_fbd_fetch_draws{0};
 std::atomic<uint64_t> g_pm4_a840_fbd_passes{0};
+std::atomic<uint64_t> g_a829_mixed_passes{0};
 #endif
 // UniXNU/NativeMetal#92: which colour attachments a render pass binds (bit i = colors[i] has a
 // pixel format). Metal allows a nil texture at an index a pipeline still writes; Apple GPUs drop
@@ -1129,6 +1130,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool fbd_sysmem = false;
         bool fbd_pass_any = false;
         bool pipe_reads_fb = false;
+        bool scope_fetch = false;
+        bool fetch_ordered = false;
         uint64_t oq_vis_buf_va = 0ULL;
         uint64_t oq_vis_buf_size = 0ULL;
         uint64_t oq_scratch_va = 0ULL;
@@ -1170,6 +1173,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     uint64_t batch_a840_fbd_draws = 0ULL;
     uint64_t batch_a840_fbd_fetch_draws = 0ULL;
     uint64_t batch_a840_fbd_passes = 0ULL;
+    uint64_t batch_mixed_passes = 0;
     uint64_t batch_a840_sysmem_first = 0ULL;
     uint64_t batch_a840_scissor_gmem = 0ULL;
     const uint32_t fbd_mode = a840_fb_fetch_drain_mode();
@@ -1187,15 +1191,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         return false;
 #endif
     };
+    // Two dwords for GRAS_SC_CNTL plus at most one CP_WAIT_FOR_IDLE.
+    constexpr uint32_t order_transition_dw = 3u;
     auto fbd_draw_dwords = [&](const PassInnerState &ps, bool record_only) -> uint32_t {
-        return fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u;
+        const bool toggle = !record_only && ps.scope_fetch && ps.fetch_ordered != ps.pipe_reads_fb;
+        return (fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u) +
+               (toggle ? order_transition_dw : 0u);
     };
-    auto fbd_before_draw = [&](IbWriter &w, const PassInnerState &ps, bool record_only) -> NmEmitStatus {
+    auto fbd_before_draw = [&](IbWriter &w, PassInnerState &ps, bool record_only) -> NmEmitStatus {
 #if NM_PM4_GEN8
-        if (!record_only && ps.fbd_sysmem && ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
-        if (!fbd_wanted(ps, record_only)) return NM_EMIT_OK;
-        batch_a840_fbd_draws += 1ULL;
-        return w.emit_a840_sysmem_fb_feedback_drain();
+        if (record_only || !ps.fbd_sysmem) return NM_EMIT_OK;
+        if (ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
+        // As in Turnip's dynamic prim mode, order the draws that read the
+        // attachment, not every primitive in a pass that contains one.
+        // Enter after the normal fetch drain. Finish ordered work before
+        // returning to a non-reading pipeline. Do not coalesce fetch drains.
+        if (fbd_wanted(ps, false)) {
+            batch_a840_fbd_draws += 1ULL;
+            const auto rc = w.emit_a840_sysmem_fb_feedback_drain();
+            if (rc != NM_EMIT_OK) return rc;
+        }
+        if (ps.scope_fetch && ps.fetch_ordered != ps.pipe_reads_fb) {
+            if (!ps.pipe_reads_fb) {
+                const auto rc = w.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                if (rc != NM_EMIT_OK) return rc;
+            }
+            const auto rc = w.emit_reg32(sysmem_raster_control(w.is_a8xx_gen2(), ps.pipe_reads_fb));
+            if (rc != NM_EMIT_OK) return rc;
+            ps.fetch_ordered = ps.pipe_reads_fb;
+        }
+        return NM_EMIT_OK;
 #else
         (void)w;
         (void)ps;
@@ -4876,6 +4901,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     std::vector<uint32_t> sys_fb_desc_words;
                     uint32_t sys_fb_tex_count = 0u;
                     bool sys_fb_raster_order = raster_order_feedback;
+                    bool scope_fetch = false;
                     bool sys_has_any_barrier = false;
                     {
                         uint32_t sys_end = hdr.command_count;
@@ -4898,6 +4924,35 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
+#if NM_PM4_GEN8
+                            // Scope only reflected colour reads in a plain, single-plane
+                            // sysmem pass. Aliasing and explicit order requests stay strict.
+                            const auto &rt = rp.colors[0];
+                            if (limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_mask == 1u &&
+                                fbd_mode == 1u && !raster_order_feedback && !sys_has_any_barrier &&
+                                rp.color_count == 1u && rp.sample_count == 1u && rp.reserved <= 1u &&
+                                !rp.has_depth_stencil && !sep_stencil_ptr && !resolve_mask &&
+                                rt.layout == NM_LAYOUT_LINEAR && rt.pixel_format == NM_FMT_BGRA8_UNORM &&
+                                rt.load_action == NM_LOAD_ACTION_LOAD && rt.store_action == NM_STORE_ACTION_STORE &&
+                                sysmem_feedback_single_prim_mode(true) == FLUSH_PER_OVERLAP_AND_OVERWRITE) {
+                                bool reading = false, plain_draw = false, fetch_draw = false;
+                                for (uint32_t j = ci + 1u; j < sys_end; ++j) {
+                                    const auto &op = commands[j];
+                                    if (op.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+                                        reading = bind_fb_fetch_mask(op) != 0;
+                                    } else if (op.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                               op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                                        plain_draw |= !reading;
+                                        fetch_draw |= reading;
+                                    } else if (op.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                                               op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                        plain_draw = false;
+                                        break;
+                                    }
+                                }
+                                scope_fetch = plain_draw && fetch_draw;
+                            }
+#endif
                             // A barrier-only FBF pass (a fragment->fragment render-target barrier with no
                             // reflected [[color(n)]]) has mask 0 but still reads its attachment. The GMEM path
                             // uses eff_mask = mask ? mask : 1u (see pack_fb_fetch_descriptors at the GMEM record);
@@ -4970,6 +5025,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         dop == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
                                         dop == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
                                         est_dw += IbWriter::kA840FbFeedbackDrainDwords;
+                                        if (scope_fetch) est_dw += order_transition_dw;
                                     }
                                 }
                             }
@@ -5082,7 +5138,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const bool reuse = r5_pass && reuse_mrt && prior_mrt && prior_mrt == writer.segment_count();
                     if (reuse && trace_r5) std::fprintf(stderr, "[A830-R5] reuse_mrt=7\n");
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask,
-                                                           sys_fb_raster_order, sep_stencil_ptr,
+                                                           sys_fb_raster_order && !scope_fetch, sep_stencil_ptr,
                                                            sys_clear_render_area, reuse);
                     if (st != NM_EMIT_OK) return st;
                     if (!cur_pass_oq.slots.empty()) {
@@ -5235,6 +5291,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // CCU/UCHE before framebuffer-reading draws for coherency.
                     cur_pass_state.fbd_sysmem = true;
                     cur_pass_state.fbd_pass_any = sys_fb_raster_order;
+                    cur_pass_state.scope_fetch = scope_fetch;
+                    if (scope_fetch) ++batch_mixed_passes;
                     if (sys_fb_raster_order) batch_a840_fbd_passes += 1ULL;
 #endif
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
@@ -7710,6 +7768,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         if (batch_a840_fbd_fetch_draws > 0ULL) {
             g_pm4_a840_fbd_fetch_draws.fetch_add(batch_a840_fbd_fetch_draws, std::memory_order_relaxed);
         }
+        if (batch_mixed_passes) {
+            g_a829_mixed_passes.fetch_add(batch_mixed_passes, std::memory_order_relaxed);
+        }
         if (batch_a840_fbd_passes > 0ULL) {
             g_pm4_a840_fbd_passes.fetch_add(batch_a840_fbd_passes, std::memory_order_relaxed);
         }
@@ -8250,6 +8311,7 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
     nm::pm4::g_pm4_a840_fbd_draws.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_a840_fbd_fetch_draws.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_a840_fbd_passes.store(0ULL, std::memory_order_relaxed);
+    nm::pm4::g_a829_mixed_passes.store(0, std::memory_order_relaxed);
     nm::pm4::g_pm4_a840_sysmem_first.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_a840_scissor_gmem.store(0ULL, std::memory_order_relaxed);
 #endif
@@ -8278,6 +8340,10 @@ uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void) {
 
 uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void) {
     return nm::pm4::g_pm4_a840_lrz_passes.load(std::memory_order_relaxed);
+}
+
+uint64_t nm_pm4_a8xx_get_a829_mixed_passes(void) {
+    return nm::pm4::g_a829_mixed_passes.load(std::memory_order_relaxed);
 }
 
 void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats) {

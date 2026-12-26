@@ -7937,7 +7937,7 @@ nmv2_ios_root_unlocked:
                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
                    "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu "
-                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu fbd=%llu",
+                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu fbd=%llu mixed=%llu",
                    n,
                    (unsigned long long)ps.gmem_emitted,
                    (unsigned long long)ps.sysmem_emitted,
@@ -7971,7 +7971,8 @@ nmv2_ios_root_unlocked:
                    (unsigned long long)poolRi,
                    (unsigned long long)poolRiB,
                    (unsigned long long)poolStale,
-                   (unsigned long long)a840Fbd.drained_draws);
+                   (unsigned long long)a840Fbd.drained_draws,
+                   (unsigned long long)(statsGen8 ? nm_pm4_a8xx_get_a829_mixed_passes() : 0));
             // iceland NMPERF (0041): the Adreno 840 sysmem-first rule (emitter.cpp a840_sysmem_first_mode), on its
             // own line at the nmv2-pass-emit cadence so the rules anchored at that line's end stay valid:
             //   nmv2-sysmem-first mode=<0|1|2> passes=<taken by the rule> scissor_gmem=<scissored, kept GMEM>

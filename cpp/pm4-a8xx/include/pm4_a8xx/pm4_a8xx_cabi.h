@@ -86,6 +86,8 @@ typedef struct NmPm4A840FbFetchDrainStats {
     uint64_t passes;
 } NmPm4A840FbFetchDrainStats;
 void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats);
+/* A829 sysmem passes that scoped primitive ordering to colour-reading draws. */
+uint64_t nm_pm4_a8xx_get_a829_mixed_passes(void);
 /* iceland NMPERF (0041): the Adreno 840 sysmem-first rule. mode: 0 off (NATIVE_METAL_A840_SYSMEM_FIRST=0 or the boot
  * word nm-sysmem-first=0), 1 unscissored passes (default), 2 scissored passes too (NATIVE_METAL_A840_SYSMEM_FIRST=2).
  * passes: passes the rule sent to sysmem (also counted in sysmem_emitted; not those the compositor or small-pass rule

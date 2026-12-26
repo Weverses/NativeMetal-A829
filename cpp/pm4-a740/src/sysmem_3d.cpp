@@ -714,6 +714,18 @@ enum a6xx_single_prim_mode sysmem_feedback_single_prim_mode(bool a840) {
     return FLUSH_PER_OVERLAP_AND_OVERWRITE;
 }
 
+// Initial state and subsequent changes must agree on every non-ordering bit.
+struct fd_reg_pair sysmem_raster_control(bool gen2, bool ordered) {
+    return GRAS_SC_CNTL(
+        NM_PM4_CHIP,
+        .single_prim_mode = ordered ? sysmem_feedback_single_prim_mode(gen2) : NO_FLUSH,
+        .raster_mode = TYPE_TILED,
+        .raster_direction = LR_TB,
+        .sequenced_thread_distribution = DIST_SCREEN_COORD,
+        .ccusinglecachelinesize = 2,
+    );
+}
+
 NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                            const NmRenderPassAttachmentDesc *resolve_color0) {
     NmRenderPassAttachmentDesc resolves[8]{};
@@ -1361,14 +1373,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
     );
-    const auto gras_sc = GRAS_SC_CNTL(
-        NM_PM4_CHIP,
-        .single_prim_mode = raster_order_feedback ? sysmem_feedback_single_prim_mode(writer.is_a8xx_gen2()) : NO_FLUSH,
-        .raster_mode = TYPE_TILED,
-        .raster_direction = LR_TB,
-        .sequenced_thread_distribution = DIST_SCREEN_COORD,
-        .ccusinglecachelinesize = 2,
-    );
+    const auto gras_sc = sysmem_raster_control(writer.is_a8xx_gen2(), raster_order_feedback);
     const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
     const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(
         NM_PM4_CHIP, .x = pl.render_width - 1, .y = pl.render_height - 1);

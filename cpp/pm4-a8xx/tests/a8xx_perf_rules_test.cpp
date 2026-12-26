@@ -1429,7 +1429,8 @@ void test_gmem_scissor_clip(bool clip_on) {
 // iceland FBF (0038): a 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
 // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
 // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
-std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor) {
+std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor,
+                                    bool explicit_feedback = false, bool ubwc = false) {
     constexpr uint32_t w = 256u, h = 256u;
     Pipe plain = blend_pipe();
     Pipe reader = blend_pipe();
@@ -1439,6 +1440,13 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
         make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
         make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
     };
+    NmA740Ubwc4Layout layout{};
+    if (ubwc) {
+        CHECK(nm_a740_compute_ubwc4_layout(w, h, NM_FMT_BGRA8_UNORM, 1, 1, 1, &layout) == NM_EMIT_OK, "FBF layout");
+        ress[0].layout = NM_LAYOUT_UBWC_4;
+        ress[0].visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
+        ress[0].gpu_addr.size_bytes = layout.total_bo_bytes;
+    }
     std::vector<uint8_t> payload;
     auto push = [&](const void *v, size_t n) -> uint32_t {
         const uint32_t off = static_cast<uint32_t>(payload.size());
@@ -1456,10 +1464,10 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
     rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
     rp.colors[0].width = w;
     rp.colors[0].height = h;
-    rp.colors[0].stride_bytes = w * 4u;
-    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(w) * h * 4u;
+    rp.colors[0].stride_bytes = ubwc ? layout.pixel_pitch : w * 4u;
+    rp.colors[0].array_pitch_bytes = ubwc ? layout.pixel_layer_size : static_cast<uint64_t>(w) * h * 4u;
     rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-    rp.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp.colors[0].layout = ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
     rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
     const uint32_t rp_off = push(&rp, sizeof(rp));
@@ -1502,6 +1510,7 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
         c.payload_bytes = sizeof(rp);
         c.inline_args[0] = 1;
         c.inline_args[1] = 1;
+        if (explicit_feedback) c.inline_args[2] = NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK;
         cmds.push_back(c);
         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
     }
@@ -1576,9 +1585,13 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
         bool scissor;
         bool want_sysmem;
         unsigned drained[3]; // drained draws in modes 0, 1, 2 (of 4)
+        bool explicit_feedback = false;
+        bool ubwc = false;
     } const cases[] = {
         {"A829 GMEM fetch pass", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_GMEM, true, true, false, {0u, 0u, 0u}},
         {"A829 sysmem fetch pass", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 2u, 4u}},
+        {"A829 explicit feedback", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_SYSMEM, true, true, true, {0u, 2u, 4u}, true},
+        {"A829 compressed feedback", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_SYSMEM, true, true, true, {0u, 2u, 4u}, false, true},
         {"A829 sysmem plain pass", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_SYSMEM, false, true, true, {0u, 0u, 0u}},
         {"A840 sysmem fetch pass", kA840, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 2u, 4u}},
         {"A840 sysmem fetch scissored", kA840, NM_RENDER_MODE_SYSMEM, true, true, true, {0u, 2u, 4u}},
@@ -1590,7 +1603,7 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
     for (const auto &k : cases) {
         nm_pm4_a8xx_reset_pass_emit_stats();
         std::vector<uint32_t> words;
-        const NmEmitStatus st = emit(k.chip, true, make_fbf_batch(k.mode, k.fetch, k.scissor), &words);
+        const NmEmitStatus st = emit(k.chip, true, make_fbf_batch(k.mode, k.fetch, k.scissor, k.explicit_feedback, k.ubwc), &words);
         CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
               nm_pm4_a8xx_last_error_detail());
         NmPm4PassEmitStats ps{};
@@ -1662,7 +1675,34 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
             const uint32_t want_spm = !k.fetch ? static_cast<uint32_t>(NO_FLUSH)
                                       : overlap ? static_cast<uint32_t>(FLUSH_PER_OVERLAP)
                                               : static_cast<uint32_t>(FLUSH_PER_OVERLAP_AND_OVERWRITE);
-            CHECK(spm_field == want_spm, "%s: GRAS_SC_CNTL single_prim_mode=%u, want %u", k.name, spm_field, want_spm);
+            // Compare the hardware state at the draw, not just the last
+            // register write. The two middle draws read colour, the outer two do not.
+            const bool scoped = k.chip == NM_ADRENO829_CHIP_ID && k.want_sysmem && k.fetch &&
+                                !k.explicit_feedback && !k.ubwc && want_mode == 1u && !spm;
+            CHECK(nm_pm4_a8xx_get_a829_mixed_passes() == (scoped ? 1u : 0u),
+                  "%s: wrong mixed pass count", k.name);
+            if (k.want_sysmem) {
+                unsigned index = 0;
+                for (size_t i = 0; i < words.size();) {
+                    const uint32_t h = words[i];
+                    const bool pkt7 = (h >> 28) == 7u;
+                    if (pkt7 && is_draw_op((h >> 16) & 0x7fu)) {
+                        uint32_t actual = ~0u;
+                        for (const auto &r : reg_writes({words.begin(), words.begin() + i})) {
+                            if (r.first == kRegGrasScCntl)
+                                actual = (r.second & A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >>
+                                         A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT;
+                        }
+                        const uint32_t expected = scoped && (index == 0 || index == 3) ? 0u : want_spm;
+                        CHECK(actual == expected, "%s draw %u: SPM=%u, want %u", k.name, index, actual, expected);
+                        ++index;
+                    }
+                    i += 1u + (pkt7 ? h & 0x7fffu : (h >> 28) == 4u ? h & 0x7fu : 0u);
+                }
+                CHECK(index == 4, "%s: expected four draws, got %u", k.name, index);
+            } else {
+                CHECK(spm_field == want_spm, "%s: GMEM SPM=%u, want %u", k.name, spm_field, want_spm);
+            }
         }
         std::printf("%-30s draws=%u drains=%u drained=%u fbd=%llu fetch_draws=%llu passes=%llu spm=%d\n", k.name, draws,
                     drains, drained, static_cast<unsigned long long>(fs.drained_draws),
