@@ -20,6 +20,8 @@ For a single matrix multiply in a plain command buffer, inputs are sampled at co
 
 The first call compares every output to Metal, with exact integer comparison and cosine ≥ 0.9995 and relative L2 ≤ 0.01 per floating output. Three more calls measure warm medians. Only a candidate at most 90% of the GPU time can serve the next call. The first call after every thousand checks again. Measured times include conversion, IPC, synchronization and publishing the result. Failed comparisons or permanent errors retire that specialization. A lost daemon disables attempts for 30 seconds.
 
+A terminal operation can write straight into its private DSP output span when the physical FP16 dimensions and length match, exactly one operation writes it, and only one target reads it. Shared results and shape-changing aliases retain a copy. This optimization never gives the DSP the application's destination buffer.
+
 Every candidate call checks each input while packing. Non-finite float inputs and FP32 magnitudes above 65,504 fall back before submission. All outputs are checked in private staging buffers before the first write to a supplied destination. Non-finite half results fall back to Metal. If any input exceeds twice its largest verified magnitude, both paths run again and Metal supplies that call's result. Only successful comparisons raise the per-input maxima. The statistics line counts range refusals, non-finite inputs, non-finite outputs and additional comparisons separately.
 
 ## Reproduce on a Mac
@@ -66,4 +68,4 @@ Run `bench` without a name for all ten, or append one of these names. The inputs
 
 The time columns are in microseconds. After a cold comparison, GPU-only and Metal + NPU are the respective medians of three warm runs. Input conversion, submission, DSP execution, wake and output conversion are separate medians; they exclude some IPC and waiting overhead and need not sum to the total. Submit and wake are hardware counters, zero in simulation. `returned` measures subsequent calls on the selected path. Weights, external scratch, total shared arena (including inputs and outputs), and on-chip VTCM are in bytes.
 
-For DSP replay on the Mac, run `mkdir -p build/npu/metal-plans`, then `NM_NPU_OFFLOAD=1 build/npu/check plans` after `tools/build-npu-test`. Each `.plan` contains the unmodified wire descriptors. The matching `.spans` lists use, byte offset and byte length in decimal, in client order. Neither file contains tensor data.
+For DSP replay on the Mac, create an empty directory after `tools/build-npu-test`, then run `NM_NPU_OFFLOAD=1 build/npu/check plans DIRECTORY`. The default is `build/npu/metal-plans`. Existing plan files are never overwritten. Each `.plan` contains the unmodified wire descriptors. The matching `.spans` lists use, byte offset and byte length in decimal, in client order. Neither file contains tensor data.

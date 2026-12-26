@@ -218,7 +218,7 @@ static Tensor shuffle(MPSGraph *g, Tensor x, bool pixel) {
 }
 #include "Networks.hpp"
 
-static int networks(const char *name, bool writePlans = false) {
+static int networks(const char *name, NSString *directory = nil) {
     bool matched = false;
     int failures = 0;
     for (const auto &w : workloads) @autoreleasepool {
@@ -227,8 +227,8 @@ static int networks(const char *name, bool writePlans = false) {
         Network net;
         auto y = w.make(net);
 #if OPD_NPU_SIMULATOR
-        if (writePlans) {
-            NSString *base = [@"build/npu/metal-plans" stringByAppendingPathComponent:@(w.name)];
+        if (directory) {
+            NSString *base = [directory stringByAppendingPathComponent:@(w.name)];
             if (!exportPlan || !exportPlan(net.g,net.feeds,@[y],base)) {
                 printf("FAIL export %s\n",w.name);
                 ++failures;
@@ -236,7 +236,7 @@ static int networks(const char *name, bool writePlans = false) {
             continue;
         }
 #else
-        (void)writePlans;
+        (void)directory;
 #endif
         failures += !check(w.name,net.g,net.feeds,@[y]);
     }
@@ -489,10 +489,33 @@ static int varied() {
     }
     @autoreleasepool {
         auto g = [MPSGraph new];
+        auto sh = @[@4,@8];
+        auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
+        auto y = [g negativeWithTensor:x name:nil];
+        auto z = [g absoluteWithTensor:y name:nil];
+        auto view = [g reshapeTensor:y withShape:@[@8,@4] name:nil];
+        auto feeds = @{x:data(sh)};
+        auto verify = [&](const char *name, NSArray *targets, unsigned ops) {
+            failures += !check(name,g,feeds,targets);
+            auto d = decision();
+            if (d.operators != ops) {
+                printf("FAIL %s expected %u ops, got %u\n",name,ops,d.operators);
+                ++failures;
+            }
+        };
+        verify("direct-out",@[y],1);             // No intermediate allocation or copy.
+        verify("output-also-read",@[y,z],3);    // Preserve y for z, then copy it.
+        verify("output-reshape",@[view],2);      // Same bytes but different dimensions.
+        verify("aliased-targets",@[y,view],3);   // Two destinations share one producer.
+    }
+    @autoreleasepool {
+        auto g = [MPSGraph new];
         auto sh = @[@1536,@2048];
         auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
-        auto y = [g reLUWithTensor:x name:nil];
+        // A terminal ReLU now binds directly to OUT. Keep a live 6 MiB intermediate.
+        auto y = [g negativeWithTensor:[g reLUWithTensor:x name:nil] name:nil];
         failures += !check("external-scratch",g,@{x:data(sh)},@[y]);
+        if (profile().scratch_bytes != count(sh)*2) ++failures;
     }
     auto g = [MPSGraph new];
     auto x = [g placeholderWithShape:@[@(-1),@8] dataType:f32 name:nil];
@@ -709,7 +732,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     setbuf(stdout,nullptr);
     if (!setup()) { puts("FAIL no offload plug-in or Metal device"); return 2; }
 #if OPD_NPU_SIMULATOR
-    if (argc > 1 && !strcmp(argv[1],"plans")) return networks(nullptr,true);
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1],"plans"))
+        return networks(nullptr,argc == 3 ? @(argv[2]) : @"build/npu/metal-plans");
     if (argc > 1 && !strcmp(argv[1],"off")) return 0;
 #endif
     if (argc == 2 && !strcmp(argv[1],"no-daemon")) { noDaemon = true; return cases(); }

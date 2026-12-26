@@ -1130,16 +1130,41 @@ static bool compile(Graph &rec, Plan &plan) {
         return false;
     }
 
-    // Bind outputs to EXT_BUF (pra[3 + nin + oi])
-    for (size_t oi = 0; oi < plan.outputs.size(); ++oi) {
-        auto it = tmap.find(plan.outputs[oi].key);
+    // Finish layout conversions first: a later target can introduce a
+    // transpose that reads an earlier one. Reshapes can share a wire ID.
+    std::vector<TensorMeta> targets;
+    for (auto &slot : plan.outputs) {
+        auto it = tmap.find(slot.key);
         if (it == tmap.end()) return false;
         auto tm = it->second;
-        if (plan.outputs[oi].type != fp32 && tm.is_nchw) tm = ensure_flat(tm);
-        plan.outputs[oi].is_nchw_conv = tm.is_nchw;
+        if (slot.type != fp32 && tm.is_nchw) tm = ensure_flat(tm);
+        slot.is_nchw_conv = tm.is_nchw;
+        targets.push_back(tm);
+    }
+    struct Uses { unsigned writers = 0, readers = 0; };
+    std::vector<Uses> uses(g_tensors.size());
+    for (const auto &op : g_ops) {
+        ++uses[op.out].writers;
+        for (unsigned i = 0; i < op.n_inputs; ++i) ++uses[op.in[i]].readers;
+    }
+    for (const auto &tm : targets) ++uses[tm.tid].readers;
+
+    for (size_t oi = 0; oi < targets.size(); ++oi) {
+        const auto &tm = targets[oi];
         const uint32_t ext_idx = 3u + (uint32_t)plan.inputs.size() + (uint32_t)oi;
         const uint32_t bytes = plan.outputs[oi].bytes();
-        if (bytes != g_tensors[tm.tid].byte_size || (plan.outputs[oi].type == i32) != (g_tensors[tm.tid].dtype == X1E_NPU_DTYPE_INT32)) return false;
+        auto &src = g_tensors[tm.tid];
+        if (src.byte_size != bytes || (plan.outputs[oi].type == i32) != (src.dtype == X1E_NPU_DTYPE_INT32)) return false;
+
+        // Bind a plain, terminal intermediate to its own DSP OUT span before
+        // allocating scratch. The host still validates every result privately.
+        if (src.loc == X1E_NPU_TLOC_VTCM_ARENA && src.dtype == X1E_NPU_DTYPE_FP16 &&
+            uses[tm.tid].writers == 1 && uses[tm.tid].readers == 1 &&
+            !memcmp(src.dims,tm.dims,sizeof tm.dims)) {
+            src.loc = X1E_NPU_TLOC_EXT_BUF;
+            src.ext_idx = ext_idx;
+            continue;
+        }
         uint16_t out_ext = add_ext_io(ext_idx, bytes, tm.dims[0], tm.dims[1], tm.dims[2], tm.dims[3]);
         g_tensors[out_ext].dtype = g_tensors[tm.tid].dtype;
         x1e_npu_graph_op_t cpy{};

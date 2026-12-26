@@ -620,8 +620,9 @@ extern "C" bool nm_npu_export_plan(MPSGraph *g, NSDictionary *feeds, NSArray *ta
     printf("%s arena=%u scratch=%u weights=%zu vtcm=%u ops=%u\n",base.lastPathComponent.UTF8String,
            plan.arena,plan.scratch,plan.weights.size(),plan.vtcm,plan.ops);
     NSData *data = [NSData dataWithBytes:plan.wire.data() length:plan.wire.size()];
-    return [data writeToFile:[base stringByAppendingPathExtension:@"plan"] atomically:YES] &&
-           [spans writeToFile:[base stringByAppendingPathExtension:@"spans"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSData *table = [spans dataUsingEncoding:NSUTF8StringEncoding];
+    return [data writeToFile:[base stringByAppendingPathExtension:@"plan"] options:NSDataWritingWithoutOverwriting error:nil] &&
+           [table writeToFile:[base stringByAppendingPathExtension:@"spans"] options:NSDataWritingWithoutOverwriting error:nil];
 }
 extern "C" void nm_npu_test_install(id<MTLDevice> device) { nm_npu_install(device); }
 #endif
