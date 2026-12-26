@@ -1872,9 +1872,14 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
     );
+    // GMEM feedback reads the tile, not a backing surface and its UBWC
+    // flags. Keep overlapping fragments ordered without the extra sysmem
+    // overwrite rule (Mesa tu_pipeline_builder_parse_rasterization_order).
+    const auto feedback_mode = writer.chip_id() == NM_ADRENO829_CHIP_ID
+        ? FLUSH_PER_OVERLAP : FLUSH_PER_OVERLAP_AND_OVERWRITE;
     const auto gras_sc = GRAS_SC_CNTL(
         NM_PM4_CHIP,
-        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+        .single_prim_mode = raster_order_feedback ? feedback_mode : NO_FLUSH,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
         .sequenced_thread_distribution = DIST_SCREEN_COORD,

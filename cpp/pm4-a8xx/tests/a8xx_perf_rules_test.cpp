@@ -1577,6 +1577,9 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
         bool want_sysmem;
         unsigned drained[3]; // drained draws in modes 0, 1, 2 (of 4)
     } const cases[] = {
+        {"A829 GMEM fetch pass", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_GMEM, true, true, false, {0u, 0u, 0u}},
+        {"A829 sysmem fetch pass", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 2u, 4u}},
+        {"A829 sysmem plain pass", NM_ADRENO829_CHIP_ID, NM_RENDER_MODE_SYSMEM, false, true, true, {0u, 0u, 0u}},
         {"A840 sysmem fetch pass", kA840, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 2u, 4u}},
         {"A840 sysmem fetch scissored", kA840, NM_RENDER_MODE_SYSMEM, true, true, true, {0u, 2u, 4u}},
         {"A840 sysmem plain pass", kA840, NM_RENDER_MODE_SYSMEM, false, false, true, {0u, 0u, 0u}},
@@ -1616,7 +1619,7 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
         NmPm4A840FbFetchDrainStats fs{};
         nm_pm4_a8xx_get_a840_fb_fetch_drain(&fs);
         const unsigned want = k.drained[want_mode];
-        const bool gen8_sys = (k.chip == kA840 || k.chip == kA830) && k.want_sysmem;
+        const bool gen8_sys = k.want_sysmem; // all cases here use the A8XX emitter
         const uint64_t want_fetch = (gen8_sys && k.fetch) ? 2u : 0u;
         const uint64_t want_passes = (gen8_sys && k.fetch) ? 1u : 0u;
         CHECK(fs.mode == want_mode && fs.spm_overlap == (spm ? 1u : 0u), "%s: mode=%u spm=%u, want mode=%u spm=%u",
@@ -1648,13 +1651,16 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
                   mask);
         }
         uint32_t spm_field = ~0u;
-        if (k.chip == kA840 && k.want_sysmem) {
+        if (k.chip == NM_ADRENO829_CHIP_ID || k.chip == kA840) {
             for (const auto &r : reg_writes(words)) {
                 if (r.first == kRegGrasScCntl) spm_field = (r.second & A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >>
                                                            A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT;
             }
+            // Mesa tu_pipeline.cc:4503-4520 orders GMEM on overlap. The
+            // sysmem diagnostic must never change the tiled rule.
+            const bool overlap = k.want_sysmem ? spm : k.chip == NM_ADRENO829_CHIP_ID;
             const uint32_t want_spm = !k.fetch ? static_cast<uint32_t>(NO_FLUSH)
-                                      : spm   ? static_cast<uint32_t>(FLUSH_PER_OVERLAP)
+                                      : overlap ? static_cast<uint32_t>(FLUSH_PER_OVERLAP)
                                               : static_cast<uint32_t>(FLUSH_PER_OVERLAP_AND_OVERWRITE);
             CHECK(spm_field == want_spm, "%s: GRAS_SC_CNTL single_prim_mode=%u, want %u", k.name, spm_field, want_spm);
         }
