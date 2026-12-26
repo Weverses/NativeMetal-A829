@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 os.chdir(Path(__file__).resolve().parents[1])
-runtime = Path(sys.argv[1] if len(sys.argv) > 1 else '../../pad-mini-npu')
+runtime = Path(sys.argv[1] if len(sys.argv) > 1 else '../../OPPO-Pad-Mini-npu')
 out = Path('build/npu')
 check = out / 'check'
 daemon = out / 'simulator/opd-npud'

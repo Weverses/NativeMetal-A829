@@ -64,17 +64,23 @@ opd_npu_client *clients;
 // touch a freed mutex, and unrelated clients may run while one is blocked.
 struct Guard {
     opd_npu_client *c = nullptr;
-    explicit Guard(opd_npu_client *p) {
+    bool locked = false;
+    explicit Guard(opd_npu_client *p, bool tryOnly = false) {
         pthread_mutex_lock(&registry);
         for (auto *it = clients; it; it = it->next) {
             if (it == p) { c = p; ++c->users; break; }
         }
         pthread_mutex_unlock(&registry);
-        if (c) pthread_mutex_lock(&c->lock);
+        if (!c) return;
+        if (tryOnly) locked = !pthread_mutex_trylock(&c->lock);
+        else {
+            pthread_mutex_lock(&c->lock);
+            locked = true;
+        }
     }
     ~Guard() {
         if (!c) return;
-        pthread_mutex_unlock(&c->lock);
+        if (locked) pthread_mutex_unlock(&c->lock);
         pthread_mutex_lock(&registry);
         if (!--c->users) pthread_cond_broadcast(&drained);
         pthread_mutex_unlock(&registry);
@@ -99,8 +105,10 @@ int exchange(mach_port_t dest, Method op, Request &request, uint32_t n,
                       static_cast<mach_msg_timeout_t>(wait), 0);
     }
     mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
-    if (kr == MACH_SEND_TIMED_OUT) return EAGAIN;
-    if (kr) return kr == MACH_RCV_TIMED_OUT ? ETIMEDOUT : EPIPE;
+    if (kr == MACH_SEND_TIMED_OUT || (op == Open && kr == MACH_RCV_TIMED_OUT)) return EAGAIN;
+    // Only the daemon knows that FastRPC actually sent the job. A broken
+    // reply channel cannot authorize reusing possibly in-flight buffers.
+    if (kr) return EPIPE;
     const auto &r = buf.r;
     bool complex = r.head.msgh_bits & MACH_MSGH_BITS_COMPLEX;
     bool expectsPort = (op == Open || op == Alloc) && !r.error;
@@ -117,7 +125,10 @@ int exchange(mach_port_t dest, Method op, Request &request, uint32_t n,
 
 int call(opd_npu_client *p, Method op, Request &q, Response &r, uint32_t n = sizeof(Request)) {
     if (!p || !p->session) return EPIPE;
-    int e = exchange(p->session, op, q, n, r, op == Run ? q.value : now() + 5000000000ULL);
+    // The job budget ends at q.value. Allow the owner to deliver its queue
+    // rejection or confirmed DSP timeout without racing the Mach receive.
+    const uint64_t replyBy = op == Run ? q.value + 50 * NSEC_PER_MSEC : now() + 5 * NSEC_PER_SEC;
+    int e = exchange(p->session, op, q, n, r, replyBy);
     if (e == EPIPE || e == ETIMEDOUT) {
         mach_port_deallocate(mach_task_self(), p->session);
         p->session = 0;
@@ -272,8 +283,10 @@ int opd_npu_client_run(opd_npu_client *c, uint32_t graph, uint32_t timeout, opd_
     q.id = graph;
     uint64_t start = now();
     q.value = start + timeout * 1000000ULL;
-    Guard g(c);
-    if (now() >= q.value) return ETIMEDOUT;
+    Guard g(c, true);
+    if (!g.c) return EPIPE;
+    if (!g.locked || now() >= q.value) return EAGAIN;
+    if (!g.c->session) return EPIPE;
     int e = call(g.c, Run, q, r);
     if (stats) {
         *stats = r.stats;

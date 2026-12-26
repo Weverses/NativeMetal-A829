@@ -3,11 +3,12 @@
 // The daemon owns the only DSP process. No call here ever computes on the CPU instead.
 //
 // Return values: 0, or
-//   EAGAIN     not now (busy, starting, too hot): use the GPU for this call, the graph stays loaded
+//   EAGAIN     not submitted (queue deadline, PD starting/recycling, too hot):
+//              use the GPU for this call; keep the graph and retry later
 //   EINVAL     wrong arguments       ENOMEM  no room in the arena
 //   ENOTSUP    the plan was rejected: do not load it again
 //   EIO        the graph failed on the DSP: do not run it again
-//   ETIMEDOUT  no answer in time: as EIO, and the session may be gone
+//   ETIMEDOUT  submitted to the DSP but no DSP reply by its deadline; discard the session
 //   EPIPE      no daemon, no DSP, or the connection is lost: every handle is invalid
 #pragma once
 #include <stddef.h>
@@ -58,6 +59,8 @@ void opd_npu_client_free(opd_npu_client *c, opd_npu_region *region);
 // and scratch come first (nin of them), then the outputs (nout). nin + nout <= 15.
 int opd_npu_client_load(opd_npu_client *c, const void *plan, size_t plan_bytes,
                         const opd_npu_span *spans, uint32_t nin, uint32_t nout, uint32_t *graph);
+// timeout_ms includes queue time. Allow up to 50 ms more for delivery of
+// the daemon's verdict; loss of the IPC reply is EPIPE, not a DSP timeout.
 int opd_npu_client_run(opd_npu_client *c, uint32_t graph, uint32_t timeout_ms, opd_npu_run_stats *stats);
 void opd_npu_client_unload(opd_npu_client *c, uint32_t graph);
 

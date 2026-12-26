@@ -269,7 +269,10 @@ static bool unpackFinite(const Slot &slot, void *dst, void *src) {
 static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __strong &result, NSArray *__strong &buffers) {
     auto &p = r.plan;
     auto &s = Session::shared();
-    std::unique_lock guard(s.mutex);
+    // The region and client are shared by all graphs. Honor RUN's busy
+    // contract before packing instead of waiting behind another graph.
+    std::unique_lock guard(s.mutex,std::try_to_lock);
+    if (!guard) return EAGAIN;
     if (now() < s.retry) return EPIPE;
     if (p.arena > maxBytes) return ENOTSUP;
     // Before the first LOAD there is no shared memory yet. Stage only the

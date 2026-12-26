@@ -18,7 +18,7 @@ The synchronous graph path requires an explicit queue on the selected device, tr
 
 For a single matrix multiply in a plain command buffer, inputs are sampled at commit, never at encode. Prior work, an encoder, event, presentation or handler forces Metal encoding. Only untransposed rank-two FP16 or FP32 operands with alpha 1 and beta 0 qualify. Matrix offsets are honored; NDArray copies use the array's own layout-aware accessors.
 
-The first call compares every output to Metal, with exact integer comparison and cosine ≥ 0.9995 and relative L2 ≤ 0.01 per floating output. Three more calls measure warm medians. Only a candidate at most 90% of the GPU time can serve the next call. The first call after every thousand checks again. Measured times include conversion, IPC, synchronization and publishing the result. Failed comparisons or permanent errors retire that specialization. A lost daemon disables attempts for 30 seconds.
+The first call compares every output to Metal, with exact integer comparison and cosine ≥ 0.9995 and relative L2 ≤ 0.01 per floating output. Three more calls measure warm medians. Only a candidate at most 90% of the GPU time can serve the next call. The first call after every thousand checks again. Measured times include conversion, IPC, synchronization and publishing the result. Failed comparisons or permanent errors retire that specialization. A busy client, a pre-submission deadline or a recycling DSP process returns EAGAIN: the call runs on Metal without retiring the graph. A confirmed DSP timeout retires the graph and discards the session. A lost IPC connection disables attempts for 30 seconds.
 
 A terminal operation can write straight into its private DSP output span when the physical FP16 dimensions and length match, exactly one operation writes it, and only one target reads it. Shared results and shape-changing aliases retain a copy. This optimization never gives the DSP the application's destination buffer.
 
@@ -29,8 +29,8 @@ Every candidate call checks each input while packing. Non-finite float inputs an
 From this checkout, with the matching companion Pad Mini sources available:
 
 ```sh
-tools/check-npu-client
-nice tools/test-npu                       # default companion checkout: ../../pad-mini-npu
+tools/check-npu-client                   # or pass the runtime kit’s include directory
+nice tools/test-npu                       # default companion checkout: ../../OPPO-Pad-Mini-npu
 nice tools/build-npu-check               # build/npu/npu_metal_check and -v1
 nice tools/test-a829
 nice tools/build-bundle-a829

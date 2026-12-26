@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/.."
-src=${1:-../../pad-mini-npu/tools/tablet/OPDNativeNPU}
+src=${1:-../../OPPO-Pad-Mini-npu/tools/tablet/OPDNativeNPU}
 dst=objc/NativeAdrenoMetalV2/npu
-for f in client/opd_npu_client.{h,cpp} dsp/opd_npu_ops.h; do
-    cmp "$src/$f" "$dst/${f##*/}"
-done
+# Both the source checkout and a packaged runtime include directory are valid.
+client="$src/client"
+if [[ -f "$src/opd_npu_client.cpp" ]]; then client=$src; fi
+for f in opd_npu_client.{h,cpp}; do cmp "$client/$f" "$dst/$f"; done
+cmp "$src/dsp/opd_npu_ops.h" "$dst/opd_npu_ops.h"
 echo 'PASS client and DSP wire ABI match'
