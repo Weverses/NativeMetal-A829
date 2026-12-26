@@ -35,6 +35,7 @@
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
 
 #include <cassert>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -771,14 +772,14 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
         desc.usage = MTLTextureUsageShaderRead;
 
         // Path A: Exact QuartzCore client-storage path (`newBufferWithBytesNoCopy:` + `newLinearTextureWithDescriptor:`)
-        __block BOOL deallocCalled = NO;
+        dispatch_semaphore_t deallocated = dispatch_semaphore_create(0);
         @autoreleasepool {
             id<MTLBuffer> noCopyBuf = [dev newBufferWithBytesNoCopy:rawPages
                                                              length:pageLen
                                                             options:MTLResourceStorageModeShared
                                                         deallocator:^(void *ptr, NSUInteger len) {
                                                             assert(ptr == rawPages && len == pageLen);
-                                                            deallocCalled = YES;
+                                                            dispatch_semaphore_signal(deallocated);
                                                         }];
             assert(noCopyBuf != nil);
             desc.storageMode = noCopyBuf.storageMode;
@@ -826,7 +827,8 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
             [cb waitUntilCompleted];
             assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
         }
-        assert(deallocCalled);
+        // The completion block can release its final reference after waitUntilCompleted wakes.
+        assert(dispatch_semaphore_wait(deallocated, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
 
         // Path B: Tight `MTLBuffer` of exact `offset + bpi` length (`< offset + bpr * height`!)
         @autoreleasepool {
@@ -1225,6 +1227,15 @@ static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t
     assert(iv != nullptr);
     memcpy((uint8_t *)(__bridge void *)obj + ivar_getOffset(iv), val, len);
 }
+
+static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    assert(iv != nullptr);
+    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
+}
+
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 
 // Bytes of the command buffer's descriptor arena handed out so far; each graphics FAST_BINDLESS
 // slice the encoder packs advances it by the (page-rounded) slice size.
@@ -3537,7 +3548,938 @@ static void test_surface_tail_deadlines() {
     printf("PASS: surface tail timeout, fault and zero-budget poll do not grant retirement\n");
 }
 
+extern "C" void nm_v2_host_test_bgra10_xr(MTLPixelFormat format, bool encode, void *dst,
+                                          const void *src, size_t pixels);
+
+static constexpr MTLPixelFormat xrFormats[] = {MTLPixelFormatBGRA10_XR, MTLPixelFormatBGRA10_XR_sRGB};
+static constexpr int xrRoundModes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+
+@protocol NMV2XRSubmitSPI
+- (BOOL)commitAndWaitUntilSubmitted;
+@end
+
+@protocol NMV2XRQueueSPI
+- (dispatch_queue_t)commitQueue;
+@end
+
+static void test_bgra10_xr_rounding() {
+    // Run before any other XR conversions. Each mock runs in a fresh process,
+    // so both modes construct the LUTs, then the exhaustive codec test checks them.
+    const int saved = fegetround();
+    const int first = nmv2_mock_is_gen8() ? FE_DOWNWARD : FE_UPWARD;
+    const _Float16 pixel[] = {0.25, 0.75, 0.25, 0.25};
+    for (int mode : {first, first == FE_DOWNWARD ? FE_UPWARD : FE_DOWNWARD, FE_TOWARDZERO, FE_TONEAREST}) {
+        assert(fesetround(mode) == 0);
+        for (auto fmt : xrFormats) {
+            uint16_t words[4];
+            nm_v2_host_test_bgra10_xr(fmt, true, words, pixel, 1);
+            assert(fegetround() == mode);
+            const bool srgb = fmt == MTLPixelFormatBGRA10_XR_sRGB;
+            assert(words[0] == (srgb ? 658 : 512) << 6 && words[2] == words[0]);
+            assert(words[1] == (srgb ? 833 : 766) << 6);
+            assert(words[3] == 512 << 6); // sRGB alpha always uses the scalar encoder.
+            _Float16 linear[4];
+            nm_v2_host_test_bgra10_xr(fmt, false, linear, words, 1);
+            assert(fegetround() == mode);
+            assert(linear[3] == (_Float16)(128.0 / 510.0));
+        }
+    }
+    assert(fesetround(saved) == 0);
+    printf("PASS: XR rounding and LUT initialization preserve caller mode (first=%s)\n",
+           first == FE_UPWARD ? "upward" : "downward");
+}
+
+static uint16_t xr_reference_word(double v, bool srgb, bool alpha) {
+    if (std::isnan(v)) v = 0;
+    if (alpha) {
+        v = std::clamp(v, 0.0, 1.0);
+    } else if (srgb) {
+        const double m = fabs(v);
+        v = copysign(m <= 0.0031308 ? m * 12.92 : 1.055 * pow(m, 1.0 / 2.4) - 0.055, v);
+    }
+    return (uint16_t)std::clamp(nearbyint(510.0 * v + 384.0), 0.0, 1023.0) << 6;
+}
+
+static void test_bgra10_xr_codec() {
+    // Apple M5 render readbacks in memory order (B,G,R,A), including ties to even.
+    const _Float16 pixels[][4] = {{0,0,0,0}, {1,1,1,1}, {1,0,0.5,0.5}, {0.25,0.75,0,0.25}};
+    const uint16_t golden[][4][4] = {
+        {{0x6000,0x6000,0x6000,0x6000}, {0xdf80,0xdf80,0xdf80,0xdf80},
+         {0x9fc0,0x6000,0xdf80,0x9fc0}, {0x6000,0xbf80,0x8000,0x8000}},
+        {{0x6000,0x6000,0x6000,0x6000}, {0xdf80,0xdf80,0xdf80,0xdf80},
+         {0xbdc0,0x6000,0xdf80,0x9fc0}, {0x6000,0xd040,0xa480,0x8000}},
+    };
+    for (auto fmt : xrFormats) {
+        const bool srgb = fmt == MTLPixelFormatBGRA10_XR_sRGB;
+        uint16_t encoded[4][4]{};
+        nm_v2_host_test_bgra10_xr(fmt, true, encoded, pixels, 4);
+        assert(!memcmp(golden[srgb], encoded, sizeof(encoded)));
+
+        std::vector<uint16_t> src(65536 * 4), dst(src.size()), reference(src.size());
+        const int saved = fegetround();
+        assert(fesetround(FE_TONEAREST) == 0);
+        for (unsigned bits = 0; bits < 65536; ++bits) {
+            std::fill_n(&src[bits * 4], 4, bits);
+            _Float16 half;
+            memcpy(&half, &src[bits * 4], 2);
+            std::fill_n(&reference[bits * 4], 3, xr_reference_word(half, srgb, false));
+            reference[bits * 4 + 3] = xr_reference_word(half, false, true);
+        }
+        for (int mode : xrRoundModes) {
+            assert(fesetround(mode) == 0);
+            nm_v2_host_test_bgra10_xr(fmt, true, dst.data(), src.data(), 65536);
+            assert(fegetround() == mode);
+            // Directed FMA rounding can move either side of a half-code onto the tie.
+            if (!srgb && mode == FE_UPWARD) assert(dst[0x1a06 * 4] == 385 << 6);
+            if (!srgb && mode == FE_DOWNWARD) assert(dst[0x9a06 * 4] == 383 << 6);
+            assert(dst == reference);
+        }
+        assert(fesetround(saved) == 0);
+
+        std::vector<_Float16> linear(1024 * 4);
+        for (int q = 0; q < 1024; ++q) {
+            std::fill_n(&src[q * 4], 4, (q << 6) | 63);
+        }
+        nm_v2_host_test_bgra10_xr(fmt, false, linear.data(), src.data(), 1024);
+        nm_v2_host_test_bgra10_xr(fmt, true, dst.data(), linear.data(), 1024);
+        for (int q = 0; q < 1024; ++q) {
+            const double v = (q - 384.0) / 510.0;
+            const double m = fabs(v);
+            const double eotf = copysign(m <= 0.04045 ? m / 12.92 : pow((m + 0.055) / 1.055, 2.4), v);
+            for (int c = 0; c < 3; ++c) {
+                assert(linear[q * 4 + c] == (_Float16)(srgb ? eotf : v));
+                assert(dst[q * 4 + c] == q << 6);
+            }
+            assert(linear[q * 4 + 3] == (_Float16)std::clamp(v, 0.0, 1.0));
+            assert(dst[q * 4 + 3] == std::clamp(q, 384, 894) << 6);
+        }
+        if (nmv2_bench_enabled()) {
+            constexpr size_t width = 2520, height = 1452, stride = 20224 / sizeof(uint16_t);
+            src.resize(stride * height);
+            dst.resize(stride * height);
+            for (size_t i = 0; i < src.size(); ++i) src[i] = (uint16_t)(i << 6);
+            auto convert = [&](bool encode) {
+                uint16_t *out = encode ? src.data() : dst.data();
+                const uint16_t *in = encode ? dst.data() : src.data();
+                for (size_t y = 0; y < height; ++y) {
+                    nm_v2_host_test_bgra10_xr(fmt, encode, out + y * stride, in + y * stride, width);
+                }
+            };
+            convert(false);
+            convert(true);
+            const double decode = nmv2_bench_median_ns_per_iter(1, 7, [&] { convert(false); });
+            const double encode = nmv2_bench_median_ns_per_iter(1, 7, [&] { convert(true); });
+            printf("BENCH: XR %lu 2520x1452 pitch 20224 median decode %.3f ms encode %.3f ms\n",
+                   (unsigned long)fmt, decode / 1e6, encode / 1e6);
+        }
+    }
+    printf("PASS: BGRA10_XR M5 vectors, 1024 codes and 65536 half patterns per format in all four rounding modes\n");
+}
+
+@protocol NMV2XRSliceDevice <MTLDevice>
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                 iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane slice:(NSUInteger)slice;
+- (BOOL)supportsExtendedXR10Formats;
+- (NSDictionary<NSString *, NSNumber *> *)nmTelemetrySnapshot;
+@end
+
+static bool xr_enabled() {
+    const char *env = getenv("NM_A840_XR10");
+    return !nmv2_mock_is_gen8() || !env || env[0] != '0';
+}
+
+static IOSurfaceRef xr_surface(uint32_t fourcc, size_t w, size_t h, size_t pitch,
+                              unsigned slices = 1, bool planeInfo = false) {
+    const size_t offset = planeInfo ? 128 : 0;
+    NSMutableDictionary *props = [@{
+        (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @8,
+        (id)kIOSurfaceBytesPerRow: @(pitch), (id)kIOSurfacePixelFormat: @(fourcc),
+        (id)kIOSurfaceAllocSize: @(offset + slices * pitch * h),
+    } mutableCopy];
+    if (planeInfo) {
+        props[(id)kIOSurfacePlaneInfo] = @[@{
+            (id)kIOSurfacePlaneWidth: @(w), (id)kIOSurfacePlaneHeight: @(h),
+            (id)kIOSurfacePlaneBytesPerElement: @8, (id)kIOSurfacePlaneBytesPerRow: @(pitch),
+            (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(pitch * h),
+        }];
+    }
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf);
+    return surf;
+}
+
+static MTLTextureDescriptor *xr_desc(MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                 width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    return td;
+}
+
+static void test_bgra10_xr_creation(id<MTLDevice> dev) {
+    id<NMV2XRSliceDevice> spi = (id)dev;
+    IOSurfaceRef surf = xr_surface('w40a', 64, 32, 512, 2);
+    id<MTLTexture> plain = [dev newTextureWithDescriptor:xr_desc(MTLPixelFormatRGBA16Float, 64, 32)];
+    id<MTLBuffer> buf = [dev newBufferWithLength:512 * 32 options:MTLResourceStorageModeShared];
+    assert(plain && buf);
+    const bool windowServer = !strcmp(getprogname(), "WindowServer");
+    if (!xr_enabled() || windowServer) {
+        assert(![spi supportsExtendedXR10Formats]);
+    } else if (!nmv2_mock_is_gen8()) {
+        assert([spi supportsExtendedXR10Formats]);
+    }
+    for (auto fmt : xrFormats) {
+        MTLTextureDescriptor *td = xr_desc(fmt, 64, 32);
+        id<MTLTexture> owned = [dev newTextureWithDescriptor:td];
+        assert((owned != nil) == xr_enabled());
+        assert(([dev newTextureWithDescriptor:td iosurface:surf plane:0] != nil) == xr_enabled());
+        assert(([spi newTextureWithDescriptor:td iosurface:surf plane:0 slice:1] != nil) == xr_enabled());
+        assert(![buf newTextureWithDescriptor:td offset:0 bytesPerRow:512]);
+        assert(![plain newTextureViewWithPixelFormat:fmt]);
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = make_synthetic_ir3_function(dev, @"xr_vs", MTLFunctionTypeVertex);
+        pd.fragmentFunction = make_synthetic_ir3_function(dev, @"xr_fs", MTLFunctionTypeFragment);
+        pd.colorAttachments[0].pixelFormat = fmt;
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        assert((pso != nil) == xr_enabled());
+        if (!xr_enabled()) {
+            assert(err && err.code == NM_V2_ERR_UNSUPPORTED);
+            continue;
+        }
+        assert(!err && owned.pixelFormat == fmt);
+        assert([owned newTextureViewWithPixelFormat:fmt]);
+        const auto other = fmt == xrFormats[0] ? xrFormats[1] : xrFormats[0];
+        assert(![owned newTextureViewWithPixelFormat:other]);
+        assert(![owned newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float]);
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        for (auto dst : {plain, [dev newTextureWithDescriptor:xr_desc(other, 64, 32)]}) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+            [enc copyFromTexture:owned toTexture:dst];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+        }
+        for (uint32_t bad : {'&w4a', 'BGRA'}) {
+            IOSurfaceRef invalid = xr_surface(bad, 64, 32, 512);
+            assert(![dev newTextureWithDescriptor:td iosurface:invalid plane:0]);
+            CFRelease(invalid);
+        }
+        assert(![dev newTextureWithDescriptor:td iosurface:surf plane:1]);
+        assert(![spi newTextureWithDescriptor:td iosurface:surf plane:0 slice:2]);
+        td.width--;
+        assert(![dev newTextureWithDescriptor:td iosurface:surf plane:0]);
+        td.width++;
+        td.mipmapLevelCount = 2;
+        assert(![dev newTextureWithDescriptor:td iosurface:surf plane:0]);
+        td.mipmapLevelCount = 1;
+        td.sampleCount = 2;
+        assert(![dev newTextureWithDescriptor:td iosurface:surf plane:0]);
+        td.sampleCount = 1;
+        td.textureType = MTLTextureType2DArray;
+        td.arrayLength = 2;
+        assert(![spi newTextureWithDescriptor:td iosurface:surf plane:0 slice:1]);
+    }
+    CFRelease(surf);
+    printf("PASS: BGRA10_XR creation, pipeline, surface geometry and aliases (enabled=%d, WindowServer=%d)\n",
+           xr_enabled(), windowServer);
+}
+
+static void test_bgra10_xr_render_formats(id<MTLDevice> dev) {
+    if (!xr_enabled()) return;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    // Reuse identical shaders to exercise the PSO cache key as well as validation.
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = make_synthetic_ir3_function(dev, @"xr_bind_vs", MTLFunctionTypeVertex);
+    pd.fragmentFunction = make_synthetic_ir3_function(dev, @"xr_bind_fs", MTLFunctionTypeFragment);
+    const MTLPixelFormat formats[] = {(MTLPixelFormat)550, (MTLPixelFormat)551, xrFormats[0], xrFormats[1],
+                                      MTLPixelFormatRGBA16Float};
+    for (auto src : formats) {
+        pd.colorAttachments[0].pixelFormat = src;
+        NSError *error = nil;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&error];
+        assert(pso && !error);
+        MTLTextureDescriptor *ms = xr_desc(src, 64, 32);
+        ms.textureType = MTLTextureType2DMultisample;
+        ms.sampleCount = 4;
+        ms.storageMode = MTLStorageModePrivate;
+        ms.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> multi = [dev newTextureWithDescriptor:ms];
+        assert(multi);
+        for (auto dst : formats) {
+            id<MTLTexture> target = [dev newTextureWithDescriptor:xr_desc(dst, 64, 32)];
+            assert(target);
+            for (bool resolve : {false, true}) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                auto att = rp.colorAttachments[0];
+                att.texture = resolve ? multi : target;
+                att.loadAction = MTLLoadActionClear;
+                att.storeAction = resolve ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+                if (resolve) att.resolveTexture = target;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                assert((enc != nil) == (!resolve || src == dst));
+                if (!resolve) [enc setRenderPipelineState:pso];
+                if (src != dst) assert(cb.error && cb.error.code == NM_V2_ERR_INVALID_ARG);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (src == dst) assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+                else assert(cb.error.code == NM_V2_ERR_INVALID_ARG && cb.status == MTLCommandBufferStatusError);
+            }
+        }
+    }
+    printf("PASS: logical XR formats checked at PSO binding and MSAA resolve\n");
+}
+
+static void test_bgra10_xr_volume_mips(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    for (auto fmt : {MTLPixelFormatRGBA16Float, xrFormats[0], xrFormats[1]}) {
+        if (!xr_enabled() && fmt != MTLPixelFormatRGBA16Float) continue;
+        MTLTextureDescriptor *td = xr_desc(fmt, 32, 16);
+        td.textureType = MTLTextureType3D;
+        td.depth = 8;
+        td.mipmapLevelCount = 3;
+        id<MTLTexture> volume = [dev newTextureWithDescriptor:td];
+        assert(volume);
+        const MTLRegion slice1 = MTLRegionMake3D(0, 0, 1, 32, 16, 1);
+        uint16_t before[32 * 16 * 4], after[32 * 16 * 4]{};
+        std::fill_n(before, 32 * 16 * 4, 0x9fc0);
+        [volume replaceRegion:slice1 mipmapLevel:0 slice:0 withBytes:before bytesPerRow:256 bytesPerImage:sizeof(before)];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit generateMipmapsForTexture:volume];
+        assert(cb.error && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+        [blit endEncoding];
+        assert(![(id<NMV2XRSubmitSPI>)cb commitAndWaitUntilSubmitted]);
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+        [volume getBytes:after bytesPerRow:256 bytesPerImage:sizeof(after) fromRegion:slice1 mipmapLevel:0 slice:0];
+        assert(!memcmp(before, after, sizeof(before)));
+    }
+    printf("PASS: 3D mip generation rejected before touching mip 0 depth slice 1\n");
+}
+
+static NmV2Device *xr_backend_device(id<MTLTexture> texture) {
+    Ivar iv = class_getInstanceVariable(object_getClass(texture), "_backendBox");
+    assert(iv);
+    NmV2Device *rawDev = nullptr;
+    get_ivar_bytes(object_getIvar(texture, iv), "_dev", &rawDev, sizeof(rawDev));
+    assert(rawDev);
+    return rawDev;
+}
+
+// The host submits NOPs. Inspect the actual frozen pass payload that feeds the GPU.
+static void test_bgra10_xr_clear(id<MTLDevice> dev) {
+    if (!xr_enabled()) return;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    for (auto fmt : xrFormats) {
+        IOSurfaceRef surface = xr_surface('w40a', 32, 16, 256);
+        MTLTextureDescriptor *td = xr_desc(fmt, 32, 16);
+        auto checkClear = [&](id<MTLTexture> target, int mode, bool nearTie) {
+            assert(target);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            auto att = rp.colorAttachments[0];
+            att.texture = target;
+            att.loadAction = MTLLoadActionClear;
+            att.storeAction = MTLStoreActionStore;
+            // Round to half first. Adjacent half values change the XR tie at 0.25 and 0.75.
+            att.clearColor = MTLClearColorMake(nearTie ? 0.24999 : 4.0, NAN, -4.0, nearTie ? 0.75001 : 2.0);
+            const int saved = fegetround();
+            assert(fesetround(mode) == 0);
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            assert(fegetround() == mode);
+            assert(fesetround(saved) == 0);
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+            NmV2Device *rawDev = xr_backend_device(target);
+            std::vector<uint8_t> bytes(65536);
+            size_t len = 0;
+            uint64_t gen = 0;
+            assert(nm_v2_host_test_copy_last_frozen_batch(rawDev, bytes.data(), bytes.size(), &len, &gen) == NM_V2_OK);
+            const auto *hdr = (const NmCommandBatchHeader *)bytes.data();
+            const auto *cmds = (const NmCommandRecord *)(bytes.data() + hdr->commands_offset);
+            bool sawClear = false;
+            for (uint32_t i = 0; i < hdr->command_count; ++i) {
+                if (cmds[i].opcode != NM_CMD_BEGIN_PASS) continue;
+                const size_t offset = (size_t)hdr->payload_offset + cmds[i].payload_offset;
+                NmRenderPassBeginPayload pass;
+                assert(cmds[i].payload_bytes >= sizeof(pass) && offset + sizeof(pass) <= len);
+                memcpy(&pass, bytes.data() + offset, sizeof(pass));
+                assert(pass.colors[0].load_action == NM_LOAD_ACTION_CLEAR);
+                float clear[4];
+                memcpy(clear, pass.colors[0].clear_value, sizeof(clear));
+                const uint16_t quarter = fmt == MTLPixelFormatBGRA10_XR ? 512 : 658;
+                const uint16_t expected[] = {0, 384 << 6, (uint16_t)((nearTie ? quarter : 1023) << 6),
+                                             (uint16_t)((nearTie ? 766 : 894) << 6)};
+                _Float16 linear[4];
+                nm_v2_host_test_bgra10_xr(fmt, false, linear, expected, 1);
+                assert(clear[0] == linear[0] && clear[1] == 0 && clear[2] == linear[2] && clear[3] == linear[3]);
+                sawClear = true;
+            }
+            assert(sawClear);
+        };
+        for (auto target : {[dev newTextureWithDescriptor:td], [dev newTextureWithDescriptor:td iosurface:surface plane:0]}) {
+            for (int mode : xrRoundModes) {
+                checkClear(target, mode, false);
+                checkClear(target, mode, true);
+            }
+        }
+        CFRelease(surface);
+    }
+    printf("PASS: owned and imported XR clears clamp RGB and alpha and sanitize NaN\n");
+}
+
+// Dirty padding must survive a raw surface access, but disappear on a trip through the GPU representation.
+static const uint16_t xrRaw[] = {0x9fff, 0x6001, 0xdf81, 0x9fc3};
+static const uint16_t xrClean[] = {0x9fc0, 0x6000, 0xdf80, 0x9fc0};
+
+static void xr_check_blits(id<MTLDevice> dev, id<MTLTexture> tex, bool shadow) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> src = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    assert(src && dst);
+    memset(src.contents, 0, 256);
+    memset(dst.contents, 0x5a, 256);
+    memcpy(src.contents, xrRaw, 8);
+    memcpy((uint8_t *)src.contents + 128, xrRaw, 8);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+    MTLOrigin origin = MTLOriginMake(8, 1, 0);
+    MTLSize size = MTLSizeMake(8, 2, 1);
+    [enc copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:128 sourceBytesPerImage:256 sourceSize:size
+              toTexture:tex destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [enc copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                toBuffer:dst destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:256];
+    [enc endEncoding];
+    assert(((uint8_t *)dst.contents)[0] == 0x5a);
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+    for (int off : {0, 128}) {
+        assert(!memcmp((uint8_t *)dst.contents + off, shadow ? xrRaw : xrClean, 8));
+        assert(((uint8_t *)dst.contents)[off + 64] == 0x5a);
+    }
+    if (!shadow) return;
+
+    // A partial texture copy touches raw IOSurface bytes at just one end.
+    // Exercise both conversions, using a different destination on the return trip.
+    id<MTLTexture> owned = [dev newTextureWithDescriptor:xr_desc(tex.pixelFormat, 16, 4)];
+    assert(owned);
+    cb = [q commandBuffer];
+    enc = [cb blitCommandEncoder];
+    const MTLOrigin zero = MTLOriginMake(0, 0, 0);
+    [enc copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+               toTexture:owned destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+    [enc copyFromTexture:owned sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:size
+               toTexture:tex destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+    for (id<MTLTexture> endpoint : {owned, tex}) {
+        uint16_t pixel[4]{};
+        [endpoint getBytes:pixel bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 1, 1, 1) mipmapLevel:0];
+        assert(!memcmp(pixel, xrClean, 8));
+    }
+}
+
+static void test_bgra10_xr_owned(id<MTLDevice> dev) {
+    if (!xr_enabled()) return;
+    for (auto fmt : xrFormats) {
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:xr_desc(fmt, 512, 64)];
+        assert(tex);
+        xr_check_blits(dev, tex, false);
+        for (auto type : {MTLTextureType2DArray, MTLTextureType3D}) {
+            MTLTextureDescriptor *td = xr_desc(fmt, 32, 16);
+            td.textureType = type;
+            td.mipmapLevelCount = 3;
+            const bool volume = type == MTLTextureType3D;
+            if (volume) td.depth = 8;
+            else td.arrayLength = 2;
+            id<MTLTexture> mip = [dev newTextureWithDescriptor:td];
+            assert(mip);
+            const NSUInteger slice = volume ? 0 : 1;
+            const MTLRegion region = MTLRegionMake3D(2, 3, volume ? 1 : 0, 2, 2, volume ? 2 : 1);
+            uint8_t src[160]{}, dst[160]{};
+            for (int off : {1, 33, 81, 113}) memcpy(src + off, xrRaw, 8);
+            [mip replaceRegion:region mipmapLevel:1 slice:slice withBytes:src + 1 bytesPerRow:32 bytesPerImage:80];
+            [mip getBytes:dst + 1 bytesPerRow:32 bytesPerImage:80 fromRegion:region mipmapLevel:1 slice:slice];
+            for (int off : {1, 33, 81, 113}) {
+                if (off > 80 && !volume) continue;
+                assert(!memcmp(dst + off, xrClean, 8));
+                assert(dst[off + 16] == 0);
+            }
+        }
+    }
+    printf("PASS: BGRA10_XR owned regions, array mips, 3D depth and deferred buffer blits\n");
+}
+
+static void test_bgra10_xr_iosurface(id<MTLDevice> dev) {
+    if (!xr_enabled()) return;
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    id<NMV2XRSliceDevice> spi = (id)dev;
+    for (auto fmt : xrFormats) {
+        // The large case matches FlutterMacOS. Also exercise a nonzero slice
+        // and a single explicit plane with both a base offset and unaligned pitch.
+        for (unsigned variant = 0; variant < 3; ++variant) @autoreleasepool {
+            const size_t w = variant ? 25 : 2520, h = variant ? 32 : 1452;
+            // An odd byte pitch deliberately misaligns every other row.
+            const size_t pitch = variant ? 207 : 20224;
+            const NSUInteger slice = variant == 1 ? 1 : 0;
+            const bool planeInfo = variant == 2;
+            IOSurfaceRef surf = xr_surface(planeInfo ? 'w40m' : 'w40a', w, h, pitch, slice + 1, planeInfo);
+            assert(IOSurfaceGetPlaneCount(surf) == (planeInfo ? 1 : 0));
+            assert((planeInfo ? IOSurfaceGetBytesPerRowOfPlane(surf, 0) : IOSurfaceGetBytesPerRow(surf)) == pitch);
+            MTLTextureDescriptor *td = xr_desc(fmt, w, h);
+            if (!variant) td.storageMode = MTLStorageModeManaged;
+            id<MTLTexture> tex = slice ? [spi newTextureWithDescriptor:td iosurface:surf plane:0 slice:slice]
+                                       : [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+            assert(tex && tex.pixelFormat == fmt);
+            id<MTLTexture> view = [tex newTextureViewWithPixelFormat:fmt];
+            assert(view && ![tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float]);
+            xr_check_blits(dev, view, true);
+            const MTLRegion last = MTLRegionMake2D(w - 1, h - 1, 1, 1);
+            const size_t offset = (planeInfo ? 128 : 0) + slice * h * pitch + (h - 1) * pitch + (w - 1) * 8;
+            [tex replaceRegion:last mipmapLevel:0 withBytes:xrRaw bytesPerRow:8];
+            uint16_t got[4]{};
+            [view getBytes:got bytesPerRow:8 fromRegion:last mipmapLevel:0];
+            assert(!memcmp(got, xrRaw, 8));
+            assert(IOSurfaceLock(surf, 0, nullptr) == kIOReturnSuccess);
+            uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+            assert(!memcmp(base + offset, xrRaw, 8));
+            base[offset + 8] = 0xa5;
+            if (slice) base[0] = 0x42;
+            IOSurfaceUnlock(surf, 0, nullptr);
+
+            // Mock GPU leaves the uploaded shadow intact. Low padding bits clearing
+            // on the very last pixel proves writeback finished at scheduled time.
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            auto checkSurface = [=] {
+                assert(IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess);
+                const uint8_t *bytes = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+                assert(!memcmp(bytes + offset, xrClean, 8));
+                assert(bytes[offset + 8] == 0xa5);
+                if (slice) assert(bytes[0] == 0x42);
+                IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
+            };
+            if (fmt == MTLPixelFormatBGRA10_XR_sRGB) {
+                [cb addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+                    [scheduled waitUntilScheduled];
+                    checkSurface();
+                }];
+            }
+            [cb commit];
+            [cb waitUntilScheduled];
+            checkSurface();
+            [cb waitUntilCompleted];
+            assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+            CFRelease(surf);
+        }
+    }
+    printf("PASS: BGRA10_XR w40a/w40m shadow upload and scheduled writeback, slices, pitch, views and blits\n");
+}
+
 extern "C" uint32_t nm_v2_host_test_tail_wait_calls(id<MTLCommandBuffer> cb);
+
+static id xr_shadow_root(id<MTLTexture> tex) {
+    Ivar iv = class_getInstanceVariable(object_getClass(tex), "_iosurfaceShadowRoot");
+    assert(iv);
+    id root = object_getIvar(tex, iv);
+    assert(root);
+    return root;
+}
+
+static void test_bgra10_xr_shadow_lifecycle(id<MTLDevice> dev) {
+    if (!xr_enabled()) return;
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    id<NMV2XRSliceDevice> spi = (id)dev;
+    IOSurfaceRef surfaces[] = {xr_surface('w40a', 32, 16, 256), xr_surface('w40m', 32, 16, 256)};
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    for (unsigned i = 0; i < 2; ++i) {
+        auto att = rp.colorAttachments[i];
+        att.texture = [dev newTextureWithDescriptor:xr_desc(xrFormats[i], 32, 16) iosurface:surfaces[i] plane:0];
+        assert(att.texture);
+        att.loadAction = MTLLoadActionLoad;
+    }
+    auto makePass = [&](MTLStoreAction store) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (unsigned i = 0; i < 2; ++i) rp.colorAttachments[i].storeAction = store;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc);
+        [enc endEncoding];
+        return cb;
+    };
+    auto counts = [spi] {
+        NSDictionary *stats = [spi nmTelemetrySnapshot];
+        return std::make_pair([stats[@"shadow_upload_count"] unsignedLongLongValue],
+                              [stats[@"shadow_writeback_count"] unsignedLongLongValue]);
+    };
+    const auto initial = counts();
+    id<MTLCommandBuffer> read = makePass(MTLStoreActionDontCare);
+    [read commit];
+    [read waitUntilCompleted];
+    assert(!read.error && counts() == std::make_pair(initial.first + 2, initial.second));
+
+    // Simulate an FP16 shader store in the NOP mock. The next Load/Store
+    // writes these shadows back to two distinct, previously uploaded roots.
+    const _Float16 stored[] = {0.25, 4, -4, 2};
+    auto shadowBytes = [rp](unsigned i) {
+        NmV2ResourceInfo res{};
+        get_ivar_bytes(xr_shadow_root(rp.colorAttachments[i].texture), "_res", &res, sizeof(res));
+        assert(res.cpu_ptr && res.size_bytes >= 8);
+        return res.cpu_ptr;
+    };
+    for (unsigned i = 0; i < 2; ++i) memcpy(shadowBytes(i), stored, sizeof(stored));
+    id<MTLCommandBuffer> write = makePass(MTLStoreActionStore);
+    id<MTLCommandBuffer> reload = makePass(MTLStoreActionDontCare);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [write addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+        assert(!scheduled.error && counts() == std::make_pair(initial.first + 2, initial.second + 2));
+        [reload commit];
+        [reload waitUntilCompleted];
+        assert(!reload.error && reload.status == MTLCommandBufferStatusCompleted);
+        dispatch_semaphore_signal(done);
+    }];
+    [write commit];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    [write waitUntilCompleted];
+    assert(!write.error && counts() == std::make_pair(initial.first + 4, initial.second + 2));
+    for (unsigned i = 0; i < 2; ++i) {
+        uint16_t actual[4], expected[4] = {0, 1023 << 6, (uint16_t)((i ? 658 : 512) << 6), 894 << 6};
+        [rp.colorAttachments[i].texture getBytes:actual bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+        assert(!memcmp(actual, expected, sizeof(expected)));
+        _Float16 canonical[4];
+        nm_v2_host_test_bgra10_xr(xrFormats[i], false, canonical, expected, 1);
+        assert(!memcmp(shadowBytes(i), canonical, sizeof(canonical)));
+        CFRelease(surfaces[i]);
+    }
+    printf("PASS: two XR writebacks precede a same-queue scheduled-handler read with canonical shadow reloads\n");
+}
+
+@protocol NMV2XRCompletionExecutor
+- (void)_dispatchCompletion:(dispatch_block_t)block;
+@end
+
+static bool xr_empty_tail_elision_enabled() {
+    const char *off = getenv("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE");
+    return !off || !*off || !strcmp(off, "0");
+}
+
+static void test_bgra10_xr_kernel_submission() {
+    if (!xr_enabled()) return;
+    // Isolate telemetry and live import seeds from unrelated command buffers.
+    id<NMV2XRSliceDevice> dev = (id)nm_v2_create_host_test_device();
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    dispatch_queue_t worker = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    enum class Tail { Render, Signal, Wait, Blit, SecondSignal, Residency };
+    auto checkSubmission = [&](Tail tail, bool onSubmitQueue) {
+        IOSurfaceRef surface = xr_surface('w40a', 32, 16, 256);
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto att = rp.colorAttachments[0];
+        att.texture = [dev newTextureWithDescriptor:xr_desc(xrFormats[onSubmitQueue], 32, 16)
+                                         iosurface:surface plane:0];
+        assert(att.texture);
+        [att.texture replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:xrRaw bytesPerRow:8];
+        att.loadAction = MTLLoadActionLoad;
+        att.storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+
+        id<MTLSharedEvent> event = nil;
+        id<MTLSharedEvent> gate = nil;
+        if (tail != Tail::Render) {
+            event = [dev newSharedEvent];
+            assert(event);
+            [cb encodeSignalEvent:event value:1];
+        }
+        if (tail == Tail::Wait) {
+            gate = [dev newSharedEvent];
+            assert(gate);
+            [cb encodeWaitForEvent:gate value:1];
+        } else if (tail == Tail::Blit) {
+            id<MTLBuffer> buffer = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit fillBuffer:buffer range:NSMakeRange(0, 4096) value:0x55];
+            [blit endEncoding];
+        } else if (tail == Tail::SecondSignal) {
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            [cb encodeSignalEvent:event value:2];
+        } else if (tail == Tail::Residency) {
+            // No opcodes follow the signal, but the open plan has a lease.
+            id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+            assert(set);
+            [set addAllocation:[dev newBufferWithLength:4096 options:MTLResourceStorageModeShared]];
+            [set commit];
+            [cb useResidencySet:set];
+        }
+        const uint64_t finalValue = tail == Tail::SecondSignal ? 2 : 1;
+        auto checkPixel = [=](const uint16_t *expected) {
+            assert(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess);
+            assert(!memcmp(IOSurfaceGetBaseAddress(surface), expected, sizeof(xrRaw)));
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        };
+        dispatch_semaphore_t submitted = dispatch_semaphore_create(0);
+        dispatch_semaphore_t handler = dispatch_semaphore_create(0);
+        dispatch_semaphore_t waited = dispatch_semaphore_create(0);
+        [cb addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+            assert(!scheduled.error);
+            if (event) assert(event.signaledValue == finalValue);
+            checkPixel(xrClean);
+            dispatch_semaphore_signal(handler);
+        }];
+        auto count = [&](NSString *key) { return [dev nmTelemetrySnapshot][key].unsignedLongLongValue; };
+        const auto submits = count(@"submit_count");
+        const auto elisions = count(@"elided_empty");
+        const bool elide = (tail == Tail::Signal || tail == Tail::SecondSignal) && xr_empty_tail_elision_enabled();
+        const bool early = tail == Tail::Render || (tail == Tail::Signal && elide);
+        nm_v2_host_mock_hold_fences(1);
+        dispatch_queue_t caller = onSubmitQueue ? [(id<NMV2XRQueueSPI>)queue commitQueue] : worker;
+        dispatch_async(caller, ^{
+            assert([(id<NMV2XRSubmitSPI>)cb commitAndWaitUntilSubmitted]);
+            dispatch_semaphore_signal(submitted);
+            [cb waitUntilScheduled];
+            if (event) assert(event.signaledValue == finalValue);
+            checkPixel(xrClean);
+            dispatch_semaphore_signal(waited);
+        });
+        if (early) {
+            assert(dispatch_semaphore_wait(submitted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        } else {
+            for (int i = 0; i < 2000 && count(@"submit_count") == submits; ++i) usleep(1000);
+            assert(dispatch_semaphore_wait(submitted, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0);
+        }
+        assert(count(@"submit_count") == submits + 1);
+        assert(dispatch_semaphore_wait(waited, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0);
+        assert(dispatch_semaphore_wait(handler, DISPATCH_TIME_NOW) != 0);
+        assert(cb.status == MTLCommandBufferStatusCommitted && !cb.error);
+        assert(event.signaledValue == 0);
+        checkPixel(xrRaw);
+        nm_v2_host_mock_hold_fences(0);
+        if (gate) {
+            for (int i = 0; i < 2000 && !event.signaledValue; ++i) usleep(1000);
+            assert(event.signaledValue == 1);
+            checkPixel(xrClean);
+            assert(dispatch_semaphore_wait(submitted, DISPATCH_TIME_NOW) != 0);
+            assert(count(@"submit_count") == submits + 1);
+            gate.signaledValue = 1;
+        }
+        if (!early) assert(dispatch_semaphore_wait(submitted, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(handler, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(waited, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        [cb waitUntilCompleted];
+        assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+        assert(nm_v2_host_test_tail_wait_calls(cb) == (elide ? 0 : 1));
+        assert(count(@"elided_empty") == elisions + elide);
+        const unsigned segments = tail == Tail::SecondSignal ? 2 : 1;
+        const bool submitsTail = event && !elide;
+        assert(count(@"submit_count") == submits + segments + submitsTail);
+        CFRelease(surface);
+    };
+    for (bool onSubmitQueue : {false, true}) {
+        checkSubmission(Tail::Render, onSubmitQueue);
+        checkSubmission(Tail::Signal, onSubmitQueue);
+    }
+    for (Tail tail : {Tail::Wait, Tail::Blit, Tail::SecondSignal, Tail::Residency}) checkSubmission(tail, false);
+    printf("PASS: XR submission waits for the final GPU batch, signal and Scheduled wait for writeback\n");
+}
+
+static void test_bgra10_xr_terminal_fault() {
+    if (!xr_enabled()) return;
+    enum FaultCase { Pending, AlreadyObserved, CachedRetirement };
+    for (FaultCase scenario : {Pending, AlreadyObserved, CachedRetirement}) {
+        // One fresh device per reset. Run both with and without empty-batch
+        // elision (the process reads its setting once).
+        id<NMV2XRSliceDevice> dev = (id)nm_v2_create_host_test_device();
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        IOSurfaceRef surface = xr_surface('w40a', 32, 16, 256);
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto att = rp.colorAttachments[0];
+        const auto format = xrFormats[scenario == AlreadyObserved];
+        att.texture = [dev newTextureWithDescriptor:xr_desc(format, 32, 16)
+                                         iosurface:surface plane:0];
+        assert(att.texture);
+        // A writeback would clear the low bits of xrRaw even on the NOP GPU.
+        [att.texture replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:xrRaw bytesPerRow:8];
+        const uint32_t seed = IOSurfaceGetSeed(surface);
+        att.loadAction = MTLLoadActionLoad;
+        att.storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+        id<MTLSharedEvent> event = [dev newSharedEvent];
+        [cb encodeSignalEvent:event value:9];
+        dispatch_block_t inject = ^{
+            assert([dev nmTelemetrySnapshot][@"submit_count"].unsignedLongLongValue == 1);
+            if (scenario == CachedRetirement) {
+                // Complete the segment before injecting a fault, as a wait on
+                // another queue would. The submit thread will hit the cache.
+                NmV2Device *rawDev = xr_backend_device(att.texture);
+                uint64_t submitted = 0, completed = 0;
+                assert(nm_v2_device_fence_state(rawDev, &submitted, nullptr) == NM_V2_OK && submitted);
+                assert(nm_v2_wait_fence(rawDev, submitted, NSEC_PER_SEC) == NM_V2_OK);
+                assert(nm_v2_device_fence_state(rawDev, nullptr, &completed) == NM_V2_OK && completed == submitted);
+            }
+            assert(nm_v2_host_test_set_kernel_status(dev, 1, 0) == NM_V2_OK);
+            if (scenario == AlreadyObserved) {
+                // Another observer can consume the one-shot fault before the probe.
+                NmV2DeviceStatus status{};
+                assert(nm_v2_host_test_poll_device_status(dev, &status) == NM_V2_ERR_FAULT);
+                assert(nm_v2_host_test_poll_device_status(dev, &status) == NM_V2_OK);
+            }
+        };
+        Ivar hook = class_getInstanceVariable(object_getClass(cb), "_testBeforeTailElision");
+        assert(hook);
+        object_setIvar(cb, hook, [inject copy]);
+
+        auto checkFault = ^(id<MTLCommandBuffer> buf) {
+            assert(buf.status == MTLCommandBufferStatusError && buf.error.code == NM_V2_ERR_FAULT);
+            assert(IOSurfaceGetSeed(surface) == seed);
+            assert(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess);
+            assert(!memcmp(IOSurfaceGetBaseAddress(surface), xrRaw, sizeof(xrRaw)));
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        };
+        dispatch_semaphore_t notified = dispatch_semaphore_create(0);
+        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+        MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+        [event notifyListener:listener atValue:9 block:^(id<MTLSharedEvent> ev, uint64_t value) {
+            assert(ev == event && value == 9);
+            checkFault(cb);
+            dispatch_semaphore_signal(notified);
+        }];
+        __block bool scheduled = false;
+        [cb addScheduledHandler:^(id<MTLCommandBuffer> buf) {
+            checkFault(buf);
+            scheduled = true;
+        }];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> buf) {
+            checkFault(buf);
+            assert(event.signaledValue == 9);
+            dispatch_semaphore_signal(completed);
+        }];
+        assert(![(id<NMV2XRSubmitSPI>)cb commitAndWaitUntilSubmitted]);
+        [cb waitUntilScheduled];
+        assert(scheduled);
+        checkFault(cb);
+        [cb waitUntilCompleted];
+        assert(dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(notified, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        int32_t submitRc;
+        get_ivar_bytes(cb, "_kernelSubmitRc", &submitRc, sizeof(submitRc));
+        assert(submitRc == NM_V2_ERR_FAULT && !nm_v2_host_test_tail_wait_calls(cb));
+        NSDictionary *stats = [dev nmTelemetrySnapshot];
+        assert([stats[@"submit_count"] unsignedLongLongValue] == 1);
+        assert(![stats[@"elided_empty"] unsignedLongLongValue]);
+        assert(![stats[@"shadow_writeback_count"] unsignedLongLongValue]);
+        NmV2DeviceStatus status{};
+        assert(nm_v2_host_test_poll_device_status(dev, &status) == NM_V2_OK);
+        assert(status.faults == 1 && !status.inflight_batches);
+        CFRelease(surface);
+    }
+    printf("PASS: terminal XR fault blocks writeback and wakes event observers with Error\n");
+}
+
+static void test_bgra10_xr_retirement_failure() {
+    if (!xr_enabled()) return;
+    // Isolate deliberately quarantined shadow BOs from the remaining runtime tests.
+    id<MTLDevice> dev = nm_v2_create_host_test_device();
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    auto checkFailure = [&](int32_t expected, bool handler, bool terminalSignal) {
+        IOSurfaceRef surface = xr_surface('w40a', 32, 16, 256);
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto att = rp.colorAttachments[0];
+        att.texture = [dev newTextureWithDescriptor:xr_desc(xrFormats[handler], 32, 16) iosurface:surface plane:0];
+        id root = xr_shadow_root(att.texture);
+        NmV2ResourceInfo saved{};
+        const BOOL timeout = expected == NM_V2_ERR_TIMEOUT;
+        if (!timeout) {
+            // Upload once so submit reuses a valid shadow. Remove its CPU
+            // mapping only for the writeback check after a successful fence.
+            att.loadAction = MTLLoadActionLoad;
+            att.storeAction = MTLStoreActionDontCare;
+            id<MTLCommandBuffer> warm = [queue commandBuffer];
+            [[warm renderCommandEncoderWithDescriptor:rp] endEncoding];
+            [warm commit];
+            [warm waitUntilCompleted];
+            assert(!warm.error);
+            get_ivar_bytes(root, "_res", &saved, sizeof(saved));
+            assert(saved.cpu_ptr);
+            NmV2ResourceInfo unmapped = saved;
+            unmapped.cpu_ptr = nullptr;
+            set_ivar_bytes(root, "_res", &unmapped, sizeof(unmapped));
+        }
+        att.loadAction = MTLLoadActionClear;
+        att.storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc);
+        [enc endEncoding];
+
+        id<MTLSharedEvent> event = nil;
+        if (terminalSignal) {
+            event = [dev newSharedEvent];
+            assert(event);
+            [cb encodeSignalEvent:event value:9];
+        }
+        // Hold asynchronous completion so it cannot hide a late Error publication.
+        dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+        id<NMV2XRCompletionExecutor> state = object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_deviceState"));
+        assert(state);
+        [state _dispatchCompletion:^{
+            assert(dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        }];
+        set_ivar_bytes(cb, "_testPollFence", &timeout, sizeof(timeout));
+        dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            assert(done.status == MTLCommandBufferStatusError && done.error.code == expected);
+            // Existing segment failure contract: Error precedes release of event waiters.
+            if (event) assert(event.signaledValue == 9);
+            dispatch_semaphore_signal(completed);
+        }];
+        __block bool called = false;
+        if (handler) {
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+                assert(scheduled.status == MTLCommandBufferStatusError && scheduled.error.code == expected);
+                [scheduled waitUntilScheduled];
+                called = true;
+            }];
+        }
+        nm_v2_host_mock_hold_fences(timeout);
+        const BOOL submitted = !terminalSignal || xr_empty_tail_elision_enabled();
+        assert([(id<NMV2XRSubmitSPI>)cb commitAndWaitUntilSubmitted] == submitted);
+        [cb waitUntilScheduled];
+        nm_v2_host_mock_hold_fences(0);
+        assert(called == handler && cb.status == MTLCommandBufferStatusError && cb.error.code == expected);
+        if (!timeout) assert([cb.error.localizedDescription containsString:@"shadow writeback backing unavailable"]);
+        const uint32_t tailWaits = terminalSignal ? 0 : 1;
+        assert(nm_v2_host_test_tail_wait_calls(cb) == tailWaits);
+        dispatch_semaphore_signal(resume);
+        [cb waitUntilCompleted];
+        [cb waitUntilScheduled];
+        assert(dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(cb.error.code == expected && nm_v2_host_test_tail_wait_calls(cb) == tailWaits);
+        int32_t submitRc;
+        get_ivar_bytes(cb, "_kernelSubmitRc", &submitRc, sizeof(submitRc));
+        assert((submitRc == NM_V2_OK) == submitted);
+        if (!timeout) set_ivar_bytes(root, "_res", &saved, sizeof(saved));
+        CFRelease(surface);
+    };
+    for (bool handler : {false, true}) {
+        for (bool terminalSignal : {false, true}) {
+            checkFailure(NM_V2_ERR_TIMEOUT, handler, terminalSignal);
+            checkFailure(NM_V2_ERR_BACKEND, handler, terminalSignal);
+        }
+    }
+    printf("PASS: XR segment and tail retirement failures publish Error without retrying a fence\n");
+}
 
 // Metal lets a caller read an IOSurface once the command buffer that wrote it is scheduled. Where the kernel's IOSurface
 // lock does not wait for the GPU, -waitUntilScheduled has to: until the GPU is done if the buffer wrote a surface, and
@@ -4733,15 +5675,6 @@ static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev
     }
 }
 
-
-static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
-    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
-    assert(iv != nullptr);
-    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
-}
-
-extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
-    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
 
 static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
     @autoreleasepool {
@@ -6292,6 +7225,18 @@ int main() {
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
         NMV2_RUN_TEST(test_small_multisample_targets_lowered_to_one_sample, dev);
         NMV2_RUN_TEST(test_surface_tail_deadlines);
+        NMV2_RUN_TEST(test_bgra10_xr_rounding);
+        NMV2_RUN_TEST(test_bgra10_xr_codec);
+        NMV2_RUN_TEST(test_bgra10_xr_creation, dev);
+        NMV2_RUN_TEST(test_bgra10_xr_render_formats, dev);
+        NMV2_RUN_TEST(test_bgra10_xr_volume_mips, dev);
+        NMV2_RUN_TEST(test_bgra10_xr_clear, dev);
+        NMV2_RUN_TEST(test_bgra10_xr_owned, dev);
+        NMV2_RUN_TEST(test_bgra10_xr_iosurface, dev);
+        NMV2_RUN_TEST(test_bgra10_xr_shadow_lifecycle, dev);
+        NMV2_RUN_TEST(test_bgra10_xr_kernel_submission);
+        NMV2_RUN_TEST(test_bgra10_xr_retirement_failure);
+        NMV2_RUN_TEST(test_bgra10_xr_terminal_fault);
         NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
         NMV2_RUN_TEST(test_simdgroups_of_32_threads_are_reported, dev);
         NMV2_RUN_TEST(test_w4_pso_lru_and_air_mem_cache, dev);
