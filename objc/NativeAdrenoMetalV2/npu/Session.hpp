@@ -11,33 +11,52 @@ inline uint64_t now() { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 struct Session {
     std::mutex mutex;
     opd_npu_client *client = nullptr;
-    uint64_t generation = 1, retry = 0;
-    bool simulated = false;
+    uint64_t generation = 1, retry = 0, nextInfo = 0;
+    bool ready = false, simulated = false;
 
     static Session &shared() {
         static Session *session = new Session();
         return *session;
     }
     int connect() {
-        if (client) return 0;
+        if (ready) return 0;
         if (now() < retry) return EPIPE;
-        int e = opd_npu_client_open(&client);
-        if (e) return e;
+        if (!client) {
+            if (int e = opd_npu_client_open(&client)) return fail(e);
+        }
+        // Opening the session requests power-up. Keep that demand alive
+        // while the module starts or a thermal/power pause is in effect.
+        if (now() < nextInfo) return EAGAIN;
         opd_npu_client_info info{};
-        e = opd_npu_client_get_info(client,&info);
-        if (!e && (info.abi != OPD_NPU_CLIENT_ABI || info.module_abi != OPD_NPU_ABI_VERSION)
-            && info.state == OPD_NPU_READY) e = ENOTSUP;
-        if (!e && info.state != OPD_NPU_READY) e = info.state == OPD_NPU_FAILED ? EPIPE : EAGAIN;
-        if (e) { opd_npu_client_close(client); client = nullptr; }
+        int e = opd_npu_client_get_info(client,&info);
+        nextInfo = now() + 100 * NSEC_PER_MSEC;
+        if (e) return fail(e);
         simulated = info.simulated;
-        return e;
+        if (info.state == OPD_NPU_STARTING || info.state == OPD_NPU_PAUSED) return EAGAIN;
+        if (info.state != OPD_NPU_READY) return fail(EPIPE);
+        if (info.abi != OPD_NPU_CLIENT_ABI || info.module_abi != OPD_NPU_ABI_VERSION) {
+            disconnect();
+            return ENOTSUP;
+        }
+        ready = true;
+        return 0;
     }
-    void fail(int e) {
-        if (e != EPIPE && e != ETIMEDOUT) return;
+    void disconnect() {
         if (client) opd_npu_client_close(client);
         client = nullptr;
+        ready = simulated = false;
+        nextInfo = 0;
         ++generation;
-        if (e == EPIPE && now() >= retry) retry = now() + 30000000000ULL;
+    }
+    int fail(int e) {
+        // A loaded graph may discover a pause at RUN. Recheck INFO on
+        // the same session; its handles and mappings are still valid.
+        if (e == EAGAIN) ready = false;
+        if (e == EPIPE || e == ETIMEDOUT) {
+            disconnect();
+            if (e == EPIPE) retry = now() + 30 * NSEC_PER_SEC;
+        }
+        return e;
     }
 };
 

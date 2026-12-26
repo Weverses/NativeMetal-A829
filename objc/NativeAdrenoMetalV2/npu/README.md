@@ -18,7 +18,9 @@ The synchronous graph path requires an explicit queue on the selected device, tr
 
 For a single matrix multiply in a plain command buffer, inputs are sampled at commit, never at encode. Prior work, an encoder, event, presentation or handler forces Metal encoding. Only untransposed rank-two FP16 or FP32 operands with alpha 1 and beta 0 qualify. Matrix offsets are honored; NDArray copies use the array's own layout-aware accessors.
 
-The first call compares every output to Metal, with exact integer comparison and cosine ≥ 0.9995 and relative L2 ≤ 0.01 per floating output. Three more calls measure warm medians. Only a candidate at most 90% of the GPU time can serve the next call. The first call after every thousand checks again. Measured times include conversion, IPC, synchronization and publishing the result. Failed comparisons or permanent errors retire that specialization. A busy client, a pre-submission deadline or a recycling DSP process returns EAGAIN: the call runs on Metal without retiring the graph. A confirmed DSP timeout retires the graph and discards the session. A lost IPC connection disables attempts for 30 seconds.
+The plug-in keeps the daemon session open during startup or a power pause. Calls run on Metal with `EAGAIN` until the DSP is ready. The plug-in checks readiness at most once per 100 ms, on demand. A busy client, a pre-submission deadline or a recycling DSP process also returns `EAGAIN` without retiring the graph. Only `EIO`, `ENOTSUP` and a confirmed DSP timeout (`ETIMEDOUT`) permanently reject a graph on a runtime error. A timeout also discards the session. A lost IPC connection disables attempts for 30 seconds.
+
+The first successful run compares every output to Metal, with exact integer comparison and cosine ≥ 0.9995 and relative L2 ≤ 0.01 per floating output. Three more successful runs measure warm medians. Only a candidate at most 90% of the GPU time can serve the next call. The first call after every thousand checks again. Measured times include conversion, IPC, synchronization and publishing the result. Failed comparisons retire that specialization.
 
 A terminal operation can write straight into its private DSP output span when the physical FP16 dimensions and length match, exactly one operation writes it, and only one target reads it. Shared results and shape-changing aliases retain a copy. This optimization never gives the DSP the application's destination buffer.
 
@@ -29,14 +31,14 @@ Every candidate call checks each input while packing. Non-finite float inputs an
 From this checkout, with the matching companion Pad Mini sources available:
 
 ```sh
-tools/check-npu-client                   # or pass the runtime kit’s include directory
-nice tools/test-npu                       # default companion checkout: ../../OPPO-Pad-Mini-npu
+tools/check-npu-client                   # compare against ../../OPPO-Pad-Mini-npu
+nice tools/test-npu
 nice tools/build-npu-check               # build/npu/npu_metal_check and -v1
 nice tools/test-a829
 nice tools/build-bundle-a829
 ```
 
-The host suite builds the matching simulator under `build/npu/` and needs local Mach bootstrap registration and a real Apple Metal device. It starts private `--simulate` instances, including deliberately failed runs, then stops them. Simulator times test the routing logic only.
+The host suite builds the matching simulator under `build/npu/` and needs local Mach bootstrap registration and a real Apple Metal device. It starts private `--simulate` instances, including one-second STARTING and PAUSED intervals, an unresponsive daemon and deliberately failed runs, then stops them. Simulator times test the routing logic only.
 
 For an in-process trial, put `nm_hook.dylib`, `NMAdrenoMetal.bundle` and `npu_metal_check` in one directory. Before the daemon is installed, check the fallback with the switch **on**. It requires EPIPE and compares every result with a separate Metal run or the exact identity-matrix result.
 
@@ -54,7 +56,9 @@ NM_NPU_OFFLOAD=1 NM_NPU_STATS=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu
 NM_NPU_OFFLOAD=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check bench sr256
 ```
 
-Use the ABI 1 alternate only if the tablet cannot start the ABI 0 executable. Each case reports PASS or FAIL. `used=1` means a result was actually served by the NPU; a slower candidate can pass verification and remain on the GPU. Always report **Metal + NPU** alongside **GPU-only**. Do not compare a simulator time with a tablet time.
+Use the ABI 1 alternate only if the tablet cannot start the ABI 0 executable. With offload enabled, the checker waits up to five seconds for the plug-in's session before the first case and prints `READY wait_ms=…`. A startup failure stops the run with a single diagnostic. GPU-only and `no-daemon` skip this wait.
+
+Each case reports PASS or FAIL. `used=1` means a result was actually served by the NPU; a slower candidate can pass verification and remain on the GPU. Always report **Metal + NPU** alongside **GPU-only**. Do not compare a simulator time with a tablet time.
 
 ### Named benchmarks
 

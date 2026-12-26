@@ -4,6 +4,8 @@
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <unistd.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <random>
@@ -21,8 +23,10 @@ static id<MTLDevice> device;
 static bool gpuOnly, noDaemon;
 static NMNPUProfile (*profile)();
 static NMNPUDecision (*decision)();
+static int (*pollReady)();
 #if OPD_NPU_SIMULATOR
 static bool (*exportPlan)(MPSGraph *, NSDictionary *, NSArray *, NSString *);
+static uint64_t (*nextInfo)();
 #endif
 static constexpr auto f32 = MPSDataTypeFloat32;
 static constexpr auto nhwc = MPSGraphTensorNamedDataLayoutNHWC;
@@ -87,6 +91,7 @@ static bool setup() {
     if (!install) return false;
     install(device);
     exportPlan = (decltype(exportPlan))dlsym(library,"nm_npu_export_plan");
+    nextInfo = (decltype(nextInfo))dlsym(library,"nm_npu_test_next_info");
     bool same = implementations() == before;
     bool off = !getenv("NM_NPU_OFFLOAD") || strcmp(getenv("NM_NPU_OFFLOAD"),"1");
     if (off != same) { puts("FAIL hook installation"); return false; }
@@ -102,7 +107,34 @@ static bool setup() {
 #endif
     decision = (decltype(decision))dlsym(library ?: RTLD_DEFAULT,"nm_npu_last_decision");
     profile = (decltype(profile))dlsym(library ?: RTLD_DEFAULT,"nm_npu_last_profile");
-    return decision && profile;
+    pollReady = (decltype(pollReady))dlsym(library ?: RTLD_DEFAULT,"nm_npu_poll_ready");
+    return decision && profile && pollReady;
+}
+
+static bool waitForReady() {
+    // INFO can itself block on IPC. Bound the entire wait, not just the
+    // interval between two successful responses.
+    auto done = dispatch_semaphore_create(0);
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    auto deadline = dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC);
+    __block int error = EAGAIN;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        while (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start < 5*NSEC_PER_SEC) {
+            error = pollReady();
+            if (error != EAGAIN) break;
+            usleep(100000);
+        }
+        dispatch_semaphore_signal(done);
+    });
+    bool timeout = dispatch_semaphore_wait(done,deadline) != 0;
+    double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1e6;
+    if (timeout || error) {
+        printf("FAIL NPU startup wait_ms=%.1f reason=%s\n",ms,
+               timeout || error == EAGAIN ? "READY timeout" : strerror(error));
+        return false;
+    }
+    printf("READY wait_ms=%.1f\n",ms);
+    return true;
 }
 
 static double median(std::vector<double> times) {
@@ -568,6 +600,7 @@ static int fault(const char *expect) {
     auto z = [g reLUWithTensor:x name:nil];
     bool ok = true;
     for (int i = 0; i < 3; ++i) @autoreleasepool {
+        if (i && !strcmp(expect,"EAGAIN")) usleep(110000);
         auto td = data(sh,i+3);
         auto ref = read(td), other = ref;
         for (float &v : ref) v = -v;
@@ -577,10 +610,52 @@ static int fault(const char *expect) {
         auto d = decision();
         ok &= !d.used && same(dest[y],ref) && same(dest[z],other);
         ok &= !strcmp(d.reason,expect) && d.calls == uint64_t(i+1);
+        if (!strcmp(expect,"EAGAIN")) ok &= profile().submissions == uint64_t(i+1);
+        if (!strcmp(expect,"EIO")) ok &= profile().submissions == 1;
         if (!strcmp(expect,"output-nonfinite"))
             ok &= profile().submissions == 1 && profile().output_nonfinite == 1;
     }
     printf("%s %s: GPU outputs preserved on three calls\n",ok?"PASS":"FAIL",expect);
+    return !ok;
+}
+
+// Bypass the checker's preflight. Ordinary applications must get correct
+// GPU results throughout startup and verify the very same graph afterward.
+static int startup() {
+    auto g = [MPSGraph new];
+    auto q = [device newCommandQueue];
+    auto sh = @[@4,@16];
+    auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
+    auto y = [g negativeWithTensor:x name:nil];
+    auto input = data(sh);
+    auto ref = read(input);
+    for (float &v : ref) v = -v;
+    auto feeds = @{x:input};
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC), last = 0;
+    unsigned polls = 0, fallbacks = 0;
+    bool ok = true, verified = false;
+    while (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start < 5*NSEC_PER_SEC) @autoreleasepool {
+        auto out = [g runWithMTLCommandQueue:q feeds:feeds targetTensors:@[y] targetOperations:nil][y];
+        auto d = decision();
+        uint64_t next = nextInfo();
+        ok &= same(out,ref) && !d.used && next && d.calls == fallbacks+1;
+        if (next != last) {
+            ok &= next >= last + 100*NSEC_PER_MSEC;
+            last = next;
+            ++polls;
+        }
+        if (d.compared) {
+            verified = !strcmp(d.reason,"verified") && profile().submissions == 1;
+            break;
+        }
+        ok &= !strcmp(d.reason,"EAGAIN") && !profile().submissions;
+        ++fallbacks;
+        usleep(10000);
+    }
+    double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1e6;
+    ok &= verified && ms >= 1000 && polls >= 2 && fallbacks > polls;
+    printf("%s retained session: %u GPU fallbacks, %u INFO queries, first comparison at %.1f ms\n",
+           ok?"PASS":"FAIL",fallbacks,polls,ms);
     return !ok;
 }
 static bool rangeCase(MPSDataType type) {
@@ -735,8 +810,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if ((argc == 2 || argc == 3) && !strcmp(argv[1],"plans"))
         return networks(nullptr,argc == 3 ? @(argv[2]) : @"build/npu/metal-plans");
     if (argc > 1 && !strcmp(argv[1],"off")) return 0;
+    if (argc == 2 && !strcmp(argv[1],"startup")) return startup();
+    if (argc > 2 && !strcmp(argv[1],"fault")) return fault(argv[2]);
 #endif
     if (argc == 2 && !strcmp(argv[1],"no-daemon")) { noDaemon = true; return cases(); }
+    if (!gpuOnly && !waitForReady()) return 1;
     if ((argc == 2 || argc == 3) && !strcmp(argv[1],"bench")) return networks(argc == 3 ? argv[2] : nullptr);
     if (argc > 1 && !strcmp(argv[1],"matrix")) return matrices();
 #if OPD_NPU_SIMULATOR
@@ -745,7 +823,6 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1],"threads")) return threads();
     if (argc > 1 && !strcmp(argv[1],"ranges")) return ranges();
     if (argc > 1 && !strcmp(argv[1],"refusals")) return refusals();
-    if (argc > 2 && !strcmp(argv[1],"fault")) return fault(argv[2]);
 #endif
     if (argc == 1) return cases();
     if (argc == 2 && !strcmp(argv[1],"basic")) return basic();

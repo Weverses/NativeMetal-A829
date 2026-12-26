@@ -274,6 +274,9 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
     std::unique_lock guard(s.mutex,std::try_to_lock);
     if (!guard) return EAGAIN;
     if (now() < s.retry) return EPIPE;
+    if (s.client && !s.ready) {
+        if (int e = s.connect()) return e;
+    }
     if (p.arena > maxBytes) return ENOTSUP;
     // Before the first LOAD there is no shared memory yet. Stage only the
     // inputs, so an invalid cold call never connects or submits a plan.
@@ -303,10 +306,9 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
     }
     trial.time.convert_us = (now()-begin)/1000.;
     if (!loaded) {
-        int e = s.connect();
-        if (!e) e = r.loaded.load(s,p);
+        if (int e = s.connect()) return e;
         r.decision.simulated = s.simulated;
-        if (e) { s.fail(e); return e; }
+        if (int e = r.loaded.load(s,p)) return s.fail(e);
         memcpy(r.loaded.address(p.inputs.front()),staging.data(),staging.size());
     }
     opd_npu_run_stats run{};
@@ -314,7 +316,7 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
     // Large portable matrix products are CPU simulations. Keep the shorter
     // hardware deadline and the daemon's absolute 30 s limit.
     int e = opd_npu_client_run(s.client,r.loaded.handle,s.simulated ? 30000 : 2000,&run);
-    if (e) { s.fail(e); return e; }
+    if (e) return s.fail(e);
     trial.time.submit_us = run.submit_us;
     trial.time.dsp_us = run.dsp_us;
     trial.time.wake_us = run.wake_us;
@@ -378,7 +380,7 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
             id<MTLCommandBuffer> empty = [r.timingQueue commandBuffer];
             [empty commit];
             [empty waitUntilCompleted];
-            if (!empty || empty.status != MTLCommandBufferStatusCompleted) return EIO;
+            if (!empty || empty.status != MTLCommandBufferStatusCompleted) trial.refusal = "GPU-error";
         }
     } else if (b.executable) result = b.destinations ?: values;
     else if (!b.destinations) result = [NSDictionary dictionaryWithObjects:values forKeys:b.targets];
@@ -446,7 +448,6 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
         if (b.matrix) [b.command waitUntilCompleted];
         gpu = double(now()-before)/1000;
         if (b.matrix && b.command.status != MTLCommandBufferStatusCompleted) {
-            r.reject();
             report(d,"GPU-error",&r);
             return false;
         }
@@ -456,7 +457,11 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
         if (!referenceRun()) return reference;
         if (r.plan.wire.empty()) {
             NSArray *outputs = b.results(reference);
-            if ((!b.matrix && !outputs) || !b.build(r.plan,outputs)) {
+            if (!b.matrix && !outputs) {
+                report(d,"GPU-error",&r);
+                return reference;
+            }
+            if (!b.build(r.plan,outputs)) {
                 r.reject();
                 report(d,r.plan.reason.empty() ? "unsupported" : r.plan.reason.c_str(),&r);
                 return reference;
@@ -584,6 +589,15 @@ extern "C" __attribute__((visibility("default"))) NMNPUProfile nm_npu_last_profi
     return nm_npu::lastProfile;
 }
 
+// The checker waits on the same session that will load and run its graphs.
+// Application calls never sleep waiting for the module.
+extern "C" __attribute__((visibility("default"))) int nm_npu_poll_ready() {
+    if (!nm_npu::selectedDevice) return ENODEV;
+    auto &s = nm_npu::Session::shared();
+    std::unique_lock guard(s.mutex,std::try_to_lock);
+    return guard ? s.connect() : EAGAIN;
+}
+
 void nm_npu_install(id<MTLDevice> device) {
     using namespace nm_npu;
     static const bool active = enabled();
@@ -612,6 +626,11 @@ void nm_npu_install(id<MTLDevice> device) {
     });
 }
 #if OPD_NPU_SIMULATOR
+extern "C" uint64_t nm_npu_test_next_info() {
+    auto &s = nm_npu::Session::shared();
+    std::lock_guard guard(s.mutex);
+    return s.client ? s.nextInfo : 0;
+}
 // Host-only plan export for replay in the companion DSP test harness.
 extern "C" bool nm_npu_export_plan(MPSGraph *g, NSDictionary *feeds, NSArray *targets, NSString *base) {
     using namespace nm_npu;
