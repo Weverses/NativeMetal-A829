@@ -109,6 +109,6 @@ with service():
     run(check,'precision',env=default)
     for mode in ['precision','review','matrix']:
         run(check,mode,env=dict(env,NM_NPU_FP32='0'))
-    for mode in ['precision','review','rechecks','ranges','varied','refusals','threads','stress','bench','variants']:
+    for mode in ['precision','review','rechecks','storage','ranges','varied','refusals','threads','stress','bench','variants']:
         run(check,mode,env=env)
     run('leaks','--atExit','--',check,'basic',env=env)

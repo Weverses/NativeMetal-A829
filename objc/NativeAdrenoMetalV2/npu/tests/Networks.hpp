@@ -6,10 +6,19 @@
 struct Network {
     MPSGraph *g = [MPSGraph new];
     NSMutableDictionary *feeds = [NSMutableDictionary dictionary];
+    NSMutableArray<MPSGraphTensor *> *keys = [NSMutableArray array];
+    bool exportInputs = false;
     std::mt19937 rng{1731};
 
     Tensor input(NSArray *shape) {
         auto t = [g placeholderWithShape:shape dataType:f32 name:nil];
+        [keys addObject:t];
+        if (!exportInputs) {
+            // Preserve the exported weight stream without retaining a set
+            // of unused template buffers for the life of each benchmark.
+            rng.discard(count(shape));
+            return t;
+        }
         auto b = buffer(shape);
         auto *x = (float *)b.contents;
         for (size_t i = 0; i < count(shape); ++i) x[i] = float(int(rng()%2049)-1024)/1024.f;

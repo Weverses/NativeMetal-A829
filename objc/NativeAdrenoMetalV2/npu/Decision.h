@@ -18,3 +18,10 @@ struct NMNPUProfile {
     uint32_t arena_bytes, vtcm_bytes, weight_bytes, scratch_bytes;
     uint64_t input_range, input_nonfinite, output_nonfinite, growth_checks, submissions;
 };
+
+// Raw costs for the last call, not warm medians. Keep the original
+// decision/profile ABIs intact for existing diagnostics.
+struct NMNPUSample {
+    double gpu_us, npu_us, output_alloc_us, unpack_us;
+    uint32_t private_hits, allocations;
+};

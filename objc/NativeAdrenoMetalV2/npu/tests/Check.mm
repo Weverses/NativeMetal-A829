@@ -22,6 +22,7 @@ using Results = MPSGraphTensorDataDictionary *;
 static id<MTLDevice> device;
 static bool gpuOnly, noDaemon;
 static NMNPUProfile (*profile)();
+static NMNPUSample (*lastSample)();
 static NMNPUDecision (*decision)();
 static int (*pollReady)();
 #if OPD_NPU_SIMULATOR
@@ -109,8 +110,9 @@ static bool setup() {
 #endif
     decision = (decltype(decision))dlsym(library ?: RTLD_DEFAULT,"nm_npu_last_decision");
     profile = (decltype(profile))dlsym(library ?: RTLD_DEFAULT,"nm_npu_last_profile");
+    lastSample = (decltype(lastSample))dlsym(library ?: RTLD_DEFAULT,"nm_npu_last_sample");
     pollReady = (decltype(pollReady))dlsym(library ?: RTLD_DEFAULT,"nm_npu_poll_ready");
-    return decision && profile && pollReady;
+    return decision && profile && pollReady && lastSample;
 }
 
 static bool waitForReady() {
@@ -149,6 +151,7 @@ static bool fallbackOK(const NMNPUDecision &d) {
 
 #include "Review.hpp"
 #include "Oracle.hpp"
+#include "Benchmark.hpp"
 
 // A recycled DSP process can defer any sample, including the first one
 // after qualification. Check the GPU result, but replace the lost timing.
@@ -167,25 +170,28 @@ struct Samples {
     }
 };
 static void printDecision(bool ok, const char *label, const NMNPUDecision &d, const NMNPUProfile &p,
-                          const Samples &samples, bool used) {
+                          const Samples &samples, bool used, const Benchmark *bench = nullptr) {
     double returned = samples.wall.empty() ? 0 : median(samples.wall);
+    double gpuTime = d.gpu_us, npuTime = d.npu_us;
+    printf("%s %s",ok?"PASS":"FAIL",label);
+    if (bench) bench->print(gpuTime,npuTime);
     if (gpuOnly || noDaemon) {
-        printf("%s %s GPU-only=%.1fus%s%s npu_checked=%u worst_l2=%.8g\n",ok?"PASS":"FAIL",label,
+        printf(" GPU-only=%.1fus%s%s npu_checked=%u worst_l2=%.8g\n",
                returned,noDaemon?" fallback=":"",noDaemon?d.reason:"",samples.oracle.checked,samples.oracle.worst.l2);
         return;
     }
     auto &t = p.warm;
-    printf("%s %s%s GPU-only=%.1fus Metal + NPU=%.1fus convert=%.1fus submit=%.1fus DSP=%.1fus wake=%.1fus "
+    printf("%s GPU-only=%.1fus Metal + NPU=%.1fus convert=%.1fus submit=%.1fus DSP=%.1fus wake=%.1fus "
            "convert_back=%.1fus weights=%uB scratch=%uB arena=%uB vtcm=%uB returned=%.1fus used=%d "
-           "cosine=%.7f L2=%.6g eagain=%u samples=%d npu_checked=%u worst_l2=%.8g min_cosine=%.8f exact=%u reason=%s\n",ok?"PASS":"FAIL",label,d.simulated?" [sim]":"",
-           d.gpu_us,d.npu_us,t.convert_us,t.submit_us,t.dsp_us,t.wake_us,t.convert_back_us,
+           "cosine=%.7f L2=%.6g eagain=%u samples=%d npu_checked=%u worst_l2=%.8g min_cosine=%.8f exact=%u reason=%s\n",d.simulated?" [sim]":"",
+           gpuTime,npuTime,t.convert_us,t.submit_us,t.dsp_us,t.wake_us,t.convert_back_us,
            p.weight_bytes,p.scratch_bytes,p.arena_bytes,p.vtcm_bytes,returned,used,d.cosine,d.l2,
            samples.retry.count,samples.count,samples.oracle.checked,samples.oracle.worst.l2,
            samples.oracle.worst.cosine,samples.oracle.worst.exact,d.reason);
 }
 static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *targets, int runs = samplesPerCase,
                   bool supplied = false, bool executable = false, bool variant = false,
-                  MPSGraphCompilationDescriptor *options = nil) {
+                  MPSGraphCompilationDescriptor *options = nil, Benchmark *bench = nullptr) {
     auto q = [device newCommandQueue];
     NSMutableDictionary *dest = [NSMutableDictionary dictionary];
     if (supplied) for (Tensor t in targets) dest[t] = data(t.shape);
@@ -201,8 +207,10 @@ static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *target
     bool ok = true, checked = false, used = false;
     Samples samples;
     while (samples.count < runs) @autoreleasepool {
-        auto live = freshFeeds(feeds,samples.count);
-        auto ref = gpuReference(g,q,live,targets);
+        double caller = bench ? bench->prepare(samples.count) : 0;
+        Results live = bench ? bench->feeds : freshFeeds(feeds,samples.count);
+        if (bench) bench->oracle(g,q);
+        Results ref = bench ? bench->reference : gpuReference(g,q,live,targets);
         NSArray *inputs = exe ? [live objectsForKeys:exe.feedTensors notFoundMarker:(id)NSNull.null] : nil;
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         Results r;
@@ -220,7 +228,8 @@ static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *target
                    last.reason,samples.oracle.worst.l2,samples.oracle.worst.cosine);
             ok = false;
         }
-        if (!samples.record(label,last,us)) return false;
+        if (bench) bench->finish(samples.count,caller,last,lastSample());
+        if (!samples.record(label,last,us+caller)) return false;
     }
     const bool discrete = !strcmp(last.reason,"fp32-discrete");
     const bool consent = !strcmp(last.reason,"fp32-needs-consent") && !expectsFP32();
@@ -237,7 +246,7 @@ static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *target
     } else ok &= checked && last.cosine >= 0.9995 && last.l2 <= 0.01 &&
             ((last.eligible && used && last.npu_us <= .90*last.gpu_us) ||
              (!strcmp(last.reason,"slower") && !used && last.npu_us > .90*last.gpu_us));
-    printDecision(ok,label,last,profile(),samples,used);
+    printDecision(ok,label,last,profile(),samples,used,bench);
     return ok;
 }
 static Tensor conv(MPSGraph *g, Tensor x, int kernel, int out, int sx = 1, int sy = 1) {
@@ -275,27 +284,31 @@ static int networks(const char *name, NSString *directory = nil, int batch = 1) 
     for (const auto &w : workloads) @autoreleasepool {
         if (name && strcmp(w.name,name)) continue;
         matched = true;
-        Network net;
         auto workload = w;
         std::string label(w.name);
         if (batch != 1) {
             workload.size -= batch == 2 ? 1 : 3;
             label += "-n"+std::to_string(batch)+"-"+std::to_string(workload.size);
         }
-        auto y = workload.make(net,batch);
+        // Each program qualifies independently and releases its arena
+        // before the next one starts. Never share a timing verdict.
+        for (bool reuse : {true,false}) @autoreleasepool {
+            Network net;
+            net.exportInputs = directory != nil;
+            auto y = workload.make(net,batch);
 #if OPD_NPU_SIMULATOR
-        if (directory) {
-            NSString *base = [directory stringByAppendingPathComponent:@(w.name)];
-            if (!exportPlan || !exportPlan(net.g,net.feeds,@[y],base)) {
-                printf("FAIL export %s\n",w.name);
-                ++failures;
+            if (directory) {
+                NSString *base = [directory stringByAppendingPathComponent:@(w.name)];
+                if (!exportPlan || !exportPlan(net.g,net.feeds,@[y],base)) {
+                    printf("FAIL export %s\n",w.name);
+                    ++failures;
+                }
+                break;
             }
-            continue;
-        }
-#else
-        (void)directory;
 #endif
-        failures += !check(label.c_str(),net.g,net.feeds,@[y],samplesPerCase,false,false,batch != 1);
+            Benchmark program(reuse,net.keys,y);
+            failures += !check(label.c_str(),net.g,nil,@[y],samplesPerCase,reuse,false,batch != 1,nil,&program);
+        }
     }
     if (!matched) {
         fprintf(stderr,"unknown workload: %s; choose",name);
@@ -887,6 +900,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     }
 #if OPD_NPU_SIMULATOR
     if (argc > 1 && !strcmp(argv[1],"stress")) return stress();
+    if (argc == 2 && !strcmp(argv[1],"storage")) return outputStorage();
     if (argc > 1 && !strcmp(argv[1],"varied")) return varied();
     if (argc > 1 && !strcmp(argv[1],"threads")) return threads();
     if (argc > 1 && !strcmp(argv[1],"ranges")) return ranges();

@@ -3,6 +3,7 @@
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -188,6 +189,9 @@ inline size_t conversionWorkers(size_t pixels, size_t channels) {
     // Dispatch cost outweighed the gain through 512 Ki elements on the
     // host. A 512² RGB frame is the first parallel image in the suite.
     if (pixels*channels < 768 * 1024 || pixels < 64) return 1;
+    // On the 4 KiB target, sequential NEON was faster for long contiguous
+    // transfers. Retain parallelism for the planar transposes and on Mac.
+    if (channels == 1 && getpagesize() == 4096) return 1;
     static const size_t limit = [] {
         int cores = 0;
         size_t bytes = sizeof cores;

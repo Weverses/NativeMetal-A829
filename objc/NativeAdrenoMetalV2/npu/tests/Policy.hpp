@@ -37,6 +37,53 @@ static int precision() {
 }
 
 #if OPD_NPU_SIMULATOR
+static int outputStorage() {
+    auto g = [MPSGraph new];
+    auto q = [device newCommandQueue];
+    auto sh = @[@7,@13];
+    auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
+    auto y = [g negativeWithTensor:x name:nil];
+    auto z = [g reLUWithTensor:x name:nil];
+    auto targets = @[y,z];
+    auto feeds = @{x:data(sh)};
+    auto dest = @{y:data(sh),z:data(sh)};
+    bool ok = true;
+    Oracle oracle;
+    for (int i = 0; i < 4; ++i) @autoreleasepool {
+        if (i == 3) disconnectSession();
+        auto live = freshFeeds(feeds,i);
+        auto ref = gpuReference(g,q,live,targets);
+        [g runWithMTLCommandQueue:q feeds:live targetOperations:nil resultsDictionary:dest];
+        auto s = lastSample();
+        bool cold = i == 0 || i == 3;
+        ok &= decision().compared && s.allocations == (cold ? 2 : 0) && s.private_hits == (cold ? 0 : 2);
+        ok &= oracle.answers(ref,dest,targets,false);
+    }
+    // Keep only a derived array from a published answer. Its storage must
+    // not be loaned to a later call when the tensor dictionary disappears.
+    MPSNDArray *held = nil;
+    std::vector<float> saved;
+    for (int i = 0; i < samplesPerCase; ++i) @autoreleasepool {
+        auto live = freshFeeds(feeds,i);
+        auto ref = gpuReference(g,q,live,targets);
+        auto out = [g runWithMTLCommandQueue:q feeds:live targetTensors:targets targetOperations:nil];
+        auto d = decision();
+        ok &= !lastSample().private_hits && oracle.answers(ref,out,targets,d.used);
+        if (held) {
+            std::vector<float> copy(saved.size());
+            [held readBytes:copy.data() strideBytes:nullptr];
+            ok &= copy == saved;
+        } else if (d.used) {
+            held = out[y].mpsndarray;
+            saved = read(out[y]);
+        }
+    }
+    ok &= oracle.checked >= 2;
+    printf("%s private staging reuse, reset and retained NDArray npu_checked=%u worst_l2=%.8g\n",
+           ok?"PASS":"FAIL",oracle.checked,oracle.worst.l2);
+    return !ok;
+}
+
 static int rechecks() {
     auto g = [MPSGraph new];
     auto q = [device newCommandQueue];

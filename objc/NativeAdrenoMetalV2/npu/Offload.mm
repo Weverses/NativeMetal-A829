@@ -17,14 +17,45 @@ namespace nm_npu {
 static bool stats, allowFP32;
 static thread_local NMNPUDecision last;
 static thread_local NMNPUProfile lastProfile;
+static thread_local NMNPUSample lastSample;
 static char routesKey;
 static std::atomic<uint64_t> deferred[4]{};
+
+// Only caller-supplied destinations and matrices use private staging.
+// A returned tensor (or its NDArray or userBuffer) may outlive the graph:
+// let Metal retire those buffers rather than ever writing them again.
+struct PrivateOutputs {
+    static constexpr size_t limit = 16u << 20;
+    inline static std::atomic<size_t> retained{0};
+    id<MTLBuffer> buffers[15]{};
+    size_t bytes = 0;
+
+    void keep(size_t i, id<MTLBuffer> buffer) {
+        size_t n = buffer.length;
+        if (n > limit-bytes) return;
+        // Execution is serialized by Session; destruction can race it.
+        if (retained.load() + n > 2*limit) return;
+        retained += n;
+        bytes += n;
+        buffers[i] = buffer;
+    }
+    void clear() {
+        if (!bytes) return;
+        for (auto &b : buffers) b = nil;
+        retained -= bytes;
+        bytes = 0;
+    }
+    ~PrivateOutputs() { clear(); }
+};
+
 struct Route {
     std::vector<Key> signature;
     Plan plan;
     Loaded loaded;
     NMNPUDecision decision{};
     NMNPUProfile profile{};
+    NMNPUSample sample{};
+    PrivateOutputs staging;
     struct Range {
         double high = 0, low = INFINITY;
         bool zero = false;
@@ -51,6 +82,7 @@ struct Route {
     void reject() {
         rejected = true;
         loaded.release();
+        staging.clear();
         finishTiming();
         decision.eligible = 0;
         std::vector<uint8_t>().swap(plan.weights);
@@ -60,6 +92,7 @@ struct Route {
         auto current = Session::shared().generation.load();
         if (current != generation) {
             generation = current;
+            staging.clear();
             if (rejected && !strcmp(decision.reason,"slower")) {
                 plan = {};
                 rejected = false;
@@ -129,6 +162,7 @@ static bool enabled() {
 static void report(NMNPUDecision &d, const char *reason, const Route *route = nullptr) {
     const Plan *p = route ? &route->plan : nullptr;
     lastProfile = route ? route->profile : NMNPUProfile{};
+    lastSample = route ? route->sample : NMNPUSample{};
     if (reason != d.reason) strlcpy(d.reason,reason,sizeof d.reason);
     last = d;
     if (!stats) return;
@@ -370,11 +404,25 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
     begin = now();
     NSMutableArray *storage = [NSMutableArray array];
     NSMutableArray *values = [NSMutableArray array];
-    for (const auto &slot : p.outputs) {
+    const bool privateOutput = b.destinations || b.matrix;
+    for (size_t i = 0; i < p.outputs.size(); ++i) {
+        const auto &slot = p.outputs[i];
         size_t bytes = slot.elements() * ((slot.type & 255) / 8);
-        id<MTLBuffer> buffer = [selectedDevice newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!buffer || !buffer.contents) return ENOMEM;
-        if (!unpackFinite(slot,buffer.contents,r.loaded.address(slot))) {
+        id<MTLBuffer> buffer = privateOutput ? r.staging.buffers[i] : nil;
+        if (buffer) ++r.sample.private_hits;
+        else {
+            auto t = now();
+            buffer = [selectedDevice newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            r.sample.output_alloc_us += (now()-t)/1000.;
+            ++r.sample.allocations;
+            if (privateOutput && buffer) r.staging.keep(i,buffer);
+        }
+        void *dst = buffer.contents;
+        if (!dst) return ENOMEM;
+        auto t = now();
+        bool finite = unpackFinite(slot,dst,r.loaded.address(slot));
+        r.sample.unpack_us += (now()-t)/1000.;
+        if (!finite) {
             ++r.profile.output_nonfinite;
             trial.refusal = "output-nonfinite";
             return 0;
@@ -474,6 +522,7 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
         entry->decision.graph = cache->graph;
     }
     Route &r = *entry;
+    r.sample = {};
     auto &d = r.decision;
     ++d.calls;
     d.compared = d.used = 0;
@@ -542,6 +591,8 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
         return candidate;
     }
     Quality quality = compare(r.plan,b.results(reference),storage,b.matrix);
+    r.sample.gpu_us = gpu;
+    r.sample.npu_us = npu;
     d.compared = 1;
     d.cosine = quality.cosine; d.l2 = quality.l2;
     if (!quality.acceptable()) {
@@ -632,6 +683,10 @@ extern "C" __attribute__((visibility("default"))) NMNPUDecision nm_npu_last_deci
 
 extern "C" __attribute__((visibility("default"))) NMNPUProfile nm_npu_last_profile() {
     return nm_npu::lastProfile;
+}
+
+extern "C" __attribute__((visibility("default"))) NMNPUSample nm_npu_last_sample() {
+    return nm_npu::lastSample;
 }
 
 // The checker waits on the same session that will load and run its graphs.

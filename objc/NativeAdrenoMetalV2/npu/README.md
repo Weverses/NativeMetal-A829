@@ -30,7 +30,9 @@ A terminal operation can write straight into its private DSP output span when th
 
 Every candidate call checks each input while packing. Non-finite float inputs and FP32 magnitudes above 65,504 fall back before submission. All outputs are checked in private staging buffers before the first write to a supplied destination. Non-finite half results fall back to Metal. Each input tracks its largest and smallest positive verified peaks. A peak above twice its maximum, below one eighth of its minimum, or a transition to or from all zero triggers another comparison. Metal supplies that call's result. Only successful comparisons update those bounds. The statistics line counts range refusals, non-finite inputs, non-finite outputs and additional comparisons separately.
 
-The FP32↔FP16 layout conversion uses interleaved NEON loads and stores for two, three and four channels, and two groups of four for eight-class segmentation. Other planar layouts use 32×32 bands. Starting at 786,432 elements (512×512 RGB), large conversions split into disjoint pixel ranges across at most four workers, capped at the performance-core count. Each worker checks its own range; the caller combines all peaks before submission or publication.
+For caller-supplied outputs and matrix products the plug-in keeps private staging buffers, up to 16 MiB per specialization and 32 MiB in total. Rejection or a new session releases that storage. When the program requests a returned tensor, the plug-in leaves its lifetime to Metal: even an NDArray retained separately by the program must remain valid.
+
+The FP32↔FP16 layout conversion uses interleaved NEON loads and stores for two, three and four channels, and two groups of four for eight-class segmentation. Other planar layouts use 32×32 bands. Starting at 786,432 elements (512×512 RGB), large conversions split into disjoint pixel ranges across at most four workers, capped at the performance-core count. On the 4 KiB-page tablet, contiguous transfers use sequential NEON. Each worker checks its own range; the caller combines all peaks before submission or publication.
 
 ## Reproduce on a Mac
 
@@ -55,7 +57,7 @@ export NM_HOOK_BUNDLE="$PWD/NMAdrenoMetal.bundle"
 NM_NPU_OFFLOAD=1 NM_NPU_FP32=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check no-daemon
 ```
 
-After the daemon and DSP checks on the tablet, use a matching module (ABI 0x0001001b):
+After the daemon and DSP checks on the tablet, use a matching module (ABI 0x0001001c):
 
 ```sh
 export NM_HOOK_BUNDLE="$PWD/NMAdrenoMetal.bundle"
@@ -81,7 +83,7 @@ A separate GPU invocation uses the same input outside the timed interval, includ
 
 ### Named benchmarks
 
-Run `bench` without a name for all ten, or append one of these names. The inputs and weights are deterministic synthetic data, not trained models.
+Run `bench` without a name for all ten, or append one of these names. The inputs and weights are deterministic synthetic data, not trained models. Each workload runs as two independent programs with identical data. `buffers=reuse` rewrites preallocated inputs and supplies an output buffer. `buffers=fresh` creates new inputs each time and asks for a new result. Both use a separate, persistent GPU reference destination so validation does not consume an extra transient buffer from the driver's pool.
 
 - `sr256`, `sr512`: 2× RGB super-resolution, 11 or 8 convolution layers respectively, depthwise spatial filtering and pixel shuffle. The smaller image uses 32/64-channel blocks; the larger stays at 32 channels.
 - `mobile192`, `mobile224`: MobileNet-style backbone with 13 depthwise/pointwise blocks and global average pooling.
@@ -89,6 +91,8 @@ Run `bench` without a name for all ten, or append one of these names. The inputs
 - `face192`: 68 pairs of landmark coordinates from a 192×192 RGB input.
 - `gemm512`, `gemm1024`, `gemm2048`: square FP32 products with two live inputs.
 
-The time columns are in microseconds. After a cold comparison, GPU-only and Metal + NPU are the respective medians of three warm runs. Input conversion, submission, DSP execution, wake and output conversion are separate medians; they exclude some IPC and waiting overhead and need not sum to the total. Submit and wake are hardware counters, zero in simulation. `returned` measures subsequent calls on the selected path. Weights, external scratch, total shared arena (including inputs and outputs), and on-chip VTCM are in bytes.
+Times are in microseconds. GPU-only and Metal + NPU are medians of three warm trials after the cold comparison. For each trial the checker adds the same caller allocation time (`input_alloc`) to both paths before taking medians. Random input generation and the independent GPU check are outside both timings. The plug-in bases routing on `gpu_run` and `npu_run`, which start after the caller prepares its inputs. `returned` measures later calls on the selected path, including caller allocation and excluding rechecks.
+
+Input conversion, submission, DSP execution, wake and output conversion are separate medians; they exclude some IPC and waiting overhead and need not sum to the total. Submit and wake are hardware counters, zero in simulation. Within `convert_back`, `output_alloc` measures Metal buffer creation and `unpack` measures conversion and finite checks. `private_hits` and `allocations` count reuse and new Metal buffer requests over the three warm trials. A new request may still hit the driver's own pool. Weights, external scratch, total shared arena (including inputs and outputs), and on-chip VTCM are in bytes.
 
 For DSP replay on the Mac, create an empty directory after `tools/build-npu-test`, then run `NM_NPU_OFFLOAD=1 NM_NPU_FP32=1 build/npu/check plans DIRECTORY`. The default is `build/npu/metal-plans`. Existing plan files are never overwritten. Each `.plan` contains the unmodified wire descriptors. The matching `.spans` lists use, byte offset and byte length in decimal, in client order. Neither file contains tensor data.
