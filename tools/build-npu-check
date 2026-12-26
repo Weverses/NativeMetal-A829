@@ -1,0 +1,26 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# The tablet prefers pointer authentication ABI 0; keep the linker's ABI 1 variant too.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build/npu
+bin=build/npu/npu_metal_check
+xcrun clang++ -target arm64e-apple-macos27.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
+    -std=c++20 -O2 -fobjc-arc -Wall -Wextra objc/NativeAdrenoMetalV2/npu/tests/Check.mm \
+    -framework Foundation -framework Metal -framework MetalPerformanceShaders \
+    -framework MetalPerformanceShadersGraph -o "$bin-v1"
+python3 -I - "$bin-v1" "$bin" <<'PY'
+from pathlib import Path
+import struct, sys
+data = bytearray(Path(sys.argv[1]).read_bytes())
+magic, cpu, sub = struct.unpack_from('<III', data)
+assert magic == 0xfeedfacf and cpu == 0x0100000c and sub & 0xffffff == 2
+struct.pack_into('<I', data, 8, sub & 0xf0ffffff)
+Path(sys.argv[2]).write_bytes(data)
+PY
+chmod +x "$bin"
+for path in "$bin" "$bin-v1"; do
+    codesign --force --sign - --pagesize 4096 --identifier local.a829.npu-metal-check "$path"
+    codesign --verify --strict "$path"
+    echo "$path: $(codesign -dvvv "$path" 2>&1 | grep '^CDHash=')"
+done

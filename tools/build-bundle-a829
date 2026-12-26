@@ -15,6 +15,7 @@
 #
 # usage: tools/build-bundle-a829 [new directory for the result]        default: a new one below build/
 #   MESA_REMOTE   where to fetch the pinned Mesa commit from, for example a local clone
+#   PAC_REWRITE_FILE  local copy of the pinned Rust post-link script for offline builds
 #   LLVM_OBJCOPY  llvm-objcopy, if it is not on PATH
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -83,7 +84,7 @@ prepare_rust_pac "$OUT/cargo/$RUST_TARGET/release/libnative_metal_v2_ffi.a" "$OU
 
 step "[3/6] Emitter, compiler and Metal front end"
 CF=(-target "$TARGET" -isysroot "$SDK" -arch arm64e -std=c++20 -O2 -Wall -Wextra -Wno-deprecated-declarations
-    -Wno-missing-field-initializers -Wno-unused-parameter)
+    -Wno-missing-field-initializers -Wno-unused-parameter -DNM_A829_NPU=1)
 printf '#import <Metal/Metal.h>\nMTLForwardProgressUsage probe;\n' > "$OUT/probe.mm"
 xcrun clang++ "${CF[@]}" -fsyntax-only "$OUT/probe.mm" 2> /dev/null || CF+=(-DNM_SDK_NO_FORWARD_PROGRESS_USAGE)
 xcrun clang -target "$TARGET" -isysroot "$SDK" -std=c11 -O2 -c objc/NativeAdrenoMetalV2/RustPacBoundary.c -o "$OUT/objs/pac.o"
@@ -94,6 +95,10 @@ xcrun clang++ "${CF[@]}" "${PM4_FLAGS[@]}" "${AIR_FLAGS[@]}" -fobjc-arc -c objc/
     -o "$OUT/objs/nmv2.o" & pids+=($!)
 for p in "${pids[@]}"; do wait "$p"; done
 
+npu=objc/NativeAdrenoMetalV2/npu
+xcrun clang++ "${CF[@]}" -fobjc-arc -c "$npu/Offload.mm" -o "$OUT/objs/npu.o"
+xcrun clang++ "${CF[@]}" -fno-exceptions -c "$npu/opd_npu_client.cpp" -o "$OUT/objs/npu-client.o"
+
 step "[4/6] Link"
 B="$OUT/NMAdrenoMetal.bundle"; BIN="$B/Contents/MacOS/NMAdrenoMetal"; mkdir -p "$(dirname "$BIN")"
 xcrun clang++ -target "$TARGET" -isysroot "$SDK" -arch arm64e -bundle -Wl,-undefined,error -Wl,-dead_strip \
@@ -101,7 +106,11 @@ xcrun clang++ -target "$TARGET" -isysroot "$SDK" -arch arm64e -bundle -Wl,-undef
     -framework IOKit -framework Foundation -framework CoreFoundation -lz "$OUT/objs/"*.o "$OUT/librust_pac.a" "${MESA_LIBS[@]}" -o "$BIN"
 
 step "[5/6] Pointer authentication and hygiene"
-curl -fsSL --retry 4 --retry-all-errors "$PAC_REWRITE" -o "$OUT/rust-pac-rewrite.py"
+if [[ -n "${PAC_REWRITE_FILE:-}" ]]; then
+    cp "$PAC_REWRITE_FILE" "$OUT/rust-pac-rewrite.py"
+else
+    curl -fsSL --retry 4 --retry-all-errors "$PAC_REWRITE" -o "$OUT/rust-pac-rewrite.py"
+fi
 [ "$(shasum -a 256 "$OUT/rust-pac-rewrite.py" | cut -d' ' -f1)" = "$PAC_REWRITE_SHA256" ] || { echo "FAIL: not the pinned rust-pac-rewrite.py" >&2; exit 1; }
 python3 "$OUT/rust-pac-rewrite.py" "$BIN" "$OUT/link.map" librust_pac.a | tee "$OUT/pac-rewrite.txt"
 grep -q '^PASS' "$OUT/pac-rewrite.txt"

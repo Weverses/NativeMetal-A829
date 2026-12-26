@@ -55,6 +55,7 @@
 #include "DescriptorBlock.hpp"
 #include "Tier2TextureSlots.hpp"
 #include "SurfaceTailWait.hpp"
+#include "npu/Offload.hpp"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
@@ -41095,6 +41096,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
             expected, (__bridge void *)deviceObj, std::memory_order_release, std::memory_order_relaxed);
     }
     nm_v2_fill_base_limits(deviceObj);
+    nm_npu_install(deviceObj);
     return deviceObj;
 }
 

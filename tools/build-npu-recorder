@@ -1,0 +1,16 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd "$(dirname "$0")/.."
+d=objc/NativeAdrenoMetalV2/npu
+out=build/npu
+mkdir -p "$out"
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+python3 "$d/record-builders.py" "$sdk/System/Library/Frameworks/MetalPerformanceShadersGraph.framework/Headers" > "$out/Builders.inc"
+lib="$out/nm_npu_record.dylib"
+xcrun clang++ -arch arm64 -arch arm64e -mmacosx-version-min=27.0 -isysroot "$sdk" -I"$out" -std=c++20 -O2 -fobjc-arc \
+    -Wall -Wextra -dynamiclib "$d/Recorder.mm" -framework Foundation -framework Metal -framework MetalPerformanceShaders \
+    -framework MetalPerformanceShadersGraph -o "$lib"
+codesign --force --sign - --pagesize 4096 --identifier local.a829.npu-record "$lib"
+codesign --verify --all-architectures --strict "$lib"
+lipo -archs "$lib"

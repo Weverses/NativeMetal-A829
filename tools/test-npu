@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Mac-only Apple Metal vs the OPD2515 simulator; never contacts a tablet."""
+import contextlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+os.chdir(Path(__file__).resolve().parents[1])
+runtime = Path(sys.argv[1] if len(sys.argv) > 1 else '../../pad-mini-npu')
+out = Path('build/npu')
+check = out / 'check'
+daemon = runtime / 'out/npu-sim/opd-npud'
+source = runtime / 'tools/tablet/OPDNativeNPU'
+tests = Path('objc/NativeAdrenoMetalV2/npu/tests')
+env = dict(os.environ, NM_NPU_OFFLOAD='1')
+env.pop('OPD_NPU_FAULT', None)
+env.pop('NM_NPU_STATS', None)
+
+def run(*args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+@contextlib.contextmanager
+def service(fault=''):
+    env['OPD_NPU_SERVICE'] = f'org.opd2515.npud.metal.{os.getpid()}.{fault or "normal"}'
+    with subprocess.Popen([daemon, '--simulate'], env=dict(env, OPD_NPU_FAULT=fault),
+                          stderr=subprocess.PIPE, text=True) as p:
+        try:
+            line = p.stderr.readline()
+            if 'ready' not in line:
+                raise RuntimeError(line)
+            yield p
+        finally:
+            if p.poll() is None:
+                p.terminate()
+            p.wait(timeout=5)
+
+run('tools/check-npu-client', source)
+run('tools/build-npu-test')
+run('xcrun','clang++','-std=c++20','-DOPD_NPU_SIMULATOR=1','-I',source,
+    tests/'InFlight.cpp','-o',out/'in-flight')
+run(check,env=dict(env,NM_NPU_OFFLOAD='0'))
+env['OPD_NPU_SERVICE'] = f'org.opd2515.npud.metal.absent.{os.getpid()}'
+run(check,'fault','EPIPE',env=env)
+for fault, reason in [('eagain','EAGAIN'),('eio','EIO'),('corrupt','mismatch')]:
+    with service(fault):
+        run(check,'fault',reason,env=env)
+with service('delay') as p:
+    with subprocess.Popen([check,'fault','EPIPE'],env=env) as app:
+        run(out/'in-flight',env=env)
+        p.kill()
+        if app.wait(timeout=10):
+            raise RuntimeError('daemon death fallback')
+    print('PASS simulator killed during RUN', flush=True)
+with service():
+    run(check,env=env)
+    for mode in ['varied','refusals','threads','stress']:
+        run(check,mode,env=env)
+    run('leaks','--atExit','--',check,'basic',env=env)

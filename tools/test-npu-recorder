@@ -1,0 +1,24 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tools/build-npu-recorder
+out=build/npu
+xcrun clang++ -std=c++20 -fobjc-arc -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
+    objc/NativeAdrenoMetalV2/npu/tests/record.mm -framework Foundation -framework Metal \
+    -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -o "$out/record_test"
+"$out/record_test"
+trace=$(mktemp "$out"/trace.XXXXXXXX)
+NM_NPU_RECORD="$trace" DYLD_INSERT_LIBRARIES="$PWD/$out/nm_npu_record.dylib" "$out/record_test"
+python3 -I - "$trace" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    rows = [json.loads(line) for line in f]
+assert [r['call'] for r in rows] == [1,2,3,4,1,1,1]
+assert [r['class'] for r in rows[4:]] == ['MPSGraphExecutable', 'MPSMatrixMultiplication', 'MPSNDArrayMatrixMultiplication']
+assert all(r['call_ns'] > 0 and r['targets'] and r['feeds'] for r in rows)
+assert 'do-not-record' not in str(rows)
+for row in rows[:5]:
+    assert row['operators'][1]['attributes'] == {'constant': {'min':-3, 'max':4, 'mean':1}}
+print('PASS seven outer calls; graph, executable and both matrix APIs')
+PY

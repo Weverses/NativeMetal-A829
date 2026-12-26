@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: MIT
+#import <uuid/uuid.h>
+#import <Foundation/Foundation.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+#import <objc/runtime.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <random>
+#include <atomic>
+#include <thread>
+#include <string>
+#include <vector>
+#include "../Decision.h"
+#include "../Convert.hpp"
+
+using Tensor = MPSGraphTensor *;
+using Data = MPSGraphTensorData *;
+using Results = MPSGraphTensorDataDictionary *;
+static id<MTLDevice> device;
+static bool gpuOnly;
+static NMNPUDecision (*decision)();
+static constexpr auto f32 = MPSDataTypeFloat32;
+static constexpr auto nhwc = MPSGraphTensorNamedDataLayoutNHWC;
+static constexpr auto hwio = MPSGraphTensorNamedDataLayoutHWIO;
+static size_t count(NSArray *shape) {
+    size_t n = 1;
+    for (NSNumber *d in shape) n *= d.unsignedIntegerValue;
+    return n;
+}
+static id<MTLBuffer> buffer(NSArray *shape, unsigned seed = 1) {
+    size_t n = count(shape);
+    auto b = [device newBufferWithLength:n*4 options:MTLResourceStorageModeShared];
+    for (size_t i = 0; i < n; ++i) ((float *)b.contents)[i] = (int((i*7+seed)%23)-9)/16.0f;
+    return b;
+}
+static Data data(NSArray *shape, unsigned seed = 1) {
+    return [[MPSGraphTensorData alloc] initWithMTLBuffer:buffer(shape,seed) shape:shape dataType:f32];
+}
+static Tensor weights(MPSGraph *g, NSArray *shape) {
+    std::vector<float> v(count(shape));
+    for (size_t i = 0; i < v.size(); ++i) v[i] = (int((i*13+2)%17)-8)/64.0f;
+    return [g constantWithData:[NSData dataWithBytes:v.data() length:v.size()*4] shape:shape dataType:f32];
+}
+static std::vector<float> read(Data td) {
+    std::vector<float> result(count(td.shape));
+    [td.mpsndarray readBytes:result.data() strideBytes:nullptr];
+    return result;
+}
+static bool same(Data td, const std::vector<float> &expected) {
+    if (!td || count(td.shape) != expected.size()) return false;
+    auto output = read(td);
+    if (td.dataType == MPSDataTypeInt32) return output == expected;
+    nm_npu::Quality q;
+    q.compare(expected.data(),output.data(),expected.size());
+    return q.acceptable();
+}
+
+#if OPD_NPU_SIMULATOR
+static std::vector<IMP> implementations() {
+    std::vector<IMP> result;
+    auto queue = [device newCommandQueue];
+    for (Class cls in @[MPSGraph.class,MPSGraphTensorData.class,MPSGraphExecutable.class,MPSMatrixMultiplication.class,
+                        MPSNDArrayMatrixMultiplication.class,object_getClass(queue.commandBuffer)]) {
+        unsigned n;
+        auto methods = class_copyMethodList(cls,&n);
+        for (unsigned i = 0; i < n; ++i) result.push_back(method_getImplementation(methods[i]));
+        free(methods);
+    }
+    return result;
+}
+#endif
+static bool setup() {
+    gpuOnly = getenv("NM_NPU_OFFLOAD") && !strcmp(getenv("NM_NPU_OFFLOAD"),"0");
+    device = MTLCreateSystemDefaultDevice();
+    if (!device) return false;
+    void *library = nullptr;
+#if OPD_NPU_SIMULATOR
+    auto before = implementations();
+    library = dlopen("build/npu/nm_npu_test.dylib",RTLD_NOW|RTLD_LOCAL);
+    if (!library) { puts(dlerror()); return false; }
+    auto install = (void(*)(id<MTLDevice>))dlsym(library,"nm_npu_test_install");
+    if (!install) return false;
+    install(device);
+    bool same = implementations() == before;
+    bool off = !getenv("NM_NPU_OFFLOAD") || strcmp(getenv("NM_NPU_OFFLOAD"),"1");
+    if (off != same) { puts("FAIL hook installation"); return false; }
+    if (off) puts("PASS off: unchanged IMP inventory");
+#else
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        auto path = _dyld_get_image_name(i);
+        if (strstr(path,"/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal")) {
+            library = dlopen(path,RTLD_NOLOAD|RTLD_LOCAL);
+            break;
+        }
+    }
+#endif
+    decision = (decltype(decision))dlsym(library ?: RTLD_DEFAULT,"nm_npu_last_decision");
+    return decision != nullptr;
+}
+
+static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *targets, int runs = 6,
+                  bool supplied = false, bool executable = false) {
+    auto q = [device newCommandQueue];
+    NSMutableDictionary *dest = [NSMutableDictionary dictionary];
+    if (supplied) for (Tensor t in targets) dest[t] = data(t.shape);
+    MPSGraphExecutable *exe = nil;
+    NSArray *inputs = nil;
+    if (executable) {
+        auto types = [NSMutableDictionary dictionary];
+        for (Tensor t in feeds) types[t] = [[MPSGraphShapedType alloc] initWithShape:feeds[t].shape dataType:t.dataType];
+        exe = [g compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:device] feeds:types targetTensors:targets
+                 targetOperations:nil compilationDescriptor:nil];
+        inputs = [feeds objectsForKeys:exe.feedTensors notFoundMarker:(id)NSNull.null];
+    }
+    std::vector<std::vector<float>> expected;
+    NMNPUDecision last{};
+    bool ok = true, checked = false, used = false;
+    int warm = 0;
+    double wall = 0;
+    for (int i = 0; i < runs; ++i) @autoreleasepool {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        Results r;
+        if (exe) {
+            auto values = [exe runWithMTLCommandQueue:q inputsArray:inputs resultsArray:nil executionDescriptor:nil];
+            r = [NSDictionary dictionaryWithObjects:values forKeys:exe.targetTensors];
+        } else if (supplied) {
+            [g runWithMTLCommandQueue:q feeds:feeds targetOperations:nil resultsDictionary:dest]; r = dest;
+        } else r = [g runWithMTLCommandQueue:q feeds:feeds targetTensors:targets targetOperations:nil];
+        double us = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
+        last = decision();
+        if (i >= 4) { wall += us; ++warm; }
+        checked |= last.compared; used |= last.used;
+        for (NSUInteger j = 0; j < targets.count; ++j) {
+            auto td = r[targets[j]];
+            if (!i) expected.push_back(read(td));
+            else if (!same(td,expected[j])) ok = false;
+        }
+    }
+    if (gpuOnly) {
+        ok &= !checked && !used;
+        printf("%s %s GPU-only=%.1fus\n",ok?"PASS":"FAIL",label,wall/std::max(1,warm));
+        return ok;
+    }
+    ok &= checked && last.cosine >= 0.9995 && last.l2 <= 0.01 &&
+          ((!strcmp(last.reason,"verified-fast") && used && last.npu_us <= .90*last.gpu_us) ||
+           (!strcmp(last.reason,"slower") && !used && last.npu_us > .90*last.gpu_us));
+    printf("%s %s%s GPU-only=%.1fus Metal + NPU=%.1fus returned=%.1fus used=%d cosine=%.7f L2=%.6g reason=%s\n",
+           ok?"PASS":"FAIL",label,last.simulated?" [sim]":"",last.gpu_us,last.npu_us,wall/std::max(1,warm),
+           used,last.cosine,last.l2,last.reason);
+    return ok;
+}
+static Tensor conv(MPSGraph *g, Tensor x, int kernel, int out, int sx = 1, int sy = 1) {
+    auto d = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:sx strideInY:sy dilationRateInX:1
+               dilationRateInY:1 groups:1 paddingStyle:MPSGraphPaddingStyleTF_SAME dataLayout:nhwc weightsLayout:hwio];
+    auto w = weights(g,@[@(kernel),@(kernel),x.shape.lastObject,@(out)]);
+    return [g convolution2DWithSourceTensor:x weightsTensor:w descriptor:d name:nil];
+}
+static Tensor depthwise(MPSGraph *g, Tensor x, int stride = 1) {
+    auto d = [MPSGraphDepthwiseConvolution2DOpDescriptor descriptorWithStrideInX:stride strideInY:stride
+              dilationRateInX:1 dilationRateInY:1 paddingLeft:0 paddingRight:0 paddingTop:0 paddingBottom:0
+              paddingStyle:stride == 1 ? MPSGraphPaddingStyleTF_SAME : MPSGraphPaddingStyleTF_VALID
+              dataLayout:nhwc weightsLayout:hwio];
+    return [g depthwiseConvolution2DWithSourceTensor:x weightsTensor:weights(g,@[@3,@3,x.shape.lastObject,@1])
+                                        descriptor:d name:nil];
+}
+static Tensor pool(MPSGraph *g, Tensor x, bool max, int size = 2) {
+    auto desc = [MPSGraphPooling2DOpDescriptor descriptorWithKernelWidth:size kernelHeight:size strideInX:size
+                 strideInY:size paddingStyle:MPSGraphPaddingStyleTF_VALID dataLayout:nhwc];
+    return max ? [g maxPooling2DWithSourceTensor:x descriptor:desc name:nil]
+               : [g avgPooling2DWithSourceTensor:x descriptor:desc name:nil];
+}
+static Tensor resize(MPSGraph *g, Tensor x, bool nearest, bool align = false) {
+    return [g resizeTensor:x size:@[@12,@12] mode:nearest ? MPSGraphResizeNearest : MPSGraphResizeBilinear
+               centerResult:YES alignCorners:align layout:nhwc name:nil];
+}
+static Tensor shuffle(MPSGraph *g, Tensor x, bool pixel) {
+    return [g depthToSpace2DTensor:x widthAxis:2 heightAxis:1 depthAxis:3 blockSize:2 usePixelShuffleOrder:pixel name:nil];
+}
+static bool matrixCase(bool nd, bool half) {
+    constexpr int n = 16;
+    auto q = [device newCommandQueue];
+    auto type = half ? MPSDataTypeFloat16 : f32;
+    unsigned width = half ? 2 : 4;
+    auto mm = [[MPSMatrixMultiplication alloc] initWithDevice:device resultRows:n resultColumns:n interiorColumns:n];
+    auto kernel = [[MPSNDArrayMatrixMultiplication alloc] initWithDevice:device sourceCount:2];
+    kernel.beta = 0;
+    auto desc = [MPSMatrixDescriptor matrixDescriptorWithRows:n columns:n rowBytes:n*width dataType:type];
+    auto spec = [MPSNDArrayDescriptor descriptorWithDataType:type shape:@[@(n),@(n)]];
+    NSMutableArray *m = [NSMutableArray array], *buffers = [NSMutableArray array];
+    size_t off = nd ? 0 : 64;
+    for (int i = 0; i < 3; ++i) {
+        auto b = [device newBufferWithLength:off+n*n*4 options:MTLResourceStorageModeShared];
+        [buffers addObject:b];
+        if (nd) [m addObject:[[MPSNDArray alloc] initWithBuffer:b offset:off descriptor:spec]];
+        else [m addObject:[[MPSMatrix alloc] initWithBuffer:b offset:off descriptor:desc]];
+    }
+    auto values = [&](int i) { return (uint8_t *)[(id<MTLBuffer>)buffers[i] contents]+off; };
+    auto store = [&](int i,int idx,float v) {
+        if (half) ((__fp16 *)values(i))[idx] = v;
+        else ((float *)values(i))[idx] = v;
+    };
+    auto get = [&](int i,int idx) { return half ? float(((__fp16 *)values(i))[idx]) : ((float *)values(i))[idx]; };
+    for (int i = 0; i < n; ++i) store(1,i*n+i,1);
+    bool ok = true, compared = false;
+    NMNPUDecision d{};
+    double total = 0;
+    for (int i = 0; i < 8; ++i) @autoreleasepool {
+        auto start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        auto cb = [q commandBuffer];
+        if (i == 6) {
+            auto blit = [cb blitCommandEncoder];
+            [blit fillBuffer:buffers[0] range:NSMakeRange(off,width*n*n) value:0];
+            [blit endEncoding];
+        }
+        store(0,0,-1); store(2,0,-2);
+        if (nd) [kernel encodeToCommandBuffer:cb sourceArrays:@[m[0],m[1]] destinationArray:m[2]];
+        else [mm encodeToCommandBuffer:cb leftMatrix:m[0] rightMatrix:m[1] resultMatrix:m[2]];
+        ok &= get(2,0) == -2;
+        store(0,0,i+1); // A post-encode write is visible when the buffer is committed.
+        __block unsigned completions = 0;
+        if (i == 7) [cb addCompletedHandler:^(id<MTLCommandBuffer>) { ++completions; }];
+        [cb commit]; [cb waitUntilCompleted];
+        ok &= cb.status == MTLCommandBufferStatusCompleted && get(2,0) == (i == 6 ? 0 : i+1);
+        if (i < 6) { d = decision(); compared |= d.compared; }
+        if (i == 4 || i == 5) total += (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
+        if (i == 7) ok &= completions == 1;
+    }
+    if (gpuOnly) {
+        ok &= !compared && !d.used;
+        printf("%s %s-f%u GPU-only=%.1fus\n",ok?"PASS":"FAIL",nd?"nd-matrix":"matrix",width*8,total/2.);
+        return ok;
+    }
+    ok &= compared && d.cosine >= 0.9995 && d.l2 <= 0.01 && (d.used || !strcmp(d.reason,"slower"));
+    printf("%s %s-f%u%s GPU-only=%.1fus Metal + NPU=%.1fus used=%d reason=%s\n",ok?"PASS":"FAIL",
+           nd?"nd-matrix":"matrix",width*8,d.simulated?" [sim]":"",d.gpu_us,d.npu_us,d.used,d.reason);
+    return ok;
+}
+static int matrices() {
+    int failed = 0;
+    for (bool nd : {false,true}) for (bool half : {false,true}) failed += !matrixCase(nd,half);
+    return failed != 0;
+}
+
+static int cases() {
+    int failures = 0;
+    auto normal = @[@1,@6,@6,@4];
+    auto test = [&](const char *name, auto make, NSArray *shape = nil) {
+        @autoreleasepool {
+            auto g = [MPSGraph new];
+            auto dims = shape ?: normal;
+            auto x = [g placeholderWithShape:dims dataType:f32 name:nil];
+            auto y = make(g,x);
+            if (!check(name,g,@{x:data(dims)},@[y])) ++failures;
+        }
+    };
+#define CASE(name, expr) test(name, [](MPSGraph *g, Tensor x) { return (expr); })
+    CASE("relu",[g reLUWithTensor:x name:nil]);
+    CASE("relu6",[g clampWithTensor:x minValueTensor:[g constantWithScalar:0 dataType:f32]
+                                  maxValueTensor:[g constantWithScalar:6 dataType:f32] name:nil]);
+    CASE("tanh",[g tanhWithTensor:x name:nil]);
+    CASE("sigmoid",[g sigmoidWithTensor:x name:nil]);
+    CASE("neg",[g negativeWithTensor:x name:nil]);
+    CASE("abs",[g absoluteWithTensor:x name:nil]);
+    CASE("sqrt",[g squareRootWithTensor:[g absoluteWithTensor:x name:nil] name:nil]);
+    CASE("rsqrt",[g reciprocalSquareRootWithTensor:[g additionWithPrimaryTensor:x secondaryTensor:[g constantWithScalar:1 dataType:f32] name:nil] name:nil]);
+    CASE("exp",[g exponentWithTensor:x name:nil]);
+    CASE("add",[g additionWithPrimaryTensor:x secondaryTensor:x name:nil]);
+    CASE("sub",[g subtractionWithPrimaryTensor:[g constantWithScalar:1 dataType:f32] secondaryTensor:x name:nil]);
+    CASE("mul",[g multiplicationWithPrimaryTensor:x secondaryTensor:weights(g, @[@4]) name:nil]);
+    CASE("div",[g divisionWithPrimaryTensor:x secondaryTensor:[g constantWithScalar:2 dataType:f32] name:nil]);
+    CASE("min",[g minimumWithPrimaryTensor:x secondaryTensor:[g constantWithScalar:.25 dataType:f32] name:nil]);
+    CASE("max",[g maximumWithPrimaryTensor:x secondaryTensor:[g constantWithScalar:.25 dataType:f32] name:nil]);
+    test("last-dimension-broadcast",[](MPSGraph *g, Tensor x) {
+        return [g additionWithPrimaryTensor:x secondaryTensor:weights(g,@[@4]) name:nil];
+    },@[@2,@3,@4,@4]);
+    test("general-broadcast",[](MPSGraph *g, Tensor x) {
+        return [g additionWithPrimaryTensor:x secondaryTensor:weights(g,@[@1,@3,@1,@4]) name:nil];
+    },@[@1,@3,@4,@4]);
+    CASE("softmax",[g softMaxWithTensor:x axis:-1 name:nil]);
+    CASE("sum",[g reductionSumWithTensor:x axis:1 name:nil]);
+    CASE("reduce-max",[g reductionMaximumWithTensor:x axis:2 name:nil]);
+    CASE("mean",[g meanOfTensor:x axes:@[@1] name:nil]);
+    CASE("argmax",[g reductionArgMaximumWithTensor:x axis:3 name:nil]);
+    CASE("conv-bias-relu",[g reLUWithTensor:[g additionWithPrimaryTensor:conv(g,x,3,4)
+                           secondaryTensor:weights(g,@[@4]) name:nil] name:nil]);
+    CASE("conv-ig3",conv(g,x,3,8));
+    CASE("conv-1x1",conv(g,x,1,5));
+    CASE("conv-unequal-strides",conv(g,x,3,5,2,1));
+    CASE("dwconv",depthwise(g,x));
+    CASE("pool-avg",pool(g,x,false));
+    CASE("pool-max",pool(g,x,true));
+    CASE("pool-global",pool(g,x,false,6));
+    CASE("nearest",resize(g,x,true));
+    CASE("bilinear",resize(g,x,false));
+    CASE("align-corners",resize(g,x,false,true));
+    CASE("slice",[g sliceTensor:x dimension:1 start:1 length:3 name:nil]);
+    CASE("transpose",[g transposeTensor:x dimension:1 withDimension:3 name:nil]);
+    CASE("concat-pair",([g concatTensors:@[x,x] dimension:1 name:nil]));
+    CASE("pixel-shuffle",shuffle(g,x,true));
+    CASE("depth-to-space",shuffle(g,x,false));
+    CASE("tile",([g tileTensor:x withMultiplier:@[@1,@1,@2,@1] name:nil]));
+    CASE("concat",([g concatTensors:@[x,x,x,x,x] dimension:3 name:nil]));
+    CASE("reshape",([g reshapeTensor:x withShape:@[@36,@4] name:nil]));
+    CASE("norm",([g normalizationWithTensor:x meanTensor:weights(g,@[@4]) varianceTensor:[g constantWithScalar:1 shape:@[@4] dataType:f32]
+           gammaTensor:weights(g,@[@4]) betaTensor:weights(g,@[@4]) epsilon:1e-5 name:nil]));
+    CASE("folded-pad",depthwise(g,[g padTensor:x withPaddingMode:MPSGraphPaddingModeZero
+                 leftPadding:@[@0,@0,@0,@0] rightPadding:@[@0,@1,@1,@0] constantValue:0 name:nil],2));
+    for (auto mode : {MPSGraphPaddingModeConstant,MPSGraphPaddingModeReflect,MPSGraphPaddingModeClampToEdge}) {
+        test(mode == 0 ? "pad" : mode == 1 ? "reflect" : "edge",[=](MPSGraph *g,Tensor x) {
+            return [g padTensor:x withPaddingMode:mode leftPadding:@[@0,@1,@2,@0]
+                     rightPadding:@[@0,@2,@1,@0] constantValue:0 name:nil];
+        });
+    }
+    for (auto mode : {"lt","gt","ge","eq"}) {
+        test(mode,[=](MPSGraph *g, Tensor x) {
+            auto v = [g constantWithScalar:0 dataType:f32];
+            Tensor pred = !strcmp(mode,"lt") ? [g lessThanWithPrimaryTensor:x secondaryTensor:v name:nil] :
+                !strcmp(mode,"gt") ? [g greaterThanWithPrimaryTensor:x secondaryTensor:v name:nil] :
+                !strcmp(mode,"ge") ? [g greaterThanOrEqualToWithPrimaryTensor:x secondaryTensor:v name:nil] :
+                                     [g equalWithPrimaryTensor:x secondaryTensor:v name:nil];
+            return [g selectWithPredicateTensor:pred truePredicateTensor:v falsePredicateTensor:x name:nil];
+        });
+    }
+    test("gather",[](MPSGraph *g, Tensor x) {
+        int32_t indices[] = {3,0,2};
+        auto idx = [g constantWithData:[NSData dataWithBytes:indices length:sizeof(indices)] shape:@[@3] dataType:MPSDataTypeInt32];
+        return [g gatherWithUpdatesTensor:x indicesTensor:idx axis:1 batchDimensions:0 name:nil];
+    },@[@4,@8]);
+    test("gemm",[](MPSGraph *g, Tensor x) {
+        return [g matrixMultiplicationWithPrimaryTensor:x secondaryTensor:weights(g,@[@8,@5]) name:nil];
+    },@[@4,@8]);
+    test("batch-matmul",[](MPSGraph *g, Tensor x) {
+        return [g matrixMultiplicationWithPrimaryTensor:x secondaryTensor:weights(g,@[@2,@8,@5]) name:nil];
+    },@[@2,@4,@8]);
+    CASE("super-resolution",shuffle(g,[g reLUWithTensor:conv(g,x,3,12) name:nil],true));
+    CASE("face-tracking",conv(g,depthwise(g,[g reLUWithTensor:conv(g,x,1,8) name:nil]),1,4));
+    CASE("segmentation",[g softMaxWithTensor:resize(g,conv(g,x,3,3),false) axis:-1 name:nil]);
+    CASE("classification",[g softMaxWithTensor:pool(g,conv(g,x,1,8),false,6) axis:3 name:nil]);
+#undef CASE
+    @autoreleasepool {
+        auto g = [MPSGraph new];
+        auto x = [g placeholderWithShape:normal dataType:f32 name:nil];
+        auto y = [g reLUWithTensor:x name:nil];
+        auto feeds = @{x:data(normal)};
+        auto z = [g reductionArgMaximumWithTensor:x axis:3 name:nil];
+        failures += !check("multi-output",g,feeds,@[y,z]);
+        failures += !check("supplied",g,feeds,@[y],6,true);
+        failures += !check("executable",g,feeds,@[y],6,false,true);
+    }
+    return (failures + matrices()) != 0;
+}
+
+#if OPD_NPU_SIMULATOR
+static size_t footprint() {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&info,&n) != KERN_SUCCESS) return 0;
+    return info.phys_footprint;
+}
+static int stress() {
+    auto g = [MPSGraph new];
+    auto q = [device newCommandQueue];
+    auto dims = @[@4,@16];
+    auto x = [g placeholderWithShape:dims dataType:f32 name:nil];
+    auto y = [g reLUWithTensor:x name:nil];
+    auto b = buffer(dims);
+    auto input = [[MPSGraphTensorData alloc] initWithMTLBuffer:b shape:dims dataType:f32];
+    auto feeds = @{x:input};
+    size_t start = 0;
+    int rechecks = 0, routed = 0;
+    bool ok = true;
+    for (int i = 0; i < 10100; ++i) @autoreleasepool {
+        if (i == 100) start = footprint();
+        ((float *)b.contents)[0] = i % 16;
+        auto out = [g runWithMTLCommandQueue:q feeds:feeds targetTensors:@[y] targetOperations:nil][y];
+        auto d = decision();
+        if (d.used) ++routed;
+        if (!strcmp(d.reason,"rechecked")) {
+            ok &= i % 1000 == 0 && d.compared;
+            ++rechecks;
+        }
+        if (read(out)[0] != i%16) ok = false;
+    }
+    size_t end = footprint();
+    ok &= start && end && end <= start+8*1024*1024 && rechecks == 10 && routed;
+    printf("%s 10000 runs after 100 warmup, footprint delta=%lld B, routed=%d rechecks=%d\n",
+           ok?"PASS":"FAIL",(long long)end-(long long)start,routed,rechecks);
+    return !ok;
+}
+static int varied() {
+    int failures = 0;
+    std::mt19937 rng(123);
+    for (int i = 0; i < 16; ++i) @autoreleasepool {
+        auto g = [MPSGraph new];
+        auto dims = @[@(1+rng()%13),@(1+rng()%43)];
+        auto x = [g placeholderWithShape:dims dataType:f32 name:nil];
+        auto y = x;
+        unsigned steps = 2+rng()%8;
+        for (unsigned j = 0; j < steps; ++j) {
+            switch (rng()%5) {
+                case 0: y = [g absoluteWithTensor:y name:nil]; break;
+                case 1: y = [g sigmoidWithTensor:y name:nil]; break;
+                case 2: y = [g negativeWithTensor:y name:nil]; break;
+                case 3: y = [g additionWithPrimaryTensor:y secondaryTensor:x name:nil]; break;
+                default: y = [g multiplicationWithPrimaryTensor:y secondaryTensor:[g constantWithScalar:0.5 dataType:f32] name:nil]; break;
+            }
+        }
+        auto name = "random-"+std::to_string(i);
+        failures += !check(name.c_str(),g,@{x:data(dims,i)},@[y]);
+    }
+    @autoreleasepool {
+        auto g = [MPSGraph new];
+        auto sh = @[@1536,@2048];
+        auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
+        auto y = [g reLUWithTensor:x name:nil];
+        failures += !check("external-scratch",g,@{x:data(sh)},@[y]);
+    }
+    auto g = [MPSGraph new];
+    auto x = [g placeholderWithShape:@[@(-1),@8] dataType:f32 name:nil];
+    auto y = [g reLUWithTensor:x name:nil];
+    auto q = [device newCommandQueue];
+    bool ok = true;
+    for (int rows = 1; rows <= 20; ++rows) @autoreleasepool {
+        auto sh = @[@(rows),@8];
+        auto input = data(sh);
+        auto ref = read(input);
+        for (float &v : ref) v = std::max(0.f,v);
+        auto out = [g runWithMTLCommandQueue:q feeds:@{x:input} targetTensors:@[y] targetOperations:nil][y];
+        auto d = decision();
+        ok &= same(out,ref) && (rows <= 8 ? d.compared && d.calls == 1 : !strcmp(d.reason,"shape-limit"));
+    }
+    printf("%s dynamic graph, 20 shapes, eight cached\n",ok?"PASS":"FAIL");
+    return !ok || failures;
+}
+static int threads() {
+    std::atomic<int> errors{0}, comparisons{0};
+    std::vector<std::thread> workers;
+    for (unsigned i = 0; i < 4; ++i) workers.emplace_back([&,i] {
+        @autoreleasepool {
+            auto g = [MPSGraph new];
+            auto sh = @[@(i+2),@32];
+            auto q = [device newCommandQueue];
+            auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
+            auto y = [g negativeWithTensor:x name:nil];
+            for (int j = 0; j < 200; ++j) @autoreleasepool {
+                auto input = data(sh,i+j);
+                auto ref = read(input);
+                for (float &v : ref) v = -v;
+                auto out = [g runWithMTLCommandQueue:q feeds:@{x:input} targetTensors:@[y] targetOperations:nil][y];
+                if (decision().compared) ++comparisons;
+                if (!same(out,ref)) ++errors;
+            }
+        }
+    });
+    for (auto &t : workers) t.join();
+    bool ok = !errors && comparisons;
+    printf("%s four threads, 800 calls, %d comparisons, %d errors\n",ok?"PASS":"FAIL",int(comparisons),int(errors));
+    return !ok;
+}
+static int fault(const char *expect) {
+    auto g = [MPSGraph new];
+    auto q = [device newCommandQueue];
+    auto sh = @[@8,@16];
+    auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
+    auto y = [g negativeWithTensor:x name:nil];
+    auto z = [g reLUWithTensor:x name:nil];
+    bool ok = true;
+    for (int i = 0; i < 3; ++i) @autoreleasepool {
+        auto td = data(sh,i+3);
+        auto ref = read(td), other = ref;
+        for (float &v : ref) v = -v;
+        for (float &v : other) v = std::max(0.f,v);
+        auto dest = @{y:data(sh),z:data(sh)};
+        [g runWithMTLCommandQueue:q feeds:@{x:td} targetOperations:nil resultsDictionary:dest];
+        auto d = decision();
+        ok &= !d.used && same(dest[y],ref) && same(dest[z],other);
+        ok &= !strcmp(d.reason,expect) && d.calls == uint64_t(i+1);
+        if (!strcmp(expect,"mismatch")) ok &= d.compared == (i == 0);
+    }
+    printf("%s %s: GPU outputs preserved on three calls\n",ok?"PASS":"FAIL",expect);
+    return !ok;
+}
+static int refusals() {
+    auto g = [MPSGraph new];
+    auto q = [device newCommandQueue];
+    auto sh = @[@4,@8];
+    auto x = [g placeholderWithShape:sh dataType:f32 name:nil];
+    auto y = [g reLUWithTensor:x name:nil];
+    auto input = data(sh);
+    auto run = [&](Data td, Tensor target) {
+        [g runWithMTLCommandQueue:q feeds:@{x:td} targetTensors:@[target] targetOperations:nil];
+        return decision();
+    };
+    auto high = [g additionWithPrimaryTensor:x secondaryTensor:[g constantWithScalar:1e6 dataType:f32] name:nil];
+    bool ok = !strcmp(run(input,high).reason,"constant-range");
+    auto mem = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    auto padded = [[MPSGraphTensorData alloc] initWithMTLBuffer:mem shape:sh dataType:f32 rowBytes:64];
+    auto nd = [[MPSGraphTensorData alloc] initWithMPSNDArray:input.mpsndarray];
+    auto desc = [MPSMatrixDescriptor matrixDescriptorWithRows:4 columns:8 rowBytes:32 dataType:f32];
+    auto matrix = [[MPSMatrix alloc] initWithBuffer:mem offset:32 descriptor:desc];
+    auto md = [[MPSGraphTensorData alloc] initWithMPSMatrix:matrix rank:2];
+    auto ns = [[MPSGraphTensorData alloc] initWithDevice:[MPSGraphDevice deviceWithMTLDevice:device]
+                data:[NSData dataWithBytes:mem.contents length:128] shape:sh dataType:f32];
+    for (Data td in @[padded,nd,md,ns]) ok &= !strcmp(run(td,y).reason,"untracked-or-layout");
+    auto exec = [MPSGraphExecutionDescriptor new];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    exec.completionHandler = ^(Results r,NSError *err) {
+        if (!err && r[y]) dispatch_semaphore_signal(sem);
+    };
+    [g runAsyncWithMTLCommandQueue:q feeds:@{x:input} targetTensors:@[y] targetOperations:nil executionDescriptor:exec];
+    ok &= !strcmp(decision().reason,"async-encode-or-descriptor");
+    ok &= !dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC));
+    auto q2 = [device newCommandQueue];
+    auto cb = [q2 commandBuffer];
+    [cb enqueue];
+    auto d = run(input,y);
+    ok &= !strcmp(d.reason,"outstanding-command-buffer");
+    [cb commit]; [cb waitUntilCompleted];
+    printf("%s out-of-range, padded, NDArray, matrix offset, NSData, callback and outstanding queue\n",ok?"PASS":"FAIL");
+    return !ok;
+}
+#endif
+
+static int basic() {
+    auto g = [MPSGraph new];
+    auto shape = @[@4,@8];
+    auto x = [g placeholderWithShape:shape dataType:f32 name:nil];
+    auto y = [g reLUWithTensor:x name:nil];
+    return check("relu",g,@{x:data(shape)},@[y]) ? 0 : 1;
+}
+int main(int argc, const char **argv) { @autoreleasepool {
+    setbuf(stdout,nullptr);
+    if (!setup()) { puts("FAIL no offload plug-in or Metal device"); return 2; }
+#if OPD_NPU_SIMULATOR
+    if (argc > 1 && !strcmp(argv[1],"off")) return 0;
+#endif
+    if (argc > 1 && !strcmp(argv[1],"matrix")) return matrices();
+#if OPD_NPU_SIMULATOR
+    if (argc > 1 && !strcmp(argv[1],"stress")) return stress();
+    if (argc > 1 && !strcmp(argv[1],"varied")) return varied();
+    if (argc > 1 && !strcmp(argv[1],"threads")) return threads();
+    if (argc > 1 && !strcmp(argv[1],"refusals")) return refusals();
+    if (argc > 2 && !strcmp(argv[1],"fault")) return fault(argv[2]);
+#endif
+    return argc > 1 ? basic() : cases();
+} }

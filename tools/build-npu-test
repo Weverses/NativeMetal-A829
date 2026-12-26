@@ -1,0 +1,14 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd "$(dirname "$0")/.."
+d=objc/NativeAdrenoMetalV2/npu
+out=build/npu
+mkdir -p "$out"
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+flags=(-std=c++20 -O2 -Wall -Wextra -isysroot "$sdk" -DOPD_NPU_SIMULATOR=1 -DNM_A829_NPU=1)
+xcrun clang++ "${flags[@]}" -fno-exceptions -c "$d/opd_npu_client.cpp" -o "$out/client.o"
+xcrun clang++ "${flags[@]}" -fobjc-arc -dynamiclib "$d/Offload.mm" "$out/client.o" \
+    -framework Foundation -framework Metal -o "$out/nm_npu_test.dylib"
+xcrun clang++ "${flags[@]}" -fobjc-arc "$d/tests/Check.mm" -framework Foundation -framework Metal \
+    -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -o "$out/check"
