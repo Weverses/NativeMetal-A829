@@ -4,6 +4,8 @@ To try a program for one run, start it with `NM_NPU_OFFLOAD=1 NM_NPU_STATS=1` af
 
 Enabling offload alone preserves FP32 on the GPU. It permits real-valued FP16 graphs and matrix products. To let a program run FP32 work at half precision, **also** set `NM_NPU_FP32=1` or list its executable under `ReducedPrecisionProcesses` in the same plist. `NM_NPU_FP32=0` overrides the reduced-precision list. The SDK's Winograd intermediate flag does not allow narrowing an entire graph. Even with consent, a narrowed value cannot feed argmax, comparisons, selection or an integer result. The corresponding refusal reasons are `fp32-needs-consent` and `fp32-discrete`.
 
+Give this second consent to neural networks, not to general numerical work. FP32 values that lie closer together than FP16 can represent become equal, so a result that is the small difference of large terms can be lost completely, for example 1.0001 − 1 in a matrix product. The comparisons below look at selected calls and cannot rule this out for the calls in between.
+
 ## Observe before enabling
 
 From the driver checkout, run `tools/test-npu-recorder` to build and test the independent arm64/arm64e library. On the tablet:
