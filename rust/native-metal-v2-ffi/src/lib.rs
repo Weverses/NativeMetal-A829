@@ -7371,6 +7371,7 @@ pub struct NmV2DrawBundle {
     pub fs_consts_bo_offset: u64,
     pub fs_consts_num_vec4s: u32,
     pub _pad_fs_consts_ind: u32,
+    pub draw_path_rect: u64,
 }
 
 /// Bindless table references passed across the FFI as parallel arrays (validated, borrowed for
@@ -7862,12 +7863,13 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
-            return match p.draw_primitives(
+            return match p.draw_primitives_with_rect(
                 pt,
                 bnd.draw_vertex_start,
                 bnd.draw_count,
                 bnd.draw_instance_count,
                 bnd.draw_base_instance,
+                bnd.draw_path_rect,
             ) {
                 Ok(()) => NM_V2_OK,
                 Err(_) => NM_V2_ERR_PLAN,
@@ -8262,12 +8264,13 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 p.explicit_barrier_ex(true, true, true);
             }
             if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 {
-                if p.draw_primitives(
+                if p.draw_primitives_with_rect(
                     draw_pt.unwrap(),
                     bnd.draw_vertex_start,
                     bnd.draw_count,
                     bnd.draw_instance_count,
                     bnd.draw_base_instance,
+                    bnd.draw_path_rect,
                 )
                 .is_err()
                 {
@@ -16479,6 +16482,7 @@ mod tests {
 
         let mut bnd: NmV2DrawBundle = unsafe { core::mem::zeroed() };
         bnd.flags = NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER | NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+        bnd.draw_path_rect = 0x0040_0030_0020_0010;
         bnd.draw_prim_type = 0; // MTLPrimitiveTypeTriangle
         bnd.draw_count = 3;
         bnd.draw_instance_count = 1;
@@ -16500,6 +16504,7 @@ mod tests {
             .expect("validate batch");
         let rec_sz = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
         let mut barrier_flags = Vec::new();
+        let mut draw_rects = Vec::new();
         for idx in 0..hdr.command_count as usize {
             let off = hdr.commands_offset as usize + idx * rec_sz;
             let rec: native_metal_schema::NmCommandRecord = unsafe {
@@ -16507,8 +16512,11 @@ mod tests {
             };
             if rec.opcode == native_metal_schema::CommandOpcode::Barrier as u16 {
                 barrier_flags.push(rec.inline_args[0]);
+            } else if rec.opcode == native_metal_schema::CommandOpcode::DrawPrimitives as u16 {
+                draw_rects.push(rec.inline_args[3]);
             }
         }
+        assert_eq!(draw_rects, [bnd.draw_path_rect]);
         assert!(!barrier_flags.is_empty(), "expected NM_CMD_BARRIER from NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER");
         assert!(
             barrier_flags.iter().all(|&v| v == 1),

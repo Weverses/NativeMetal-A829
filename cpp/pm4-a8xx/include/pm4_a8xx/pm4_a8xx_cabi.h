@@ -86,6 +86,16 @@ typedef struct NmPm4A840FbFetchDrainStats {
     uint64_t passes;
 } NmPm4A840FbFetchDrainStats;
 void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats);
+
+/* The A829's passes that fill paths, since the process began (path_schedule.hpp): how many were put in order, their
+ * reading draws, the waits and pipeline changes left, and the others by the reason why they kept the recorded order. */
+typedef struct NmPm4PathOrderStats {
+    uint64_t ordered, copied, fetches, waits, binds_before, binds;
+    uint64_t refused[10];   /* index: PathSchedule::Reason */
+    uint32_t last_opcode;   /* of a refusal for a command it does not know */
+    uint32_t enabled;       /* 0: NM_PATH_ORDER=0 */
+} NmPm4PathOrderStats;
+void nm_pm4_a8xx_get_path_order(NmPm4PathOrderStats *out_stats);
 /* A829 sysmem passes that scoped primitive ordering to colour-reading draws. */
 uint64_t nm_pm4_a8xx_get_a829_mixed_passes(void);
 /* iceland NMPERF (0041): the Adreno 840 sysmem-first rule. mode: 0 off (NATIVE_METAL_A840_SYSMEM_FIRST=0 or the boot

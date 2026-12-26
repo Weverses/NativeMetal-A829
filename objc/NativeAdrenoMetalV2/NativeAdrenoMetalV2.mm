@@ -2337,6 +2337,19 @@ static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 96ULL * 1024ULL * 10
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
     return 192ULL * 1024ULL * 1024ULL;
 }
+// How many coverage targets to allocate for one of QuartzCore's: up to four (NM_PATH_TARGETS=1..8), and no more than 20 MiB
+// together, or a page with several layers would empty the texture pool every frame.
+static uint32_t nm_v2_path_targets(MTLTextureDescriptor *desc, uint16_t fmt, uint64_t bytes) {
+    static const uint32_t count = []() {
+        const char *e = getenv("NM_PATH_TARGETS");
+        return e && e[0] >= '1' && e[0] <= '8' && e[1] == '\0' ? (uint32_t)(e[0] - '0') : 4u;
+    }();
+    const uint64_t pixels = (uint64_t)desc.width * desc.height;
+    if (desc.storageMode != MTLStorageModeMemoryless || fmt != NM_FMT_R32_FLOAT || desc.textureType != MTLTextureType2D ||
+        desc.mipmapLevelCount > 1 || desc.arrayLength > 1 || (bytes & 0xFFFu) != 0u || pixels < 65536u) return 1u;
+    return std::clamp((uint32_t)std::min<uint64_t>((20ULL << 20) / bytes, 8u), 1u, count);
+}
+
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
@@ -7898,6 +7911,17 @@ nmv2_ios_root_unlocked:
         }
         const uint32_t n = sPassEmitLogSubmits.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (n == 16u || n == 64u || (n & 255u) == 0u) {
+            // The path passes put in order, and why others were not (NmPm4PathOrderStats)
+            NmPm4PathOrderStats po{};
+            if (nm_chip_is_gen8(self->_devInfo.chip_id) != 0) nm_pm4_a8xx_get_path_order(&po);
+            uint64_t refused = 0;
+            for (uint64_t r : po.refused) refused += r;
+            if (po.ordered + refused != 0ULL) {
+                os_log(nm_v2_os_log(), "nmv2-path-order on=%u ordered=%llu copied=%llu fetches=%llu waits=%llu binds=%llu->%llu "
+                       "kept: targets=%llu pipelines=%llu effects=%llu viewports=%llu tables=%llu state=%llu(%#x) barriers=%llu indirect=%llu nogain=%llu",
+                       po.enabled, po.ordered, po.copied, po.fetches, po.waits, po.binds_before, po.binds, po.refused[1], po.refused[2],
+                       po.refused[3], po.refused[4], po.refused[5], po.refused[6], po.last_opcode, po.refused[7], po.refused[8], po.refused[9]);
+            }
             NmPm4PassEmitStats ps{};
             NmPm4FbGuardStats fb{};
             // M3b: the counters live in the emitter instance that served this chip (gen8 -> A8XX).
@@ -30350,6 +30374,56 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     return retObj;
 }
 
+// QuartzCore's path_blit_vert_lph reads an AxisAlignedRect per instance and
+// transforms it by columns 0, 1 and 3 of the projection in vertex slot 2.
+// Only use the ordinary pixel projection. In particular a layer with its own
+// origin, a flipped intermediate target or a non-default viewport isn't it.
+static uint64_t nm_v2_path_rect(NMV2RenderSlotTable *slots, uint32_t w, uint32_t h, uint32_t count) {
+    const auto &vp = slots->viewports[0];
+    if (!w || !h || w > INT16_MAX || h > INT16_MAX || count == 0 || count > UINT16_MAX ||
+        vp.originX != 0 || vp.originY != 0 || vp.width != w || vp.height != h) return 0;
+    const auto data = [&](uint32_t i, uint64_t bytes) -> const uint8_t * {
+        __unsafe_unretained NMV2Buffer *b = slots->vertexBuffers[i];
+        __unsafe_unretained NMV2TransientBO *t = slots->vertexTransientBuffers[i];
+        if (b && (b->_options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate) return nullptr;
+        const auto *res = b ? &b->_res : t ? &t->_res : nullptr;
+        const uint64_t off = slots->vertexOffsets[i];
+        if (!res || !res->cpu_ptr || bytes > slots->vertexSizes[i] ||
+            off > res->size_bytes || bytes > res->size_bytes - off) return nullptr;
+        return static_cast<const uint8_t *>(res->cpu_ptr) + off;
+    };
+    const auto *matrix = data(2, 64);
+    const auto *rects = data(1, 24ull * count);
+    if (!matrix || !rects) return 0;
+    float m[16];
+    memcpy(m, matrix, sizeof(m));
+    if (m[0] != 2.0f / w || m[5] != 2.0f / h || m[1] != 0 || m[4] != 0 ||
+        m[12] != -1 || m[13] != -1) return 0;
+    float x0 = w, y0 = h, x1 = 0, y1 = 0;
+    bool overlap = count > 8;
+    for (uint32_t i = 1; i < count && !overlap; ++i) {
+        for (uint32_t k = 0; k < i && !overlap; ++k) {
+            float a[4], b[4];
+            memcpy(a, rects + i * 24u, sizeof(a));
+            memcpy(b, rects + k * 24u, sizeof(b));
+            overlap = a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        float r[4];
+        memcpy(r, rects + i * 24u, sizeof(r));
+        if (!(0 <= r[0] && r[0] <= r[2] && r[2] <= w &&
+              0 <= r[1] && r[1] <= r[3] && r[3] <= h)) return 0;
+        x0 = std::min(x0, r[0]);
+        y0 = std::min(y0, r[1]);
+        x1 = std::max(x1, r[2]);
+        y1 = std::max(y1, r[3]);
+    }
+    // The Metal viewport inverts Y. Round out to whole pixels.
+    return uint64_t(x0) | (uint64_t(h - ceilf(y1)) << 16) |
+           (uint64_t(ceilf(x1)) << 32) | (uint64_t(h - floorf(y0)) << 48) | (overlap ? NM_PATH_RECT_OVERLAPS : 0);
+}
+
 @implementation NMV2RenderCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -32279,6 +32353,12 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         bnd.draw_base_instance = drawTail->draw_base_instance;
         if (dflags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) {
             bnd.draw_vertex_start = drawTail->draw_vertex_start;
+            bnd.draw_path_rect = 0;
+            if ((_pipeline->_descTemplate.fs_flags & NM_FS_PATH_RECT) &&
+                bnd.draw_base_instance == 0 && _viewportCount == 1 && _scissorCount == 1 &&
+                _viewportTransformEnabled && !effectiveOpenGLMode) {
+                bnd.draw_path_rect = nm_v2_path_rect(_slots, _renderWidth, _renderHeight, bnd.draw_instance_count);
+            }
         } else {
             bnd.draw_vertex_offset = drawTail->draw_vertex_offset;
             bnd.draw_index_type = drawTail->draw_index_type;
@@ -35412,12 +35492,17 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
             return nil;
         }
+        // QuartzCore's path coverage target: more of them behind it, so that paths need not wait for each other
+        // (path_schedule.hpp). The emitter sees from the size that they are there, and clears them with the first.
+        const bool fillsPaths = st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && [self supportsMemorylessRenderTargets];
+        const uint64_t wholeBytes =
+            tiled.total_bo_bytes * (fillsPaths ? nm_v2_path_targets(desc, fmt, tiled.total_bo_bytes) : 1u);
         NmV2ResourceInfo info{};
         uint64_t poolEpoch = 0ULL;
         const BOOL poolEligible = (layers == 1 &&
-            tiled.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
+            wholeBytes >= kNMV2OwnedPoolTexMinBytes && wholeBytes <= nm_v2_owned_tex_pool_max_single_bytes());
         BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
-                                                 allocBytes:tiled.total_bo_bytes
+                                                 allocBytes:wholeBytes
                                                      layout:NM_LAYOUT_TILED_6_3
                                                 pixelFormat:fmt
                                                       width:(uint32_t)desc.width
@@ -35435,7 +35520,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
         if (!gotBo) {
             poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
-            int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+            int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, wholeBytes, 4096,
                                                            fmt, NM_LAYOUT_TILED_6_3,
                                                            (uint32_t)desc.width, (uint32_t)desc.height,
                                                            tiled.pixel_pitch, 0, &info);
@@ -35443,7 +35528,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 [st _reclaimGpuMemoryForAllocFailure];
                 poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
                 info = NmV2ResourceInfo{};
-                arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, wholeBytes, 4096,
                                                        fmt, NM_LAYOUT_TILED_6_3,
                                                        (uint32_t)desc.width, (uint32_t)desc.height,
                                                        tiled.pixel_pitch, 0, &info);
@@ -35468,9 +35553,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 (!poolReinit &&
                  (desc.storageMode == MTLStorageModePrivate) &&
                  ((desc.usage & MTLTextureUsageRenderTarget) != 0));
-            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < wholeBytes)
                 ? info.size_bytes
-                : tiled.total_bo_bytes;
+                : wholeBytes;
             if (!skipPoolZero) {
                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
                 if (poolReinit && info.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
@@ -35511,7 +35596,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_hwSampleCount = (uint32_t)sampleCount;
         if (poolEligible && poolEpoch != 0ULL) {
             tex->_ownedPoolEpoch = poolEpoch;
-            tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
+            tex->_ownedPoolAllocBytes = wholeBytes;
         }
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
         return tex;
@@ -40314,6 +40399,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_fsHasReflectedSlotMask = fsFn->_hasReflectedSlotMask;
     pso->_hasReflectedSlotMask = (vsFn->_hasReflectedSlotMask && fsFn->_hasReflectedSlotMask);
     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
+    // A pass that fills paths may be drawn in another order (path_schedule.hpp). What a pipeline does to the targets stands
+    // in its state; here is said that it does nothing else, and that a path blit's rectangles can be read from its vertex data.
+    if (st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && [self supportsMemorylessRenderTargets] &&
+        !pso->_rwBufSlotMask && !pso->_rwTexSlotMaskLo && !pso->_rwTexSlotMaskHi && !pso->_usesArgbufSlots) {
+        pso->_descTemplate.fs_flags |= NM_FS_PATH_DRAW;
+        NSString *vs = vsFn.name;       // QuartzCore's, for half and for float colours
+        if ([vs isEqualToString:@"path_blit_vert_lph"] || [vs isEqualToString:@"path_blit_vert_lpf"]) {
+            pso->_descTemplate.fs_flags |= NM_FS_PATH_RECT;
+        }
+    }
     pso->_vsHasBindingReflection = vsFn->_hasBindingReflection;
     pso->_fsHasBindingReflection = fsFn->_hasBindingReflection;
     pso->_inlineSamplerCount = 0;

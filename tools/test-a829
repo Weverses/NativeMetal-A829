@@ -62,6 +62,8 @@ emitter() {
     "$o/desc_route" "$o/rd/route.rd"
     "$o/pipe_limits" "$o/rd/limits.rd"
     "$o/crosscheck"
+    "${cxx[@]}" cpp/pm4-a8xx/tests/path_schedule_test.cpp -o "$o/path_schedule"
+    "$o/path_schedule"
     # The performance rules read their switches once per process: one run for each documented mode.
     mode() { local m=$1; shift; env "$@" "$o/perf_rules" "$m" > "$o/$m.txt" 2>&1 || { tail -5 "$o/$m.txt"; echo "FAIL $m"; return 1; }; echo "PASS rules $m"; }
     mode on            A=1

@@ -520,6 +520,7 @@ enum PlannedOp {
         vertex_count: u32,
         instance_count: u32,
         base_instance: u32,
+        path_rect: u64,
     },
     DrawIndexedPrimitives {
         prim_type: PrimitiveType,
@@ -2004,6 +2005,19 @@ impl CommandPlan {
         instance_count: u32,
         base_instance: u32,
     ) -> Result<(), PlanError> {
+        self.draw_primitives_with_rect(prim_type, vertex_start, vertex_count, instance_count, base_instance, 0)
+    }
+
+    /// Optional pixel bounds for a direct path blit (NM_FS_PATH_RECT).
+    pub fn draw_primitives_with_rect(
+        &mut self,
+        prim_type: PrimitiveType,
+        vertex_start: u32,
+        vertex_count: u32,
+        instance_count: u32,
+        base_instance: u32,
+        path_rect: u64,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -2013,6 +2027,7 @@ impl CommandPlan {
             vertex_count,
             instance_count,
             base_instance,
+            path_rect,
         });
         Ok(())
     }
@@ -5436,6 +5451,7 @@ impl CommandPlan {
                     vertex_count,
                     instance_count,
                     base_instance,
+                    path_rect,
                 } => {
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::DrawPrimitives as u16,
@@ -5449,7 +5465,7 @@ impl CommandPlan {
                             u64::from(prim_type as u32),
                             u64::from(vertex_start) | (u64::from(vertex_count) << 32),
                             u64::from(instance_count) | (u64::from(base_instance) << 32),
-                            0,
+                            path_rect,
                             0,
                         ],
                     });

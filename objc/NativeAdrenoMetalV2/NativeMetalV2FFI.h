@@ -923,6 +923,7 @@ typedef struct NmV2DrawBundle {
     uint64_t fs_consts_bo_offset;
     uint32_t fs_consts_num_vec4s;
     uint32_t _pad_fs_consts_ind;
+    uint64_t draw_path_rect; /* DRAW_DIRECT only, see NM_FS_PATH_RECT */
 } NmV2DrawBundle;
 
 int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,

@@ -1719,7 +1719,8 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
 // A system memory pass of the A829 as QuartzCore fills paths: c0 the surface, c1 and c2 transient. Draws, each with its own
 // pipeline: 0 writes c0; 1 adds into c2; 2 reads c2, writes c0 and c2; 3 adds into c2; 4 reads c2, writes c0. The front end's
 // read barrier goes before 2 and 4. c1 is used by none of them, unless `use_c1` has draw 0 write it.
-std::vector<uint8_t> make_targets_batch(uint64_t c1_va, bool use_c1) {
+enum class PathPair { None, Adjacent, Overlap, MissingBounds, Fence, ClearFirst };
+std::vector<uint8_t> make_targets_batch(uint64_t c1_va, bool use_c1, PathPair pair = PathPair::None) {
     constexpr uint32_t w = 256u, h = 256u;
     struct { uint64_t va; uint16_t fmt; uint32_t bpp; } const targets[3] = {
         {kColorVa, NM_FMT_BGRA8_UNORM, 4u}, {c1_va, NM_FMT_RGBA16_FLOAT, 8u}, {c1_va + 0x100000ULL, NM_FMT_R32_FLOAT, 4u}};
@@ -1767,7 +1768,16 @@ std::vector<uint8_t> make_targets_batch(uint64_t c1_va, bool use_c1) {
         }
         return p;
     };
-    const Pipe pipes[5] = {pipe(0u, use_c1 ? 3u : 1u, 0u), pipe(0u, 4u, 4u), pipe(4u, 5u, 0u), pipe(0u, 4u, 4u), pipe(4u, 1u, 0u)};
+    Pipe pipes[5] = {pipe(0u, use_c1 ? 3u : 1u, 0u), pipe(0u, 4u, 4u), pipe(4u, 5u, 0u), pipe(0u, 4u, 4u), pipe(4u, 1u, 0u)};
+    if (pair != PathPair::None) {
+        // clearRect is a c0 feedback draw. Gen8 omits its front-end
+        // barrier because it is the first draw of the pass.
+        if (pair == PathPair::ClearFirst) pipes[0] = pipe(1u, 1u, 0u);
+        pipes[4] = pipes[2];
+        for (auto &p : pipes) p.pl.fs_flags |= NM_FS_PATH_DRAW;
+        pipes[2].pl.fs_flags |= NM_FS_PATH_RECT;
+        pipes[4].pl.fs_flags |= NM_FS_PATH_RECT;
+    }
 
     std::vector<uint8_t> payload;
     const auto push = [&](const void *v, size_t n) -> uint32_t {
@@ -1806,6 +1816,22 @@ std::vector<uint8_t> make_targets_batch(uint64_t c1_va, bool use_c1) {
         cmds.push_back(b);
         rels.push_back(NmRelocEntry{ci, 3, 0, kVsVa, 4, 0});
         rels.push_back(NmRelocEntry{ci, 4, 0, kFsVa, 4, 0});
+        if (pair != PathPair::None && (d == 0 || d == 3)) {
+            NmViewportScissorPayload vp{};
+            vp.width = w;
+            vp.height = h;
+            vp.zfar = 1.0f;
+            vp.viewport_count = 1;
+            vp.guardband_horz = vp.guardband_vert = 511;
+            vp.scissor_x = d == 0 ? 11 : 19;
+            vp.scissor_w = w - vp.scissor_x;
+            vp.scissor_h = h;
+            NmCommandRecord sc = base(NM_CMD_SET_VIEWPORT_SCISSOR);
+            sc.payload_offset = push(&vp, sizeof(vp));
+            sc.payload_bytes = sizeof(vp);
+            cmds.push_back(sc);
+        }
+        if (pair == PathPair::Fence && d == 3) cmds.push_back(base(NM_CMD_WAIT_FENCE));
         if (d == 2u || d == 4u) {
             NmCommandRecord c = base(NM_CMD_BARRIER);
             c.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
@@ -1816,6 +1842,12 @@ std::vector<uint8_t> make_targets_batch(uint64_t c1_va, bool use_c1) {
         c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
         c.inline_args[1] = 4ULL << 32;
         c.inline_args[2] = 1ULL;
+        if (pair != PathPair::None) {
+            c.inline_args[2] = d + 1; // identify the original draw in CP_DRAW_INDX_OFFSET
+            if (d == 2) c.inline_args[3] = 0x0040004000200020ULL;
+            if (d == 4 && pair != PathPair::MissingBounds)
+                c.inline_args[3] = pair == PathPair::Overlap ? 0x004000600020003fULL : 0x0040006000200040ULL;
+        }
         cmds.push_back(c);
     }
     NmCommandRecord end{};
@@ -1825,6 +1857,51 @@ std::vector<uint8_t> make_targets_batch(uint64_t c1_va, bool use_c1) {
     end.inline_args[0] = 1;
     cmds.push_back(end);
     return build_batch(cmds, ress, rels, payload);
+}
+
+// X=[32,64) and [64,96) can share a drain. Move the second add before
+// the first blit and restore the first blit's inherited scissor. One pixel
+// of overlap, missing bounds or a fence keeps the original order.
+void test_path_order() {
+    for (auto pair : {PathPair::Adjacent, PathPair::Overlap, PathPair::MissingBounds, PathPair::Fence, PathPair::ClearFirst}) {
+        const auto batch = make_targets_batch(0x1a0000000ULL, false, pair);
+        std::vector<uint32_t> words;
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        CHECK(emit(NM_ADRENO829_CHIP_ID, true, batch, &words) == NM_EMIT_OK,
+              "A829 paths: %s", nm_pm4_a8xx_last_error_detail());
+        std::vector<uint32_t> order, drains;
+        uint32_t scissor = ~0u;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t head = words[i], op = (head >> 16) & 0x7fu;
+            const bool pkt7 = (head >> 28) == 7u;
+            const uint32_t n = pkt7 ? head & 0x7fffu : (head >> 28) == 4u ? head & 0x7fu : 0u;
+            if (!pkt7 && ((head >> 8) & 0x3ffffu) == REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0))
+                scissor = words[i + 1] & 0xffffu;
+            if (pkt7 && op == CP_EVENT_WRITE7 && !order.empty() && order.size() < 5 &&
+                (words[i + 1] & CP_EVENT_WRITE7_0_EVENT__MASK) == CCU_RESOLVE_CLEAN)
+                drains.push_back(static_cast<uint32_t>(order.size()));
+            if (pkt7 && op == CP_DRAW_INDX_OFFSET) {
+                const auto id = words[i + 2];
+                CHECK(scissor == (id <= 3 ? 11u : 19u), "A829 paths: draw %u has scissor %u", id, scissor);
+                order.push_back(id);
+            }
+            i += n + 1;
+        }
+        const bool shared = pair == PathPair::Adjacent || pair == PathPair::ClearFirst;
+        if (pair == PathPair::ClearFirst) {
+            NmPm4A840FbFetchDrainStats stats{};
+            nm_pm4_a8xx_get_a840_fb_fetch_drain(&stats);
+            CHECK(stats.fetch_draws == 3 && stats.drained_draws == 2,
+                  "A829 clear: preserve the initial drain, then share one between both blits");
+        }
+        const std::vector<uint32_t> want = shared ? std::vector<uint32_t>{1, 2, 4, 3, 5}
+                                                  : std::vector<uint32_t>{1, 2, 3, 4, 5};
+        CHECK(order == want, "A829 paths: incorrect order (case %u)", unsigned(pair));
+        if (pair != PathPair::Fence) {
+            const std::vector<uint32_t> waits = shared ? std::vector<uint32_t>{3} : std::vector<uint32_t>{2, 4};
+            CHECK(drains == waits, "A829 paths: incorrect drain positions (case %u)", unsigned(pair));
+        }
+    }
 }
 
 // Such a pass waits once before each reading draw and nowhere else, orders only the draw that writes what it reads, and
@@ -2453,7 +2530,10 @@ int main(int argc, char **argv) {
     test_gmem_scissor_clip((on || comp_off) && !clip_off);
     const uint32_t fbd_mode = fbd_off ? 0u : fbd_all ? 2u : 1u;
     test_fb_fetch_drain(fbd_mode, fbd_spm);
-    if (fbd_mode == 1u && !fbd_spm) test_targets_pass();
+    if (fbd_mode == 1u && !fbd_spm) {
+        test_targets_pass();
+        test_path_order();
+    }
     if (g_fail) {
         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
         return 1;

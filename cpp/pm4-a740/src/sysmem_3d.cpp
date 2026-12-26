@@ -743,7 +743,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                                                bool raster_order_feedback,
                                                const NmRenderPassAttachmentDesc *sep_stencil,
                                                bool clear_render_area,
-                                               bool reuse_inactive_mrt) {
+                                               bool reuse_inactive_mrt,
+                                               uint32_t path_targets,
+                                               uint64_t path_target_bytes) {
     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -1130,6 +1132,15 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
         if (st != NM_EMIT_OK) return st;
+        for (uint32_t k = 1; i == 2u && !ubwc && k < path_targets; ++k) {
+            const uint64_t va = pixel_va + k * path_target_bytes;
+            const uint32_t next[4] = {dst_regs[0], static_cast<uint32_t>(va & 0xFFFFFFFFu),
+                                      static_cast<uint32_t>(va >> 32), dst_regs[3]};
+            st = writer.emit_pkt4(dst_info.reg, next, 4);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
     bool emitted_ds_clear = false;
     // Depth24Stencil8: one packed plane, so a stencil-only CLEAR folds into this same A2D

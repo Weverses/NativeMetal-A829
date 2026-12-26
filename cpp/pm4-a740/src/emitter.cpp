@@ -7,6 +7,7 @@
 #include "pm4_a740/ubwc_a740.h"
 #if NM_PM4_GEN8
 #include "pm4_a8xx/descriptors_a8xx.h"  // A8XX instance only: A8XX_TEX_MEMOBJ descriptors (M3b)
+#include "pm4_a8xx/path_schedule.hpp"
 #include "pm4_a8xx/pm4_a8xx_cabi.h"     // A8XX instance only: NmPm4A840FbFetchDrainStats (iceland FBF 0038)
 #endif
 
@@ -238,6 +239,20 @@ std::atomic<uint64_t> g_pm4_a840_fbd_draws{0};
 std::atomic<uint64_t> g_pm4_a840_fbd_fetch_draws{0};
 std::atomic<uint64_t> g_pm4_a840_fbd_passes{0};
 std::atomic<uint64_t> g_a829_mixed_passes{0};
+// The path passes by outcome (NmPm4PathOrderStats). NM_PATH_ORDER=0 keeps the recorded order, to compare.
+std::atomic<uint64_t> g_path_order[6]{}, g_path_refused[PathSchedule::Reasons]{};
+std::atomic<uint32_t> g_path_opcode{0};
+uint32_t path_switch(const char *name, uint32_t normal) {
+    const char *e = std::getenv(name);
+    return e && e[0] >= '0' && e[0] <= '9' && e[1] == '\0' ? static_cast<uint32_t>(e[0] - '0') : normal;
+}
+bool path_order_enabled() {
+    static const bool on = []() {
+        const char *e = std::getenv("NM_PATH_ORDER");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
 #endif
 
 // UniXNU/NativeMetal#92: which colour attachments a render pass binds (bit i = colors[i] has a
@@ -1135,6 +1150,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool pipe_feeds_back = false;
         bool scope_fetch = false;
         bool fetch_ordered = false;
+        bool path_scheduled = false;
+        bool path_unordered = false;    // PathSchedule::Step::unordered of the draw to come
+        bool path_drain = false;
         uint64_t oq_vis_buf_va = 0ULL;
         uint64_t oq_vis_buf_size = 0ULL;
         uint64_t oq_scratch_va = 0ULL;
@@ -1187,6 +1205,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     auto fbd_wanted = [&](const PassInnerState &ps, bool record_only) -> bool {
 #if NM_PM4_GEN8
         if (record_only || !ps.fbd_sysmem || fbd_mode == 0u) return false;
+        if (ps.path_scheduled) return ps.path_drain;
         return fbd_mode == 2u ? ps.fbd_pass_any : ps.pipe_reads_fb;
 #else
         (void)ps;
@@ -1195,8 +1214,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 #endif
     };
     constexpr uint32_t order_transition_dw = 2u;   // GRAS_SC_CNTL
+    const auto takes_turns = [](const PassInnerState &ps) { return ps.pipe_feeds_back && !ps.path_unordered; };
     auto fbd_draw_dwords = [&](const PassInnerState &ps, bool record_only) -> uint32_t {
-        const bool toggle = !record_only && ps.scope_fetch && ps.fetch_ordered != ps.pipe_feeds_back;
+        const bool toggle = !record_only && ps.scope_fetch && ps.fetch_ordered != takes_turns(ps);
         return (fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u) +
                (toggle ? order_transition_dw : 0u);
     };
@@ -1210,13 +1230,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             if (rc != NM_EMIT_OK) return rc;
         }
         // As in Turnip's dynamic prim mode, order the draws that need it, not every primitive of a pass that contains
-        // one. The drain above has finished the writes of earlier draws, so only a draw that writes what it reads
+        // one. The latest drain has finished all writes that this draw fetches, so only a draw that writes what it reads
         // needs the mode, for its own overlaps. Leaving the mode takes no wait: a later draw may write what this one
         // reads, but the RB takes the fragments of a pixel in primitive order, after the earlier one's shader is done.
-        if (ps.scope_fetch && ps.fetch_ordered != ps.pipe_feeds_back) {
-            const auto rc = w.emit_reg32(sysmem_raster_control(w.is_a8xx_gen2(), ps.pipe_feeds_back));
+        if (ps.scope_fetch && ps.fetch_ordered != takes_turns(ps)) {
+            const auto rc = w.emit_reg32(sysmem_raster_control(w.is_a8xx_gen2(), takes_turns(ps)));
             if (rc != NM_EMIT_OK) return rc;
-            ps.fetch_ordered = ps.pipe_feeds_back;
+            ps.fetch_ordered = takes_turns(ps);
         }
         return NM_EMIT_OK;
 #else
@@ -5058,6 +5078,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     bool sys_fb_raster_order = raster_order_feedback;
                     bool scope_fetch = false;
                     bool sys_has_any_barrier = false;
+#if NM_PM4_GEN8
+                    static thread_local PathSchedule paths;
+                    uint32_t scheduled_end = 0, path_targets = 1;
+                    uint64_t path_target_bytes = 0;
+#endif
                     {
                         uint32_t sys_end = hdr.command_count;
                         for (uint32_t j = ci + 1u; j < hdr.command_count; ++j) {
@@ -5115,6 +5140,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                 }
                                 scope_fetch = plain_draw && fetch_draw;
+                                if (scope_fetch && limits.skip_reloc_tables && !oq_vis_va && (sys_fb_mask & 4u) &&
+                                    path_order_enabled()) {
+                                    const auto &cov = rp.colors[2];
+                                    NmA740Tiled63Layout one{};
+                                    if (rp.color_count == 3u && cov.layout == NM_LAYOUT_TILED_6_3 &&
+                                        nm_a740_compute_tiled63_layout(cov.width, cov.height, cov.pixel_format, 1u, 1u, &one) ==
+                                            NM_EMIT_OK &&
+                                        one.pixel_pitch == cov.stride_bytes && (one.total_bo_bytes & 0xFFFu) == 0u) {
+                                        path_target_bytes = one.total_bo_bytes;
+                                        path_targets = static_cast<uint32_t>(std::clamp<uint64_t>(
+                                            cov.size_bytes / path_target_bytes, 1u, PathSchedule::kMaxCopies));
+                                    }
+                                    const bool ordered = paths.build(commands, batch_bytes + hdr.payload_offset, ci, sys_end,
+                                                                     rp, path_targets, bound_pipeline);
+                                    path_targets = ordered ? paths.stats.copies : 1u;
+                                    if (ordered) {
+                                        scheduled_end = sys_end;
+                                        const auto &s = paths.stats;
+                                        const uint64_t add[6] = {1u, s.copies > 1u, s.fetches, s.waits, s.binds_before, s.binds};
+                                        for (int k = 0; k < 6; ++k) g_path_order[k].fetch_add(add[k], std::memory_order_relaxed);
+                                    } else {
+                                        g_path_refused[paths.reason].fetch_add(1u, std::memory_order_relaxed);
+                                        if (paths.refused_opcode) g_path_opcode.store(paths.refused_opcode, std::memory_order_relaxed);
+                                    }
+                                }
                             }
 #endif
                             // A barrier-only FBF pass (a fragment->fragment render-target barrier with no
@@ -5134,12 +5184,40 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                                 }
                                 sys_fb_raster_order = true;
+#if NM_PM4_GEN8
+                                // The same descriptors once more for every further coverage target
+                                for (uint32_t k = 1; k < path_targets; ++k) {
+                                    NmRenderPassBeginPayload other = rp;
+                                    other.colors[2].va += k * path_target_bytes;
+                                    std::vector<uint32_t> words;
+                                    uint32_t n = 0u;
+                                    if (!pack_fb_fetch_descriptors(other, nullptr, sys_eff_mask, words, n) || n != sys_fb_tex_count) {
+                                        g_pm4_last_tag = "sys_fb_pack_path";
+                                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                                    }
+                                    sys_fb_desc_words.insert(sys_fb_desc_words.end(), words.begin(), words.end());
+                                }
+#endif
                             }
                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
                             PassTokenList unseen_bos;
                             uint32_t pass_relocs = 0u;
+#if NM_PM4_GEN8
+                            if (scheduled_end) {
+                                // Budget the replayed state, not just the deltas in the source stream.
+                                for (const auto &step : paths.steps) {
+                                    est_dw += estimate_inner_cmd_dwords(step.ci);
+                                    if (step.drain) est_dw += IbWriter::kA840FbFeedbackDrainDwords;
+                                    if (step.reset) est_dw += 48u;
+                                    if (path_targets > 1u) est_dw += 8u;
+                                    const auto op = commands[step.ci].opcode;
+                                    if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES)
+                                        est_dw += order_transition_dw;
+                                }
+                            } else
+#endif
                             if (limits.skip_reloc_tables) {
                                 for (uint32_t j = ci + 1u; j < sys_end; ++j) {
                                     est_dw += estimate_inner_cmd_dwords(j);
@@ -5181,7 +5259,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // iceland FBF (0038): room for the framebuffer-fetch drain before every draw of any gen8
                             // sysmem pass that may get one (mode 1 drains only after a reading bind; counted for all).
                             // Applies to both A840 and A830 whenever a pass executes in SYSMEM.
-                            if (fbd_mode != 0u && sys_fb_raster_order) {
+                            if (!scheduled_end && fbd_mode != 0u && sys_fb_raster_order) {
                                 for (uint32_t j = ci + 1u; j < sys_end; ++j) {
                                     const uint16_t dop = commands[j].opcode;
                                     if (dop == NM_CMD_DRAW_PRIMITIVES ||
@@ -5212,7 +5290,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         (!cur_pass_oq.slots.empty() && !limits.skip_reloc_tables &&
                          limits.oq_scratch_token.id != 0u &&
                          !writer.has_bo_ref(limits.oq_scratch_token)) ? 1u : 0u;
-                    st = writer.ensure_budget(1820u + clear_prepass_dwords + oq_init_dw,
+#if NM_PM4_GEN8
+                    const uint32_t path_clear_dw = 8u * (path_targets - 1u);
+#else
+                    const uint32_t path_clear_dw = 0u;
+#endif
+                    st = writer.ensure_budget(1820u + clear_prepass_dwords + oq_init_dw + path_clear_dw,
                                               count_new_bos_for(writer, ci) + oq_extra_bo, n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS,
                                               static_cast<uint32_t>(sys_fb_desc_words.size()));
@@ -5303,7 +5386,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (reuse && trace_r5) std::fprintf(stderr, "[A830-R5] reuse_mrt=7\n");
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask,
                                                            sys_fb_raster_order && !scope_fetch, sep_stencil_ptr,
-                                                           sys_clear_render_area, reuse);
+                                                           sys_clear_render_area, reuse
+#if NM_PM4_GEN8
+                                                           , path_targets, path_target_bytes
+#endif
+                                                           );
                     if (st != NM_EMIT_OK) return st;
                     if (!cur_pass_oq.slots.empty()) {
                         st = emit_oq_init(writer, limits.oq_scratch_va,
@@ -5458,6 +5545,69 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cur_pass_state.scope_fetch = scope_fetch;
                     if (scope_fetch) ++batch_mixed_passes;
                     if (sys_fb_raster_order) batch_a840_fbd_passes += 1ULL;
+                    if (scheduled_end) {
+                        auto &ps = cur_pass_state;
+                        ps.path_scheduled = true;
+                        static const bool all_ordered = path_switch("NM_PATH_UNORDERED", 1u) == 0u;
+                        const uint32_t fetch_off = ps.fb_tex_desc_off;
+                        const uint32_t fetch_words = static_cast<uint32_t>(sys_fb_desc_words.size()) / path_targets;
+                        uint32_t drawn_to = 0u, read_from = 0u;     // the coverage targets the registers name
+                        for (const auto &step : paths.steps) {
+                            const auto op = commands[step.ci].opcode;
+                            const bool draws = op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES;
+                            if (step.reset != 0u) {
+                                st = writer.ensure_budget(48u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                                if (st != NM_EMIT_OK) return st;
+                                const uint32_t what =
+                                    ((step.reset & PathSchedule::ResetViewport) != 0u ? NM_DYN_RESET_VIEWPORT : 0u) |
+                                    ((step.reset & PathSchedule::ResetBlendColor) != 0u ? NM_DYN_RESET_BLEND_COLOR : 0u);
+                                if (what != 0u) {
+                                    st = emit_metal_default_dynamic_state(writer, ps.rt_w, ps.rt_h, what);
+                                    if (st != NM_EMIT_OK) return st;
+                                    if ((what & NM_DYN_RESET_VIEWPORT) != 0u) ps.last_vp_valid = false;
+                                    if ((what & NM_DYN_RESET_BLEND_COLOR) != 0u) ps.last_blend_valid = false;
+                                }
+                                if ((step.reset & PathSchedule::BindAgain) != 0u) {
+                                    ps.last_pipe_valid = false;
+                                    ps.last_sds_va = 0ULL;
+                                    ps.last_sds_dwords = 0u;
+                                }
+                            }
+                            if (path_targets > 1u && step.copy != PathSchedule::kAnyCopy) {
+                                ps.fb_tex_desc_off = fetch_off + step.copy * fetch_words;
+                                if (draws && step.copy != drawn_to) {
+                                    st = writer.ensure_budget(4u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                                    if (st != NM_EMIT_OK) return st;
+                                    const auto base = pack_A6XX_RB_MRT_BASE(
+                                        2, {.qword = rp.colors[2].va + step.copy * path_target_bytes});
+                                    const uint32_t at[2] = {static_cast<uint32_t>(base.value & 0xFFFFFFFFu),
+                                                            static_cast<uint32_t>((base.value >> 32) & 0xFFFFFFFFu)};
+                                    st = writer.emit_pkt4(base.reg, at, 2);
+                                    if (st != NM_EMIT_OK) return st;
+                                    drawn_to = step.copy;
+                                }
+                                if (draws && ps.pipe_reads_fb && step.copy != read_from) {
+                                    st = writer.ensure_budget(12u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                                    if (st != NM_EMIT_OK) return st;
+                                    st = writer.emit_fs_tex_indirect_load(ps.fb_tex_desc_off, ps.fb_tex_count);
+                                    if (st != NM_EMIT_OK) return st;
+                                    read_from = step.copy;
+                                }
+                            }
+                            ps.path_drain = step.drain;
+                            ps.path_unordered = step.unordered && !all_ordered;
+                            const uint32_t before = writer.total_words();
+                            st = emit_render_pass_inner_cmd(writer, step.ci, false, ps);
+                            if (st != NM_EMIT_OK) return st;
+                            // A bind of a reading pipeline has loaded the descriptors of the target in ps.fb_tex_desc_off.
+                            if (op == NM_CMD_BIND_RENDER_PIPELINE && ps.pipe_reads_fb && writer.total_words() != before &&
+                                path_targets > 1u) {
+                                read_from = (ps.fb_tex_desc_off - fetch_off) / fetch_words;
+                            }
+                        }
+                        ps.path_unordered = false;
+                        ci = scheduled_end - 1; // leave END_PASS to the outer loop
+                    }
 #endif
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                     for (uint32_t i = 0; i < rp.color_count; ++i) {
@@ -8525,6 +8675,18 @@ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats) 
     out_stats->drained_draws = nm::pm4::g_pm4_a840_fbd_draws.load(std::memory_order_relaxed);
     out_stats->fetch_draws = nm::pm4::g_pm4_a840_fbd_fetch_draws.load(std::memory_order_relaxed);
     out_stats->passes = nm::pm4::g_pm4_a840_fbd_passes.load(std::memory_order_relaxed);
+}
+
+void nm_pm4_a8xx_get_path_order(NmPm4PathOrderStats *out_stats) {
+    if (!out_stats) return;
+    uint64_t *const to[6] = {&out_stats->ordered, &out_stats->copied, &out_stats->fetches, &out_stats->waits,
+                             &out_stats->binds_before, &out_stats->binds};
+    for (int k = 0; k < 6; ++k) *to[k] = nm::pm4::g_path_order[k].load(std::memory_order_relaxed);
+    static_assert(std::size(nm::pm4::g_path_refused) == std::size(NmPm4PathOrderStats{}.refused));
+    for (size_t k = 0; k < std::size(out_stats->refused); ++k)
+        out_stats->refused[k] = nm::pm4::g_path_refused[k].load(std::memory_order_relaxed);
+    out_stats->last_opcode = nm::pm4::g_path_opcode.load(std::memory_order_relaxed);
+    out_stats->enabled = nm::pm4::path_order_enabled() ? 1u : 0u;
 }
 
 void nm_pm4_a8xx_get_a840_sysmem_first(NmPm4A840SysmemFirstStats *out_stats) {

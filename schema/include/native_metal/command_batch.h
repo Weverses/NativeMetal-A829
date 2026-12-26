@@ -362,6 +362,14 @@ typedef struct NmRenderPassBeginPayload {
     NmRenderPassAttachmentDesc depth_stencil;
 } NmRenderPassBeginPayload;
 
+/* fs_flags: QuartzCore's colour-only path programs. For PATH_RECT the direct
+ * draw carries an exclusive pixel box (x0,y0,x1,y1, low lane first, u16) in
+ * inline_args[3]. Zero means unknown, never an empty draw. */
+#define NM_FS_PATH_DRAW (UINT32_C(1) << 16)
+#define NM_FS_PATH_RECT (UINT32_C(1) << 17)
+/* In the box: its rectangles overlap each other (or nobody looked). */
+#define NM_PATH_RECT_OVERLAPS (UINT64_C(1) << 63)
+
 typedef struct NmRenderPipelinePayload {
     uint64_t vs_va;
     uint32_t vs_constlen_vec4s;

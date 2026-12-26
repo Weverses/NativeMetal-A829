@@ -457,7 +457,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                                                bool raster_order_feedback = false,
                                                const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
                                                bool clear_render_area = false,
-                                               bool reuse_inactive_mrt = false);
+                                               bool reuse_inactive_mrt = false,
+                                               uint32_t path_targets = 1u,      // of target 2, one behind the other
+                                               uint64_t path_target_bytes = 0u);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer, bool a830_ordered = false);
 NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
