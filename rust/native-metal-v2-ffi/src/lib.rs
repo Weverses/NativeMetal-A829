@@ -588,6 +588,9 @@ struct DeviceInner {
     cache: CacheOwnershipTracker,
     next_view_seq: u64,
     last_submitted_fence: u64,
+    /// Last fence submitted before the most recent address-space loss. A
+    /// later successful status poll or fence drain cannot validate its output.
+    reset_through_fence: u64,
     last_completed_fence: u64,
     /// Empty-batch elision takes (iceland 0105 / upstream b4b92e9): empty commits
     /// that reused `last_submitted_fence` instead of issuing a SUBMIT ioctl.
@@ -1045,6 +1048,7 @@ impl DeviceInner {
     fn sync_registry_generation(&mut self) {
         let bg = self.backend.address_space_generation();
         if bg > self.registry.address_space_generation() {
+            self.reset_through_fence = self.last_submitted_fence;
             self.retired_fence.store(0, Ordering::Release);
             let retired = self.lifecycle.on_device_reset(&mut self.registry, bg);
             self.finish_retired_tokens(retired);
@@ -1386,6 +1390,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             cache: CacheOwnershipTracker::default(),
             next_view_seq: 1,
             last_submitted_fence: 0,
+            reset_through_fence: 0,
             last_completed_fence: 0,
             elided_empty: 0,
             start_time: std::time::Instant::now(),
@@ -8530,6 +8535,119 @@ fn empty_batch_elide_disabled() -> bool {
     }
 }
 
+impl DeviceInner {
+    // poll_status reports a fault only once. Another queue may already have
+    // observed it and even submitted a new fence in the new generation.
+    fn check_fence_generation(&mut self, fence: u64) -> i32 {
+        if fence == 0 || fence > self.last_submitted_fence {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        self.sync_registry_generation();
+        if fence <= self.reset_through_fence {
+            return NM_V2_ERR_FAULT;
+        }
+        NM_V2_OK
+    }
+
+    // Cached retirement skips the backend wait. Check both previously
+    // observed resets and faults that arrived after another queue retired it.
+    fn check_live_fence(&mut self, fence: u64) -> i32 {
+        let status = self.check_fence_generation(fence);
+        if status != NM_V2_OK {
+            return status;
+        }
+        if let Err(e) = self.backend.poll_status() {
+            self.last_error = format!("fence {fence} status poll failed: {e:?}");
+            self.sync_registry_generation();
+            return match e {
+                backend_xnu_adreno::XnuAdrenoError::GpuFault { .. }
+                | backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. } => NM_V2_ERR_FAULT,
+                _ => NM_V2_ERR_BACKEND,
+            };
+        }
+        NM_V2_OK
+    }
+
+    // Only Ok(None) permits a normal submit. Never consume a fault and fall
+    // through to another poll, which would see a healthy, reset context.
+    fn try_elide_empty(&mut self, plan: &CommandPlan, seed_count: usize) -> Result<Option<u64>, i32> {
+        if empty_batch_elide_disabled()
+            || !plan.is_empty()
+            || seed_count != 0
+            || self.last_submitted_fence <= self.reset_through_fence
+        {
+            return Ok(None);
+        }
+        let status = self.check_live_fence(self.last_submitted_fence);
+        if status != NM_V2_OK {
+            return Err(status);
+        }
+        self.elided_empty = self.elided_empty.saturating_add(1);
+        Ok(Some(self.last_submitted_fence))
+    }
+}
+
+/// A successful wait can drain leases from an older generation. Check the
+/// segment again before publishing its shadow if a reset raced the wait.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_check_shadow_fence(dev: *mut NmV2Device, fence: u64) -> i32 {
+    guard_ffi(|| {
+        let Some(d) = (unsafe { dev.as_ref() }) else {
+            return NM_V2_ERR_INVALID_ARG;
+        };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.check_live_fence(fence)
+    })
+}
+
+/// Only NM_V2_ERR_UNSUPPORTED calls for submitting the original plan in order.
+/// All other errors must fail the segment before writeback or event delivery.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_try_elide_empty(
+    dev: *mut NmV2Device,
+    batch: *mut NmV2CommandBatch,
+    seed_count: u32,
+    segment_fence: u64,
+    out_fence_value: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || batch.is_null() || out_fence_value.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe { *out_fence_value = 0 };
+        let d = unsafe { &*dev };
+        let b = unsafe { &*batch };
+        if b.owner_device_id != d.device_id {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        d.drain_pending_destroys(&mut g);
+        d.drain_pending_cpu_writes(&mut g);
+        let Ok(plan) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        if segment_fence == 0 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
+        let status = g.check_fence_generation(segment_fence);
+        if status != NM_V2_OK {
+            return status;
+        }
+        let fence = match g.try_elide_empty(&plan, seed_count as usize) {
+            Ok(Some(fence)) => fence,
+            Ok(None) => return NM_V2_ERR_UNSUPPORTED,
+            Err(rc) => return rc,
+        };
+        g.last_error.clear();
+        unsafe { *out_fence_value = fence };
+        NM_V2_OK
+    })
+}
+
 fn force_iosurface_seeds() -> bool {
     #[cfg(test)]
     return empty_batch_elide_disabled_from(
@@ -8632,19 +8750,13 @@ fn batch_commit_impl(
             // a batch with zero ops, zero leases, no open pass, and no import seeds has no
             // GPU work. When a real fence was already issued and the device is healthy, reuse
             // `last_submitted_fence` without a SUBMIT ioctl while preserving FIFO completion order.
-            if !empty_batch_elide_disabled()
-                && taken_plan.is_empty()
-                && import_seeds.is_empty()
-                && g.last_submitted_fence > 0
-                && g.backend.poll_status().is_ok()
-            {
-                let reused_fence = g.last_submitted_fence;
-                g.elided_empty = g.elided_empty.saturating_add(1);
+            if let Some(elision) = g.try_elide_empty(&taken_plan, import_seeds.len()).transpose() {
                 d.checkin_plan(taken_plan);
                 d.checkin_wire_buf(wire_buf_pre);
                 d.checkin_prepared_vecs(prepared_vecs);
-                unsafe {
-                    *out_fence_value = reused_fence;
+                match elision {
+                    Ok(fence) => unsafe { *out_fence_value = fence },
+                    Err(rc) => return rc,
                 }
                 return NM_V2_OK;
             }
@@ -9778,16 +9890,18 @@ pub extern "C" fn nm_v2_wait_fence(
         }
         let d = unsafe { &*dev };
 
+        // A different queue may already have retired this fence. Host mocks
+        // share this fast path, which intentionally does not poll GPU status.
+        if d.retired_fence.load(Ordering::Acquire) >= fence_value {
+            return NM_V2_OK;
+        }
+
         // On macOS Tunnel mode, avoid acquiring `d.inner.lock()` BEFORE kernel wait:
-        // 1) 0-lock fast return if `retired_fence >= fence_value` (already retired by an earlier CB).
-        // 2) Lock-free RO status-page peek to skip kernel `WAIT_FENCE` when HW already retired it,
+        // 1) Lock-free RO status-page peek to skip kernel `WAIT_FENCE` when HW already retired it,
         //    or immediately sleep in `wait_fence_tunnel_raw` without blocking `submit`/`alloc` threads.
-        // 3) Single post-wait `d.inner.lock()` that batch-retires all completed fences up to latest HW retired.
+        // 2) Single post-wait `d.inner.lock()` that batch-retires all completed fences up to latest HW retired.
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         {
-            if d.retired_fence.load(Ordering::Acquire) >= fence_value {
-                return NM_V2_OK;
-            }
             if let Some((connect, selector)) = d.wait_fence_handle {
                 let trace = r3_start();
                 let mut hw_already_retired = false;
@@ -10121,7 +10235,6 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         74 => PixelFormat::Rgba8Sint as u16,            // MTLPixelFormatRGBA8Sint
         80 => PixelFormat::Bgra8Unorm as u16,           // MTLPixelFormatBGRA8Unorm
         81 => PixelFormat::Bgra8UnormSrgb as u16,       // MTLPixelFormatBGRA8Unorm_sRGB
-        550 | 551 => PixelFormat::Rgba16Float as u16, // private RGB10A8_2P_XR10 owned target; preserve XR and A8 range
         90 => PixelFormat::Rgb10A2Unorm as u16,         // MTLPixelFormatRGB10A2Unorm
         91 => PixelFormat::Rgb10A2Uint as u16,          // MTLPixelFormatRGB10A2Uint
         92 => PixelFormat::Rg11B10Float as u16,         // MTLPixelFormatRG11B10Float
@@ -10224,9 +10337,11 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
+        // RGB10A8_2P_XR10 (550/551) and BGRA10_XR{,_sRGB} (552/553) use linear
+        // RGBA16Float on the GPU. The Metal front end converts the external bytes.
+        550..=553 => PixelFormat::Rgba16Float as u16,
         554 => PixelFormat::Bgr10XrUnorm as u16,       // MTLPixelFormatBGR10_XR
         555 => PixelFormat::Bgr10XrSrgb as u16,        // MTLPixelFormatBGR10_XR_sRGB
-        // 552/553 (BGRA10_XR{,_sRGB}): no Turnip fd6 format (64-bit 10-bit), intentionally unmapped.
         _ => PixelFormat::None as u16,
     }
 }
@@ -10234,6 +10349,68 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_terminal_tail_elision_preserves_pending_submissions() {
+        let mut dev = core::ptr::null_mut();
+        let mut tail = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert_eq!(nm_v2_batch_create(dev, &mut tail), NM_V2_OK);
+        let mut fence = 0;
+        // A cold device needs a real submit even for an empty plan.
+        assert_eq!(nm_v2_batch_try_elide_empty(dev, tail, 0, 0, &mut fence), NM_V2_ERR_UNSUPPORTED);
+        assert_eq!(nm_v2_batch_commit(dev, tail, &mut fence), NM_V2_OK);
+        let first = fence;
+        assert_ne!(first, 0);
+        assert_eq!(nm_v2_batch_try_elide_empty(dev, tail, 1, first, &mut fence), NM_V2_ERR_UNSUPPORTED);
+        assert_eq!(fence, 0);
+        assert_eq!(nm_v2_batch_barrier(tail, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_try_elide_empty(dev, tail, 0, first, &mut fence), NM_V2_ERR_UNSUPPORTED);
+        assert_eq!(nm_v2_batch_commit(dev, tail, &mut fence), NM_V2_OK);
+        assert!(fence > first);
+        if !empty_batch_elide_disabled() {
+            let mut reused = 0;
+            assert_eq!(nm_v2_batch_try_elide_empty(dev, tail, 0, fence, &mut reused), NM_V2_OK);
+            assert_eq!(reused, fence);
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(tail);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_empty_commit_propagates_fault_and_rejects_reset_fences() {
+        let mut dev = core::ptr::null_mut();
+        let mut batch = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut old = 0;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut old), NM_V2_OK);
+        assert_eq!(nm_v2_host_mock_set_status(dev, 1, 0), NM_V2_OK);
+        let mut fence = old;
+        let mut status = NmV2DeviceStatus::default();
+        if empty_batch_elide_disabled() {
+            assert_eq!(nm_v2_device_poll_status(dev, &mut status), NM_V2_ERR_FAULT);
+        } else {
+            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_ERR_FAULT);
+            assert_eq!(fence, 0);
+        }
+        assert_eq!(nm_v2_device_poll_status(dev, &mut status), NM_V2_OK);
+        assert_eq!(status.inflight_batches, 0);
+        // Draining an old fence and issuing fresh work must never revalidate
+        // the old segment, even though the latest device fence is healthy.
+        assert_eq!(nm_v2_wait_fence(dev, old, 1_000_000), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > old);
+        assert_eq!(nm_v2_check_shadow_fence(dev, fence), NM_V2_OK);
+        assert_eq!(nm_v2_check_shadow_fence(dev, old), NM_V2_ERR_FAULT);
+        let mut reused = fence;
+        assert_eq!(nm_v2_batch_try_elide_empty(dev, batch, 0, old, &mut reused), NM_V2_ERR_FAULT);
+        assert_eq!(reused, 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
 
     #[test]
     fn ffi_batch_write_timestamp_validates_args_and_records_a_write() {
@@ -11836,6 +12013,18 @@ mod tests {
 
         nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_maps_bgra10_xr_to_eight_byte_rgba16float_pixels() {
+        for mtl_fmt in [552, 553] {
+            let code = nm_v2_map_mtl_pixel_format(mtl_fmt);
+            assert_eq!(code, PixelFormat::Rgba16Float as u16, "MTLPixelFormat {mtl_fmt}");
+            assert_eq!(nm_v2_bytes_per_pixel(code), 8);
+            let (mut width, mut height, mut bytes) = (0, 0, 0);
+            assert_eq!(nm_v2_format_block_info(code, &mut width, &mut height, &mut bytes), 1);
+            assert_eq!((width, height, bytes), (1, 1, 8));
+        }
     }
 
     #[test]
