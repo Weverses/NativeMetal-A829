@@ -2326,6 +2326,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             if !seg.ib2_patches.is_empty() {
                 let mut cursor = ib1_byte_len;
                 let mut used_spans: Vec<(usize, usize)> = Vec::with_capacity(seg.ib2_patches.len());
+                let mut spans_end = 0usize;
                 for p in seg.ib2_patches {
                     let ib1_off = p.ib1_word_offset as usize;
                     let ib2_off = p.ib2_word_offset as usize;
@@ -2365,15 +2366,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             "malformed or out-of-bounds IB2 patch",
                         ));
                     };
-                    if used_spans
-                        .iter()
-                        .any(|&(s, e)| pkt_start < e && s < pkt_end)
+                    // The emitter writes its patches in order: one behind all others overlaps none of them.
+                    if pkt_start < spans_end
+                        && used_spans
+                            .iter()
+                            .any(|&(s, e)| pkt_start < e && s < pkt_end)
                     {
                         return Err(XnuAdrenoError::InvalidArgument(
                             "duplicate or overlapping IB1 patch destination",
                         ));
                     }
                     used_spans.push((pkt_start, pkt_end));
+                    spans_end = spans_end.max(pkt_end);
                     if !placed_ib2
                         .iter()
                         .any(|&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)

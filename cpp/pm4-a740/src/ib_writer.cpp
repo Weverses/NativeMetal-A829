@@ -1460,7 +1460,7 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
     return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 
-NmEmitStatus IbWriter::emit_a840_sysmem_fb_feedback_drain() {
+NmEmitStatus IbWriter::emit_a840_sysmem_fb_feedback_drain(bool wait_for_me) {
     // iceland FBF (0038). Method of lenzhang/UniXNU-xiaomipad8pro tooling/metal/turnip-a830/mesa/
     // 0007-turnip-darwin-sysmem-feedback-flush.patch (main f51637c9, MIT): in a sysmem pass a fragment shader that
     // reads the attachment being rendered reads it through UCHE while the earlier draws' pixels may still sit in the
@@ -1492,7 +1492,8 @@ NmEmitStatus IbWriter::emit_a840_sysmem_fb_feedback_drain() {
     if (st != NM_EMIT_OK) return st;
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
-    return emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    // Holds back the prefetch parser until the idle wait is over: for what it reads itself. A draw waits without it.
+    return wait_for_me ? emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0) : NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::ensure_a740_3d_static_init() {

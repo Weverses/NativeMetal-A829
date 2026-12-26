@@ -52,6 +52,7 @@
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
 #include "../../cpp/air-to-nir/include/air_to_nir/mip_write.hpp"
+#include "DescriptorBlock.hpp"
 #include "Tier2TextureSlots.hpp"
 #include "SurfaceTailWait.hpp"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
@@ -1149,6 +1150,17 @@ static inline BOOL nm_v2_desc_page_align_enabled(void) {
     static const BOOL sEnabled = []() {
         const char *e = getenv("NATIVE_METAL_DESC_PAGE_ALIGN");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
+    return sEnabled;
+}
+
+static_assert(NMDescBlock::kSlotBytes == NM_A740_BINDLESS_DESC_BYTES);
+static_assert(NM_A740_SLOT_BUFFER_BASE == 0u && NM_A740_SLOT_TEXTURE_BASE == 32u && NM_A740_SLOT_SAMPLER_BASE == 160u);
+static_assert(NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX <= NMDescBlock::kTableSlots);
+static inline BOOL nm_v2_desc_blocks_enabled(void) {
+    static const BOOL sEnabled = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_DESC_BLOCKS");
+        return (e && e[0] != '\0' && e[0] != '0') ? NO : YES;
     }();
     return sEnabled;
 }
@@ -8027,10 +8039,26 @@ nmv2_ios_root_unlocked:
     // IOSurfaceGetSeed() entries in the kernel; skip the `_liveIoSurfaceRoots` scan when the
     // backend reports `!needs_iosurface_seeds()`, while strictly keeping `MANAGED_NOCOPY` roots!
     const BOOL needIoSurfaceSeeds = (nm_v2_device_needs_iosurface_seeds(_dev) != 0u);
+    // A seed counts only for a root this batch uses. A page may keep thousands of others alive: with 1,800 small canvases
+    // and a thousand commits a second, reading and passing on all their seeds took half of the drawing thread's time.
+    static thread_local std::vector<uint64_t> usedRoots(256u);
+    uint32_t usedCount = nm_v2_batch_root_ids(_dev, batch, usedRoots.data(), (uint32_t)usedRoots.size());
+    if (usedCount > usedRoots.size()) {
+        usedRoots.resize((size_t)usedCount * 2u);
+        usedCount = nm_v2_batch_root_ids(_dev, batch, usedRoots.data(), (uint32_t)usedRoots.size());
+    }
+    const auto rootBit = [](uint64_t id) -> uint64_t { return 1ULL << ((id * 0x9E3779B97F4A7C15ULL) >> 58u); };
+    uint64_t usedBits = 0ULL;   // most roots fail here, without a search
+    for (uint32_t i = 0u; i < usedCount; ++i) usedBits |= rootBit(usedRoots[i]);
+    const auto isUsed = [&](uint64_t id) -> bool {
+        return (usedBits & rootBit(id)) != 0ULL &&
+               std::binary_search(usedRoots.data(), usedRoots.data() + usedCount, id);
+    };
     [_ioSurfaceRootCond lock];
     if (needIoSurfaceSeeds) {
         for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
             if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
+            if (!isUsed(r->_res.token_id)) continue;
             if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
                 continue;
             }
@@ -8059,7 +8087,7 @@ nmv2_ios_root_unlocked:
     if (!sDisableManagedNoCopyTag && _liveNoCopyRoots) {
         for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
             if (!nc || !nc->_allViewsManaged || nc->_retiringForDealloc ||
-                nc->_state != NMV2NoCopyRootStateActive || nc->_res.token_id == 0ULL) {
+                nc->_state != NMV2NoCopyRootStateActive || !isUsed(nc->_res.token_id)) {
                 continue;
             }
             NmV2ImportSeed entry{};
@@ -10347,6 +10375,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     NMV2TransientBO *_vsPvtMemBO;
     NMV2TransientBO *_fsPvtMemBO;
     NmV2RenderPipelineDesc _descTemplate;
+    uint32_t _bindSerial;                // 1, 2, ... in the order of creation; part of NmV2DrawBundle::pipe_key
     NmV2RenderPipelineMrtExt _mrtExt;
     BOOL _hasMrtExt;
     NmV2RenderPipelineLinkageExt _linkageExt;
@@ -11167,6 +11196,10 @@ struct NMV2RenderSlotTable {
     uint64_t _cbDescLocalCur;
     uint64_t _cbDescLocalEnd;
     uint32_t _cbDescLocalRefills;
+    __unsafe_unretained NMV2TransientBO *_cbDescBlockChunk;   // holds the block that tables with known slots share
+    uint64_t _cbDescBlockOffset;
+    uint32_t _cbDescBlockRefills;
+    NMDescBlock _cbDescBlock;
     std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
     NSCondition *_waitCond;
     dispatch_queue_t _resolvedCallbackQueue;
@@ -22470,6 +22503,59 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (outOffset) *outOffset = off;
     return YES;
 }
+// A bindless table whose slots are known (`used`, none at or above `span`), in the holes between this command buffer's other
+// tables. The slots are not cleared.
+static BOOL nm_v2_cb_desc_table(
+    __unsafe_unretained NMV2CommandBuffer *cb,
+    const uint64_t used[4],
+    uint32_t span,
+    __unsafe_unretained NMV2TransientBO **outChunk,
+    uint64_t *outOffset) {
+    uint32_t base = 0u;
+    __unsafe_unretained NMV2TransientBO *cached = nil;
+    os_unfair_lock_lock(&cb->_cbArenaLocalLock);
+    if (cb->_cbDescBlockChunk && cb->_cbDescBlock.place(used, span, &base)) {
+        cached = cb->_cbDescBlockChunk;
+        *outOffset = cb->_cbDescBlockOffset + (uint64_t)base * NMDescBlock::kSlotBytes;
+    }
+    const BOOL first = cb->_cbDescBlockRefills == 0u;
+    os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
+    if (cached) {
+        *outChunk = cached;
+        return YES;
+    }
+    NMV2DeviceState *st = cb->_deviceState ? cb->_deviceState : nm_v2_state(cb->_device);
+    if (!st || !st->_dev) return NO;
+    const uint32_t slots = first ? NMDescBlock::kMaxSlots / 4u : NMDescBlock::kMaxSlots;   // most command buffers are small
+    uint64_t off = 0ULL;
+    NMV2TransientBO *chunk = [st _allocSharedArenaSliceForDevice:cb->_device
+                                         isDesc:YES
+                                     sliceBytes:(size_t)slots * NMDescBlock::kSlotBytes
+                                      outOffset:&off];
+    if (!chunk || !chunk->_res.cpu_ptr) return NO;
+    BOOL placed = NO;
+    NMV2_LOCK(cb) {
+        if (cb->_descArenaChunk != chunk) {
+            cb->_descArenaChunk = chunk;
+            [cb->_retainedObjects addObject:chunk];
+            cb->_sharedArenaDirtyBos.push_back(chunk->_res);
+            nm_v2_resource_mark_cpu_written(st->_dev, chunk->_res.token_id, chunk->_res.token_generation,
+                                            chunk->_res.token_kind, chunk->_res.token_flags);
+        }
+        os_unfair_lock_lock(&cb->_cbArenaLocalLock);
+        cb->_descArenaOffset += (uint64_t)slots * NMDescBlock::kSlotBytes;
+        cb->_cbDescBlock.reset(slots);
+        cb->_cbDescBlockOffset = off;
+        cb->_cbDescBlockRefills += 1u;
+        placed = cb->_cbDescBlock.place(used, span, &base);
+        cb->_cbDescBlockChunk = (!cb->_committedFlag && !cb->_finished) ? chunk : nil;
+        os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
+    }
+    if (!placed) return NO;
+    *outChunk = chunk;
+    *outOffset = off + (uint64_t)base * NMDescBlock::kSlotBytes;
+    return YES;
+}
 - (NMV2TransientBO *)_allocDataArenaSlice:(const void *)initBytes
                                   byteLen:(size_t)byteLen
                                allocBytes:(size_t)allocBytes
@@ -22912,6 +22998,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _cbDescLocalChunk = nil;
         _cbDescLocalCur = 0ULL;
         _cbDescLocalEnd = 0ULL;
+        _cbDescBlockChunk = nil;
         os_unfair_lock_unlock(&_cbArenaLocalLock);
         _sharedArenaDirtyBos.clear();
         // Pass D1/D2 P1 + Phase 5 P0: Whenever any submitted kernel fence is NOT confirmed retired
@@ -23062,6 +23149,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _cbDescLocalChunk = nil;
         _cbDescLocalCur = 0ULL;
         _cbDescLocalEnd = 0ULL;
+        _cbDescBlockChunk = nil;
         os_unfair_lock_unlock(&_cbArenaLocalLock);
         sharedArenaDirtyBos.swap(_sharedArenaDirtyBos);
     }
@@ -31452,6 +31540,12 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
             }
         }
+        // The pipeline and what the encoder adds to it, so that the plan can recognise a pipeline it has seen.
+        const bool keyed = _pipeline->_bindSerial != 0u && _pipeline->_bindSerial < (1u << 27u) &&
+                           _cullMode < 4u && _frontFacingCw < 2u && _fillMode < 2u;
+        bnd.pipe_key = keyed ? (_pipeline->_bindSerial << 5u) | (_cullMode << 3u) | (_frontFacingCw << 2u) |
+                                   (_fillMode << 1u) | (bnd.sds_va != 0ULL ? 1u : 0u)
+                             : 0u;
         if (_pipeline->_fsPrefetch.count > 0 || _pipeline->_fsPrefetch.end_of_quad != 0) {
             bnd.flags |= NM_V2_DRAW_BUNDLE_FS_PREFETCH;
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
@@ -31634,7 +31728,30 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                  nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
             uint64_t descPoolOff = 0ULL;
             __unsafe_unretained NMV2TransientBO *descPool = nil;
-            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
+            if (!zeroInitFull && !nm_v2_desc_page_align_enabled() && nm_v2_desc_blocks_enabled()) {
+                // Everything the shader can read and everything written below.
+                uint64_t used[4] = {reflSlotMask[0], reflSlotMask[1], reflSlotMask[2], reflSlotMask[3]};
+                used[0] |= (uint64_t)activeBufMask | (usesVaTable ? 1ULL << NM_A740_SLOT_BUF_VA_TABLE : 0ULL) |
+                           (activeTexMaskLo << 32u);
+                used[1] |= (activeTexMaskLo >> 32u) | (activeTexMaskHi << 32u);
+                used[2] |= (activeTexMaskHi >> 32u) | ((uint64_t)activeSampMask << 32u);
+                for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
+                    const uint32_t isSlot = inlineSamps[i].slot;
+                    if (isSlot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
+                        isSlot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
+                        used[isSlot >> 6u] |= 1ULL << (isSlot & 63u);
+                    }
+                }
+                const uint32_t span = (uint32_t)(poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES);
+                if (span < NMDescBlock::kTableSlots) {   // the slice below never covers a slot reflection names past its end
+                    used[span >> 6u] &= (1ULL << (span & 63u)) - 1ULL;
+                    for (uint32_t w = (span >> 6u) + 1u; w < 4u; ++w) used[w] = 0ULL;
+                }
+                (void)nm_v2_cb_desc_table(_cmdBuf, used, span, &descPool, &descPoolOff);
+            }
+            if (!descPool) {
+                (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
+            }
             if (!descPool || !descPool->_res.cpu_ptr) {
                 [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
                 return NO;
@@ -34171,16 +34288,21 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 // from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
 // Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
 - (BOOL)supportsMemorylessRenderTargets {
-    // Keep NO by default (opt-in: NM_A830_MEMORYLESS_RT=1): returning YES causes SkyLight
-    // StartComposite to allocate 50 MiB RGBA16F MRT1 targets and causes QuartzCore to wrap all
-    // 2D Canvas / SVG layers in 4x MSAA (regressing Canvas Lines 4x and Suits 8.6x on Gen8).
-    // Explicit MTLStorageModeMemoryless textures remain fully supported when requested directly.
-    if (nm_v2_device_is_gen8(self)) {
-        static const BOOL sEnableMemless = []() {
+    // SkyLight answers YES with 50 MiB of extra targets for each composite, so WindowServer always gets NO.
+    // QuartzCore's 2D drawing (CA::CG) asks this before it fills paths on the GPU: with YES it adds their coverage
+    // into a memoryless target and reads it back in the shader; with NO it rasterises every path on the CPU, which is
+    // most of the time a page with many shapes takes. On the A829 the emitter orders just the reading draws of such a
+    // pass, so WebKit's GPU process, where that drawing happens, gets YES. NM_A830_MEMORYLESS_RT=1 / 0 decides for
+    // any other gen8 process; explicit MTLStorageModeMemoryless textures work either way.
+    if (nm_v2_device_is_gen8(self) && !nm_v2_is_window_server_proc()) {
+        static const BOOL sEnabled = [](id device) -> BOOL {
             const char *e = getenv("NM_A830_MEMORYLESS_RT");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-        }();
-        return sEnableMemless;
+            if (e && e[0] != '\0') return e[0] != '0';
+            const char *prog = getprogname();
+            return nm_v2_device_chip_id(device) == NM_ADRENO829_CHIP_ID && prog &&
+                   strncmp(prog, "com.apple.WebKit.GPU", 20) == 0;
+        }(self);
+        return sEnabled;
     }
     return NO;
 }
@@ -40099,6 +40221,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_vsPvtMemBO = vsPvtBO;
     pso->_fsPvtMemBO = fsPvtBO;
     pso->_descTemplate = tpl;
+    static std::atomic<uint32_t> sBindSerial{0u};
+    pso->_bindSerial = sBindSerial.fetch_add(1u, std::memory_order_relaxed) + 1u;
     pso->_mrtExt = mrtExt;
     // #237.2: ALWAYS pass mrtExt (including mrt_count == 0 for depth-only PSOs) so pm4-a740
     // explicitly zeroes all 8 MRTs and never leaks stale MRT0..7 state across PSO switches!

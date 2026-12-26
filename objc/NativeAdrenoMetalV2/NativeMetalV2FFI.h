@@ -842,7 +842,7 @@ typedef struct NmV2DrawBundle {
     uint16_t fs_pvt_flags;
     uint64_t sds_va;
     uint32_t sds_dwords;
-    uint32_t _pad_sds;
+    uint32_t pipe_key; /* stands for all pipeline fields of the bundle within one batch; 0: no key */
     uint64_t sds_bo_id;
     uint32_t sds_bo_gen;
     uint16_t sds_bo_kind;
@@ -1091,6 +1091,9 @@ int32_t nm_v2_batch_blit_copy_texture_to_buffer(NmV2CommandBatch *batch,
                                                 uint64_t dst_offset, uint32_t dst_bpr);
 
 uint32_t nm_v2_device_needs_iosurface_seeds(NmV2Device *dev);
+/* Token ids of the root BOs of everything the batch names, ascending, each once. Returns their number; writes them
+ * unless that is more than cap. */
+uint32_t nm_v2_batch_root_ids(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_ids, uint32_t cap);
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value);
 int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
                                       const NmV2ImportSeed *import_seeds,

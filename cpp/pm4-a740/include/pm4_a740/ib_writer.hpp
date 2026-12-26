@@ -263,6 +263,14 @@ public:
     NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count);
     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
+    /// Words a caller emitted before through this writer and wants again: no barrier or cache state changes.
+    NmEmitStatus append_state_words(const uint32_t *words, uint32_t count) {
+        const NmEmitStatus st = claim_ib1_words(count);
+        if (st == NM_EMIT_OK) append_claimed_words(words, count);
+        return st;
+    }
+    [[nodiscard]] size_t total_words() const { return batch_.words.size(); }
+    [[nodiscard]] const uint32_t *words_at(size_t at) const { return batch_.words.data() + at; }
     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
 
     // Per-domain dirty cache tracking (Mesa Turnip tu_cache_state model) for fast-sync barrier slimming.
@@ -319,7 +327,7 @@ public:
     // tu6_emit_flushes order): CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_INVALIDATE7 (UCHE), CCU_RESOLVE_CLEAN (blit
     // cache), CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME: kA840FbFeedbackDrainDwords dwords, never coalesced.
     static constexpr uint32_t kA840FbFeedbackDrainDwords = 11u;
-    NmEmitStatus emit_a840_sysmem_fb_feedback_drain();
+    NmEmitStatus emit_a840_sysmem_fb_feedback_drain(bool wait_for_me = true);
 
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).

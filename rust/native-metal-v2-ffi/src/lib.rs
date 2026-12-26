@@ -7278,7 +7278,8 @@ pub struct NmV2DrawBundle {
     pub fs_pvt_flags: u16,
     pub sds_va: u64,
     pub sds_dwords: u32,
-    pub _pad_sds: u32,
+    /// Stands for everything the pipeline fields of this bundle say, within one batch (0: no key).
+    pub pipe_key: u32,
     pub sds_bo_id: u64,
     pub sds_bo_gen: u32,
     pub sds_bo_kind: u16,
@@ -7873,8 +7874,17 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             };
         }
 
+        // A pipeline this batch has bound before needs no unpacking.
+        let known_pipe = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 && bnd.pipe_key != 0 {
+            match unsafe { &*batch }.plan.lock() {
+                Ok(p) => p.known_pipeline(bnd.pipe_key),
+                Err(_) => return NM_V2_ERR_FAULT,
+            }
+        } else {
+            None
+        };
         // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
-        let pipe_args = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 {
+        let pipe_args = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 && known_pipe.is_none() {
             match build_render_pipeline_args(
                 bnd.pipe_desc,
                 bnd.mrt_ext,
@@ -8082,6 +8092,11 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
         };
 
         let tx_res: Result<(), i32> = p.run_transactional(|p| {
+            if let Some(known) = known_pipe {
+                if p.rebind_pipeline(known).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            }
             if let Some((pso, ext, link, ext2_opt, ext2_bos)) = pipe_args {
                 let sds_bo = if bnd.sds_bo_id != 0 {
                     Some(token_from_raw(
@@ -8108,6 +8123,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 {
                     return Err(NM_V2_ERR_PLAN);
                 }
+                p.remember_pipeline(bnd.pipe_key);
             }
             if let Some(pf) = prefetch_pl {
                 if p.set_fs_prefetch(pf).is_err() {
@@ -8590,6 +8606,47 @@ pub extern "C" fn nm_v2_device_needs_iosurface_seeds(dev: *mut NmV2Device) -> u3
     } else {
         0
     }
+}
+
+/// The root BOs of everything `batch` names, by token id, ascending, each once. They are the only imports whose seeds its
+/// commit can use, and a process may keep thousands of others alive. Returns how many there are, and writes them unless that
+/// is more than `cap`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_root_ids(
+    dev: *mut NmV2Device,
+    batch: *mut NmV2CommandBatch,
+    out_ids: *mut u64,
+    cap: u32,
+) -> u32 {
+    if dev.is_null() || batch.is_null() || (out_ids.is_null() && cap != 0) {
+        return 0;
+    }
+    let mut count = 0u32;
+    let rc = guard_ffi(|| {
+        // One lock after the other, never both.
+        let mut ids: Vec<u64> = match unsafe { &*batch }.plan.lock() {
+            Ok(plan) => plan.named_tokens().map(|t| t.id).collect(),
+            Err(_) => return NM_V2_ERR_FAULT,
+        };
+        match unsafe { &*dev }.inner.lock() {
+            Ok(g) => {
+                for id in &mut ids {
+                    if let Some(root) = g.view_to_root.get(id) {
+                        *id = root.id;
+                    }
+                }
+            }
+            Err(_) => return NM_V2_ERR_FAULT,
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        count = ids.len() as u32;
+        if count != 0 && count <= cap {
+            unsafe { core::ptr::copy_nonoverlapping(ids.as_ptr(), out_ids, ids.len()) };
+        }
+        NM_V2_OK
+    });
+    if rc == NM_V2_OK { count } else { 0 }
 }
 
 fn batch_commit_impl(
@@ -14981,6 +15038,49 @@ mod tests {
     }
 
     #[test]
+    fn batch_root_ids_names_each_used_root_once() {
+        let backend = XnuAdrenoBackend::new(backend_xnu_adreno::transport::MockXnuTransport::default(), 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+        let mut bufs = [NmV2ResourceInfo::default(); 3];
+        for b in &mut bufs {
+            assert_eq!(
+                nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 8192, 4096, 0, 8192, 1, 8192, 0, b),
+                NM_V2_OK
+            );
+        }
+        // A view of the third buffer, which itself is not named.
+        let mut view = NmV2ResourceInfo::default();
+        let c = &bufs[2];
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev, c.token_id, c.token_generation, c.token_kind, c.token_flags, ResourceKind::Buffer as u16, 4096, 4096,
+                0, 4096, 1, 4096, &mut view,
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(view.token_id, c.token_id);
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(nm_v2_batch_root_ids(dev, batch, core::ptr::null_mut(), 0), 0);
+        for r in [&bufs[0], &view, &bufs[0]] {
+            assert_eq!(
+                nm_v2_batch_use_resource(batch, r.token_id, r.token_generation, r.token_kind, r.token_flags, 0),
+                NM_V2_OK
+            );
+        }
+        let mut want = [bufs[0].token_id, c.token_id];
+        want.sort_unstable();
+        let mut ids = [0u64; 4];
+        assert_eq!(nm_v2_batch_root_ids(dev, batch, ids.as_mut_ptr(), 1), 2);
+        assert_eq!(ids, [0; 4], "a buffer that is too short is left alone");
+        assert_eq!(nm_v2_batch_root_ids(dev, batch, ids.as_mut_ptr(), 4), 2);
+        assert_eq!(ids[..2], want);
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
     fn w4b_import_seed_map_handles_duplicates_conflicts_and_many_imports() {
         let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
         mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
@@ -15570,7 +15670,7 @@ mod tests {
             fs_pvt_id: 0, fs_pvt_gen: 0, fs_pvt_kind: 0, fs_pvt_flags: 0,
             sds_va,
             sds_dwords: sds_written,
-            _pad_sds: 0,
+            pipe_key: 0,
             sds_bo_id: sds_bo.token_id,
             sds_bo_gen: sds_bo.token_generation,
             sds_bo_kind: sds_bo.token_kind,

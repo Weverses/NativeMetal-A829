@@ -218,6 +218,9 @@ struct PlanArenas {
     /// Color-attachment vectors of reset pass descriptors, reused by `begin_render_pass_from_parts`.
     spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
     render_pipelines: Vec<PlannedRenderPipeline>,
+    /// `(key, render_pipelines index)` of pipelines bound with a front-end key. CoreAnimation binds the same few
+    /// pipelines thousands of times a frame; each needs its 600 bytes of state only once a batch.
+    pipeline_keys: Vec<(u32, u32)>,
     compute_pipelines: Vec<PlannedComputePipeline>,
     dispatches: Vec<DirectDispatch>,
     viewports: Vec<(ViewportRect, ScissorRect, u32, u32)>,
@@ -282,6 +285,7 @@ impl PlanArenas {
     fn truncate_to(&mut self, m: ArenaMark) {
         self.pass_descs.truncate(m.pass_descs);
         self.render_pipelines.truncate(m.render_pipelines);
+        self.pipeline_keys.retain(|k| (k.1 as usize) < m.render_pipelines);
         self.compute_pipelines.truncate(m.compute_pipelines);
         self.dispatches.truncate(m.dispatches);
         self.viewports.truncate(m.viewports);
@@ -302,6 +306,7 @@ impl PlanArenas {
         }
         clear_and_cap(&mut self.pass_descs);
         clear_and_cap(&mut self.render_pipelines);
+        self.pipeline_keys.clear();
         clear_and_cap(&mut self.compute_pipelines);
         clear_and_cap(&mut self.dispatches);
         clear_and_cap(&mut self.viewports);
@@ -314,6 +319,113 @@ impl PlanArenas {
         clear_and_cap(&mut self.spare_ops);
         clear_and_cap(&mut self.spare_pass_ids);
     }
+}
+
+/// Remembers which `(token, stages, access)` were looked at since the last `reset`. Forgetting one is harmless: it is
+/// looked at again.
+#[derive(Debug, Default)]
+struct SeenTokens {
+    slots: Vec<(u64, u32, u32, u32, u32)>,
+    stamp: u32,
+}
+
+impl SeenTokens {
+    const SLOTS: usize = 256;
+
+    fn reset(&mut self) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.slots.len() != Self::SLOTS || self.stamp == 0 {
+            self.slots.clear();
+            self.slots.resize(Self::SLOTS, (0, 0, 0, 0, 0));
+            self.stamp = 1;
+        }
+    }
+
+    /// Whether this is the first time since `reset`.
+    #[inline]
+    fn first(&mut self, tok: NmResourceToken, stages: u32, access: u32) -> bool {
+        let slot = (tok.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        let now = (tok.id, tok.generation, stages, access, self.stamp);
+        match self.slots.get_mut(slot) {
+            Some(s) if *s == now => false,
+            Some(s) => {
+                *s = now;
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+/// Calls `f` for every resource that the pass whose ops follow `ops[0]` uses besides its own attachments, each
+/// `(token, stages, access)` once: nothing the callers ask about a resource changes before the pass begins.
+fn for_each_pass_resource<A, F>(
+    ops: &[PlannedOp],
+    arenas: &PlanArenas,
+    used: Option<&Vec<(NmResourceToken, u32)>>,
+    seen: &mut SeenTokens,
+    aliases_pass_attachment: A,
+    mut f: F,
+) where
+    A: Fn(NmResourceToken) -> bool,
+    F: FnMut(NmResourceToken, u32, u32),
+{
+    seen.reset();
+    let mut visit = |tok: NmResourceToken, stages: u32, access: u32| {
+        if seen.first(tok, stages, access) && !aliases_pass_attachment(tok) {
+            f(tok, stages, access);
+        }
+    };
+    if let Some(used) = used {
+        for &(tok, access) in used {
+            visit(tok, stage_mask::VERTEX | stage_mask::FRAGMENT, access);
+        }
+    }
+    for op in ops {
+        match op {
+            PlannedOp::EndPass { .. } | PlannedOp::BeginPass { .. } => break,
+            PlannedOp::SetVertexBuffers { bindings, .. } => {
+                for b in bindings.of(&arenas.vb_bindings) {
+                    visit(b.buffer, stage_mask::VERTEX, ACCESS_READ);
+                }
+            }
+            PlannedOp::SetGraphicsBindless { pool, referenced_resources, .. } => {
+                visit(*pool, stage_mask::VERTEX | stage_mask::FRAGMENT, ACCESS_READ);
+                for &(tok, access) in referenced_resources.of(&arenas.resource_refs) {
+                    visit(tok, stage_mask::VERTEX | stage_mask::FRAGMENT, access);
+                }
+            }
+            PlannedOp::SetShaderUbo { stage, buffer, .. } => {
+                let stages = match *stage {
+                    0 => stage_mask::VERTEX,
+                    4 => stage_mask::FRAGMENT,
+                    5 => stage_mask::COMPUTE,
+                    _ => stage_mask::ALL_COMMANDS,
+                };
+                visit(*buffer, stages, ACCESS_READ);
+            }
+            PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => {
+                visit(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+            }
+            PlannedOp::DrawPrimitivesIndirect { indirect_buffer, .. } => {
+                visit(*indirect_buffer, stage_mask::VERTEX, ACCESS_READ);
+            }
+            PlannedOp::DrawIndexedPrimitivesIndirect { index_buffer, indirect_buffer, .. } => {
+                visit(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                visit(*indirect_buffer, stage_mask::VERTEX, ACCESS_READ);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where `prepare_batch_impl` put a pipeline the first time it was bound.
+#[derive(Debug, Clone, Copy, Default)]
+struct PipelineRecord {
+    payload_offset: u32,
+    payload_bytes: u32, // 0: not yet
+    inline_args: [u64; 5],
+    relocs: (u32, u32),
 }
 
 /// One recorded encoder command. `Copy` and small: variable-length or large payloads live in the
@@ -1066,6 +1178,11 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// Everything the batch names so far, each token once: what `prepare` takes leases on.
+    pub fn named_tokens(&self) -> impl Iterator<Item = NmResourceToken> + '_ {
+        self.explicit_leases.iter().map(|(token, _)| token)
+    }
+
     /// Returns the batch-wide OQ scratch tuple if any OQ pass registered one.
     #[inline]
     pub fn oq_scratch(&self) -> Option<(NmResourceToken, u64, u32)> {
@@ -1377,6 +1494,36 @@ impl CommandPlan {
             sds_dwords,
             sds_bo,
         });
+        self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
+        Ok(())
+    }
+
+    /// The pipeline this batch bound before under `key` (0: no key).
+    #[inline]
+    pub fn known_pipeline(&self, key: u32) -> Option<u32> {
+        if key == 0 {
+            return None;
+        }
+        self.arenas.pipeline_keys.iter().rev().find(|k| k.0 == key).map(|k| k.1)
+    }
+
+    /// Give the pipeline bound last the front end's `key`. The key has to stand for everything a bind passes.
+    pub fn remember_pipeline(&mut self, key: u32) {
+        const MAX_KEYS: usize = 64;
+        if key != 0 && self.arenas.pipeline_keys.len() < MAX_KEYS && !self.arenas.render_pipelines.is_empty() {
+            self.arenas.pipeline_keys.push((key, self.arenas.render_pipelines.len() as u32 - 1));
+        }
+    }
+
+    /// Bind a pipeline again that `known_pipeline` returned. Its leases are held since the first bind.
+    #[inline]
+    pub fn rebind_pipeline(&mut self, pipeline: u32) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if pipeline as usize >= self.arenas.render_pipelines.len() {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
         Ok(())
     }
@@ -3018,6 +3165,8 @@ impl CommandPlan {
             let mut scan_uav_w = false;
             // Each entry: (token_id, backing_va_start, backing_va_end)
             let scan_targets = &mut scratch.scan_targets;
+            let seen = &mut scratch.seen_reads;
+            seen.reset();
             let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
                 registry
                     .get_live(tok)
@@ -3046,6 +3195,7 @@ impl CommandPlan {
                         scan_self_fb = false;
                         scan_uav_w = false;
                         scan_targets.clear();
+                        seen.reset();
                         if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
                             for a in &rp.color_attachments {
                                 if a.texture.id == 0 {
@@ -3118,7 +3268,7 @@ impl CommandPlan {
                             && !scan_targets.is_empty()
                             && referenced_resources
                                 .iter()
-                                .any(|&(tok, _)| matches_target(tok, &scan_targets))
+                                .any(|&(tok, _)| seen.first(tok, 0, 0) && matches_target(tok, &scan_targets))
                         {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -3136,7 +3286,7 @@ impl CommandPlan {
                     | PlannedOp::SetGraphicsConstantsIndirect { buffer, .. }
                         if scan_pid != 0 && !scan_self_fb =>
                     {
-                        if matches_target(*buffer, &scan_targets) {
+                        if seen.first(*buffer, 0, 0) && matches_target(*buffer, &scan_targets) {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
@@ -3145,14 +3295,14 @@ impl CommandPlan {
                         if bindings
                             .of(&arenas.vb_bindings)
                             .iter()
-                            .any(|b| matches_target(b.buffer, &scan_targets))
+                            .any(|b| seen.first(b.buffer, 0, 0) && matches_target(b.buffer, &scan_targets))
                         {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                     }
                     PlannedOp::DrawIndexedPrimitives { index_buffer, .. } if scan_pid != 0 && !scan_self_fb => {
-                        if matches_target(*index_buffer, &scan_targets) {
+                        if seen.first(*index_buffer, 0, 0) && matches_target(*index_buffer, &scan_targets) {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
@@ -3280,9 +3430,33 @@ impl CommandPlan {
         let resolve_atts = &mut scratch.resolve_atts;
         let pass_att_domains = &mut scratch.pass_att_domains;
         let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
+        // Reads recorded since the last op that may write or synchronise anything: recording one again changes nothing.
+        let seen_reads = &mut scratch.seen_reads;
+        seen_reads.reset();
+        let pipeline_records = &mut scratch.pipeline_records;
+        pipeline_records.clear();
+        pipeline_records.resize(arenas.render_pipelines.len(), PipelineRecord::default());
         for (op_idx, &op) in self.ops.iter().enumerate() {
             if !matches!(op, PlannedOp::DrawIndexedPrimitives { .. }) {
                 last_ib_read = None;
+            }
+            if !matches!(
+                op,
+                PlannedOp::BindRenderPipeline { .. }
+                    | PlannedOp::SetViewportScissor { .. }
+                    | PlannedOp::SetViewportsScissors { .. }
+                    | PlannedOp::SetVertexBuffers { .. }
+                    | PlannedOp::SetGraphicsBindless { .. }
+                    | PlannedOp::SetShaderUbo { .. }
+                    | PlannedOp::SetGraphicsConstants { .. }
+                    | PlannedOp::SetFsPrefetch { .. }
+                    | PlannedOp::SetBlendColor { .. }
+                    | PlannedOp::SetDepthBias { .. }
+                    | PlannedOp::SetDepthStencilState { .. }
+                    | PlannedOp::DrawPrimitives { .. }
+                    | PlannedOp::DrawIndexedPrimitives { .. }
+            ) {
+                seen_reads.reset();
             }
             let base_flags = if cur_pass_unsplittable {
                 command_flags::IN_UNSPLITTABLE_PASS
@@ -3396,130 +3570,37 @@ impl CommandPlan {
                                 }
                                 false
                             };
-                            let visit_hoist_targets =
-                                |f: &mut dyn FnMut(NmResourceToken, u32, u32)| {
-                                    if let Some(used) = self.pass_use_resources.get(&pass_id) {
-                                        for &(utok, uacc) in used {
-                                            if !aliases_pass_attachment(utok) {
-                                                f(
-                                                    utok,
-                                                    stage_mask::VERTEX | stage_mask::FRAGMENT,
-                                                    uacc,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    let mut last_hoist_ib: Option<NmResourceToken> = None;
-                                    for inner in &self.ops[op_idx + 1..] {
-                                        match inner {
-                                            PlannedOp::EndPass { .. }
-                                            | PlannedOp::BeginPass { .. } => {
-                                                break;
-                                            }
-                                            PlannedOp::SetVertexBuffers { bindings, .. } => {
-                                                for b in bindings.of(&arenas.vb_bindings) {
-                                                    if !aliases_pass_attachment(b.buffer) {
-                                                        f(b.buffer, stage_mask::VERTEX, ACCESS_READ);
-                                                    }
-                                                }
-                                            }
-                                            PlannedOp::SetGraphicsBindless {
-                                                pool,
-                                                referenced_resources,
-                                                ..
-                                            } => {
-                                                if !aliases_pass_attachment(*pool) {
-                                                    f(
-                                                        *pool,
-                                                        stage_mask::VERTEX | stage_mask::FRAGMENT,
-                                                        ACCESS_READ,
-                                                    );
-                                                }
-                                                for &(tok, acc) in
-                                                    referenced_resources.of(&arenas.resource_refs)
-                                                {
-                                                    if !aliases_pass_attachment(tok) {
-                                                        f(
-                                                            tok,
-                                                            stage_mask::VERTEX
-                                                                | stage_mask::FRAGMENT,
-                                                            acc,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            PlannedOp::SetShaderUbo { stage, buffer, .. } => {
-                                                if !aliases_pass_attachment(*buffer) {
-                                                    let ubo_stage = match *stage {
-                                                        0 => stage_mask::VERTEX,
-                                                        4 => stage_mask::FRAGMENT,
-                                                        5 => stage_mask::COMPUTE,
-                                                        _ => stage_mask::ALL_COMMANDS,
-                                                    };
-                                                    f(*buffer, ubo_stage, ACCESS_READ);
-                                                }
-                                            }
-                                            PlannedOp::DrawIndexedPrimitives {
-                                                index_buffer,
-                                                ..
-                                            } => {
-                                                if last_hoist_ib != Some(*index_buffer) {
-                                                    last_hoist_ib = Some(*index_buffer);
-                                                    if !aliases_pass_attachment(*index_buffer) {
-                                                        f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
-                                                    }
-                                                }
-                                            }
-                                            PlannedOp::DrawPrimitivesIndirect {
-                                                indirect_buffer,
-                                                ..
-                                            } => {
-                                                if !aliases_pass_attachment(*indirect_buffer) {
-                                                    f(
-                                                        *indirect_buffer,
-                                                        stage_mask::VERTEX,
-                                                        ACCESS_READ,
-                                                    );
-                                                }
-                                            }
-                                            PlannedOp::DrawIndexedPrimitivesIndirect {
-                                                index_buffer,
-                                                indirect_buffer,
-                                                ..
-                                            } => {
-                                                if !aliases_pass_attachment(*index_buffer) {
-                                                    f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
-                                                }
-                                                if !aliases_pass_attachment(*indirect_buffer) {
-                                                    f(
-                                                        *indirect_buffer,
-                                                        stage_mask::VERTEX,
-                                                        ACCESS_READ,
-                                                    );
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                };
                             let mut coalesced_src = 0u32;
                             let mut coalesced_dst = 0u32;
                             let mut coalesced_flush = false;
                             let mut coalesced_inv = false;
-                            visit_hoist_targets(&mut |tok, stg, acc| {
-                                if let Some(req) =
-                                    hazards.peek_prior_access(registry, tok, stg, acc)
-                                {
-                                    coalesced_src |= req.src_stages;
-                                    coalesced_dst |= req.dst_stages;
-                                    coalesced_flush |= req.flush_gpu_writes;
-                                    coalesced_inv |= req.invalidate_gpu_reads;
-                                }
-                            });
+                            let used = self.pass_use_resources.get(&pass_id);
+                            for_each_pass_resource(
+                                &self.ops[op_idx + 1..],
+                                arenas,
+                                used,
+                                seen_reads,
+                                aliases_pass_attachment,
+                                |tok, stg, acc| {
+                                    if let Some(req) = hazards.peek_prior_access(registry, tok, stg, acc) {
+                                        coalesced_src |= req.src_stages;
+                                        coalesced_dst |= req.dst_stages;
+                                        coalesced_flush |= req.flush_gpu_writes;
+                                        coalesced_inv |= req.invalidate_gpu_reads;
+                                    }
+                                },
+                            );
                             if coalesced_src != 0 {
-                                visit_hoist_targets(&mut |tok, stg, acc| {
-                                    let _ = hazards.sync_prior_access(registry, tok, stg, acc);
-                                });
+                                for_each_pass_resource(
+                                    &self.ops[op_idx + 1..],
+                                    arenas,
+                                    used,
+                                    seen_reads,
+                                    aliases_pass_attachment,
+                                    |tok, stg, acc| {
+                                        let _ = hazards.sync_prior_access(registry, tok, stg, acc);
+                                    },
+                                );
                                 let mut flg = command_flags::SAFE_SPLIT_POINT;
                                 if coalesced_flush {
                                     flg |= command_flags::REQUIRES_CACHE_FLUSH;
@@ -3545,6 +3626,7 @@ impl CommandPlan {
                                 });
                             }
                         }
+                        seen_reads.reset(); // looked at above, not recorded yet
                         if let Some(used) = self.pass_use_resources.get(&pass_id) {
                             for &(utok, uacc) in used {
                                 emit_barrier_if_needed(
@@ -4572,6 +4654,26 @@ impl CommandPlan {
                     cur_pass_vis_buf_size = 0;
                 }
                 PlannedOp::BindRenderPipeline { pipeline } => {
+                    let known = pipeline_records[pipeline as usize];
+                    if known.payload_bytes != 0 {
+                        let cmd_idx = commands.len() as u32;
+                        commands.push(NmCommandRecord {
+                            opcode: CommandOpcode::BindRenderPipeline as u16,
+                            flags: base_flags,
+                            pass_id: cur_pass_id,
+                            resource_start: 0,
+                            resource_count: 0,
+                            payload_offset: known.payload_offset,
+                            payload_bytes: known.payload_bytes,
+                            inline_args: known.inline_args,
+                        });
+                        for i in known.relocs.0..known.relocs.1 {
+                            let mut r = relocs[i as usize];
+                            r.command_index = cmd_idx;
+                            relocs.push(r);
+                        }
+                        continue;
+                    }
                     let PlannedRenderPipeline {
                         pso,
                         mrt_ext,
@@ -4703,6 +4805,7 @@ impl CommandPlan {
                         payload_bytes: pay_len,
                         inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
                     });
+                    let first_reloc = relocs.len() as u32;
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,
                         resource_index: vs_idx,
@@ -4739,6 +4842,12 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
+                    pipeline_records[pipeline as usize] = PipelineRecord {
+                        payload_offset: pay_off,
+                        payload_bytes: pay_len,
+                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
+                        relocs: (first_reloc, relocs.len() as u32),
+                    };
                 }
                 PlannedOp::SetViewportScissor {
                     viewport,
@@ -4826,15 +4935,17 @@ impl CommandPlan {
                             return Err(EmitStatus::BoundsOverflow.into());
                         }
                         // C1-P1.1: register VBO read hazard so prior compute/blit writes emit barrier.
-                        emit_barrier_if_needed(
-                            hazards,
-                            &mut commands,
-                            cur_pass_id,
-                            cur_pass_unsplittable,
-                            b.buffer,
-                            stage_mask::VERTEX,
-                            ACCESS_READ,
-                        );
+                        if seen_reads.first(b.buffer, stage_mask::VERTEX, ACCESS_READ) {
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                cur_pass_id,
+                                cur_pass_unsplittable,
+                                b.buffer,
+                                stage_mask::VERTEX,
+                                ACCESS_READ,
+                            );
+                        }
                         let va = rdesc.gpu_addr.va.checked_add(b.offset).ok_or(EmitStatus::BoundsOverflow)?;
                         let rem = rdesc.gpu_addr.size_bytes - b.offset;
                         let clamped_sz = if !binding_sizes.is_empty() {
@@ -5102,26 +5213,34 @@ impl CommandPlan {
                     if (va & 0x3Fu64) != 0 {
                         return Err(EmitStatus::InvalidAlignment.into());
                     }
-                    emit_barrier_if_needed(
-                        hazards,
-                        &mut commands,
-                        cur_pass_id,
-                        cur_pass_unsplittable,
-                        pool,
-                        stage_mask::VERTEX | stage_mask::FRAGMENT,
-                        ACCESS_READ,
-                    );
+                    const VF: u32 = stage_mask::VERTEX | stage_mask::FRAGMENT;
+                    if seen_reads.first(pool, VF, ACCESS_READ) {
+                        emit_barrier_if_needed(
+                            hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            pool,
+                            VF,
+                            ACCESS_READ,
+                        );
+                    }
                     ref_indices.clear();
                     for &(tok, access) in referenced_resources {
                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         ref_indices.push((idx, access));
+                        if access != ACCESS_READ {
+                            seen_reads.reset();
+                        } else if !seen_reads.first(tok, VF, ACCESS_READ) {
+                            continue;
+                        }
                         emit_barrier_if_needed(
                             hazards,
                             &mut commands,
                             cur_pass_id,
                             cur_pass_unsplittable,
                             tok,
-                            stage_mask::VERTEX | stage_mask::FRAGMENT,
+                            VF,
                             access,
                         );
                     }
@@ -5256,15 +5375,17 @@ impl CommandPlan {
                         5 => stage_mask::COMPUTE,
                         _ => stage_mask::ALL_COMMANDS,
                     };
-                    emit_barrier_if_needed(
-                        hazards,
-                        &mut commands,
-                        cur_pass_id,
-                        cur_pass_unsplittable,
-                        buffer,
-                        ubo_stage,
-                        ACCESS_READ,
-                    );
+                    if seen_reads.first(buffer, ubo_stage, ACCESS_READ) {
+                        emit_barrier_if_needed(
+                            hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            buffer,
+                            ubo_stage,
+                            ACCESS_READ,
+                        );
+                    }
                     let va = rdesc.gpu_addr.va.checked_add(offset).ok_or(EmitStatus::BoundsOverflow)?;
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -7035,6 +7156,8 @@ pub struct PrepareScratch {
     ensure_res_dm: Vec<(u64, u32, u32, u32)>,
     ensure_res_gen: u32,
     hazards: HazardTracker,
+    seen_reads: SeenTokens,
+    pipeline_records: Vec<PipelineRecord>,
     pass_flags: Vec<u8>,
     pass_draw_counts: Vec<u32>,
     scan_targets: Vec<(u64, u64, u64)>,

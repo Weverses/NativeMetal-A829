@@ -239,6 +239,7 @@ std::atomic<uint64_t> g_pm4_a840_fbd_fetch_draws{0};
 std::atomic<uint64_t> g_pm4_a840_fbd_passes{0};
 std::atomic<uint64_t> g_a829_mixed_passes{0};
 #endif
+
 // UniXNU/NativeMetal#92: which colour attachments a render pass binds (bit i = colors[i] has a
 // pixel format). Metal allows a nil texture at an index a pipeline still writes; Apple GPUs drop
 // those writes, whereas RB here would write through a zero MRT base and fault the SMMU.
@@ -1130,6 +1131,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool fbd_sysmem = false;
         bool fbd_pass_any = false;
         bool pipe_reads_fb = false;
+        // The bound pipeline writes an attachment it reads: its overlapping primitives have to take turns.
+        bool pipe_feeds_back = false;
         bool scope_fetch = false;
         bool fetch_ordered = false;
         uint64_t oq_vis_buf_va = 0ULL;
@@ -1191,10 +1194,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         return false;
 #endif
     };
-    // Two dwords for GRAS_SC_CNTL plus at most one CP_WAIT_FOR_IDLE.
-    constexpr uint32_t order_transition_dw = 3u;
+    constexpr uint32_t order_transition_dw = 2u;   // GRAS_SC_CNTL
     auto fbd_draw_dwords = [&](const PassInnerState &ps, bool record_only) -> uint32_t {
-        const bool toggle = !record_only && ps.scope_fetch && ps.fetch_ordered != ps.pipe_reads_fb;
+        const bool toggle = !record_only && ps.scope_fetch && ps.fetch_ordered != ps.pipe_feeds_back;
         return (fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u) +
                (toggle ? order_transition_dw : 0u);
     };
@@ -1202,23 +1204,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 #if NM_PM4_GEN8
         if (record_only || !ps.fbd_sysmem) return NM_EMIT_OK;
         if (ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
-        // As in Turnip's dynamic prim mode, order the draws that read the
-        // attachment, not every primitive in a pass that contains one.
-        // Enter after the normal fetch drain. Finish ordered work before
-        // returning to a non-reading pipeline. Do not coalesce fetch drains.
         if (fbd_wanted(ps, false)) {
             batch_a840_fbd_draws += 1ULL;
-            const auto rc = w.emit_a840_sysmem_fb_feedback_drain();
+            const auto rc = w.emit_a840_sysmem_fb_feedback_drain(!ps.scope_fetch);
             if (rc != NM_EMIT_OK) return rc;
         }
-        if (ps.scope_fetch && ps.fetch_ordered != ps.pipe_reads_fb) {
-            if (!ps.pipe_reads_fb) {
-                const auto rc = w.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-                if (rc != NM_EMIT_OK) return rc;
-            }
-            const auto rc = w.emit_reg32(sysmem_raster_control(w.is_a8xx_gen2(), ps.pipe_reads_fb));
+        // As in Turnip's dynamic prim mode, order the draws that need it, not every primitive of a pass that contains
+        // one. The drain above has finished the writes of earlier draws, so only a draw that writes what it reads
+        // needs the mode, for its own overlaps. Leaving the mode takes no wait: a later draw may write what this one
+        // reads, but the RB takes the fragments of a pixel in primitive order, after the earlier one's shader is done.
+        if (ps.scope_fetch && ps.fetch_ordered != ps.pipe_feeds_back) {
+            const auto rc = w.emit_reg32(sysmem_raster_control(w.is_a8xx_gen2(), ps.pipe_feeds_back));
             if (rc != NM_EMIT_OK) return rc;
-            ps.fetch_ordered = ps.pipe_reads_fb;
+            ps.fetch_ordered = ps.pipe_feeds_back;
         }
         return NM_EMIT_OK;
 #else
@@ -1278,6 +1276,143 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             mask |= bind_fb_fetch_mask(commands[j]);
         }
         return mask;
+    };
+    // Which colour targets the pipelines of a pass write (their write mask) or read (framebuffer fetch).
+    // The pre-VSC guard below sends a reading pass over more than four tiles to system memory, but only after its whole
+    // body was recorded for tile memory. With the A829's 960 KiB that is nearly every such pass: find out first.
+    [[maybe_unused]] auto reading_pass_has_many_tiles = [&](uint32_t b_ci, uint32_t e_ci, const NmA740GmemTilePlan &plan) -> bool {
+        if (plan.total_tiles <= 4u || plan.bin_w == 0u || plan.bin_h == 0u || pre_vsc_fb_guard_disabled()) return false;
+        uint32_t draws = 0u, x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0u, y1 = 0u;
+        bool reads = false, whole = false, scissored = false;
+        NmViewportScissorPayload vp{};
+        for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+            const auto &c = commands[j];
+            if (c.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+                reads = reads || bind_fb_fetch_mask(c) != 0u;
+            } else if (c.opcode == NM_CMD_BARRIER) {
+                if (c.inline_args[0] != 1ULL || c.inline_args[1] != 0ULL) return false;
+                reads = true;
+            } else if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR) {
+                scissored = c.payload_bytes == sizeof(vp);
+                if (scissored) std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
+                scissored = scissored && vp.viewport_index == 0u;
+            } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                       c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                ++draws;
+                whole = whole || !scissored;
+                if (scissored && vp.scissor_w != 0u && vp.scissor_h != 0u) {
+                    x0 = std::min(x0, vp.scissor_x);
+                    y0 = std::min(y0, vp.scissor_y);
+                    x1 = std::max(x1, vp.scissor_x + vp.scissor_w);
+                    y1 = std::max(y1, vp.scissor_y + vp.scissor_h);
+                }
+            }
+        }
+        if (!reads || draws < 4u) return false;
+        if (whole) return true;
+        if (x0 >= x1 || y0 >= y1) return false;
+        const uint32_t nx = std::min((x1 - 1u) / plan.bin_w + 1u, plan.tile_count_x) - std::min(x0 / plan.bin_w, plan.tile_count_x);
+        const uint32_t ny = std::min((y1 - 1u) / plan.bin_h + 1u, plan.tile_count_y) - std::min(y0 / plan.bin_h, plan.tile_count_y);
+        return static_cast<uint64_t>(nx) * ny > 4ULL;
+    };
+    // What a pipeline's payload says, unpacked, and the dynamic registers it sets. Both depend on nothing else, and the
+    // planner writes the payload of a pipeline once a batch, so its offset names it.
+    struct BoundPipeline {
+        uint32_t payload_offset = 0u;
+        uint32_t payload_bytes = 0u;
+        bool has_mrt = false, has_link = false, has_ext2 = false;
+        NmRenderPipelinePayload pl{};
+        NmRenderPipelineMrtExtPayload mrt{};
+        NmRenderPipelineLinkageExtPayload link{};
+        NmRenderPipelineExt2Payload ext2{};
+        std::vector<uint32_t> dynamic_words;
+
+        // The colour attachments its fragment shader writes: through a register, or as a constant (ext2.reserved0).
+        uint32_t output_mask() const {
+            if (!has_mrt) return pl.mrt0_format != NM_FMT_NONE && pl.color_write_mask != 0u ? 1u : 0u;
+            uint32_t mask = 0u;
+            for (uint32_t i = 0u; i < mrt.mrt_count && i < 8u; ++i) {
+                const auto &m = mrt.mrts[i];
+                const bool output = m.ps_output_regid != 0xFCu || (has_ext2 && ((ext2.reserved0 >> (i * 4u)) & 0xFu) != 0u);
+                if (output && m.pixel_format != NM_FMT_NONE && m.color_write_mask != 0u) mask |= 1u << i;
+            }
+            return mask;
+        }
+    };
+    static thread_local std::vector<BoundPipeline> tls_pipelines;
+    size_t pipelines_used = 0u;
+    size_t last_pipeline = 0u;
+    auto bound_pipeline = [&](const NmCommandRecord &c) -> BoundPipeline & {
+        const auto same = [&](const BoundPipeline &b) {
+            return b.payload_offset == c.payload_offset && b.payload_bytes == c.payload_bytes;
+        };
+        if (last_pipeline < pipelines_used && same(tls_pipelines[last_pipeline])) return tls_pipelines[last_pipeline];
+        for (size_t i = 0u; i < pipelines_used; ++i) {
+            if (same(tls_pipelines[i])) {
+                last_pipeline = i;
+                return tls_pipelines[i];
+            }
+        }
+        constexpr size_t kKept = 32u;   // beyond that the last entry is used again
+        if (pipelines_used < kKept) ++pipelines_used;
+        if (tls_pipelines.size() < pipelines_used) tls_pipelines.resize(pipelines_used);
+        last_pipeline = pipelines_used - 1u;
+        BoundPipeline &b = tls_pipelines[last_pipeline];
+        const uint8_t *at = batch_bytes + hdr.payload_offset + c.payload_offset;
+        b.payload_offset = c.payload_offset;
+        b.payload_bytes = c.payload_bytes;
+        b.dynamic_words.clear();
+        uint32_t off = 0u;
+        const auto take = [&](auto &dst) -> bool {
+            const bool here = c.payload_bytes >= off + sizeof(dst);
+            if (here) std::memcpy(&dst, at + off, sizeof(dst));
+            off += static_cast<uint32_t>(sizeof(dst));
+            return here;
+        };
+        (void)take(b.pl);
+        b.has_mrt = take(b.mrt);
+        b.has_link = take(b.link);
+        b.has_ext2 = take(b.ext2);
+        return b;
+    };
+    [[maybe_unused]] auto drop_unused_transient_colors = [&](uint32_t b_ci, uint32_t pass_id, uint32_t resolves, NmRenderPassBeginPayload *rp) {
+        uint32_t transient = 0u, bound = 0u;
+        for (uint32_t i = 0; i < rp->color_count; ++i) {
+            const auto &att = rp->colors[i];
+            if (att.pixel_format == NM_FMT_NONE) continue;
+            bound |= 1u << i;
+            if (att.store_action == NM_STORE_ACTION_DONT_CARE && att.load_action != NM_LOAD_ACTION_LOAD &&
+                (resolves & (1u << i)) == 0u) {
+                transient |= 1u << i;
+            }
+        }
+        if (transient == 0u || transient == bound) return;
+        uint32_t used = 0u;
+        uint32_t j = b_ci + 1u;
+        for (; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
+            const auto &c = commands[j];
+            if (c.opcode == NM_CMD_BEGIN_PASS) return;
+            if (c.opcode != NM_CMD_BIND_RENDER_PIPELINE) continue;
+            NmRenderPipelinePayload p{};
+            if (c.payload_bytes < sizeof(p)) return;
+            const uint8_t *at = batch_bytes + hdr.payload_offset + c.payload_offset;
+            std::memcpy(&p, at, sizeof(p));
+            used |= (p.fs_flags >> 8u) & 0xFFu;
+            if (c.payload_bytes >= sizeof(p) + sizeof(NmRenderPipelineMrtExtPayload)) {
+                NmRenderPipelineMrtExtPayload m{};
+                std::memcpy(&m, at + sizeof(p), sizeof(m));
+                for (uint32_t i = 0; i < m.mrt_count && i < 8u; ++i) {
+                    if (m.mrts[i].pixel_format != NM_FMT_NONE && m.mrts[i].color_write_mask != 0u) used |= 1u << i;
+                }
+            } else if (p.mrt0_format != NM_FMT_NONE && p.color_write_mask != 0u) {
+                used |= 1u;
+            }
+        }
+        if (j >= hdr.command_count || static_cast<uint32_t>(commands[j].inline_args[0]) != pass_id) return;
+        for (uint32_t i = 0; i < rp->color_count; ++i) {
+            if ((transient & ~used & (1u << i)) != 0u) rp->colors[i] = NmRenderPassAttachmentDesc{};
+        }
+        while (rp->color_count > 1u && rp->colors[rp->color_count - 1u].pixel_format == NM_FMT_NONE) --rp->color_count;
     };
     uint32_t active_sysmem_resolve_mask = 0u;
     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
@@ -1478,37 +1613,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     c.payload_bytes == pstate.last_pipe_len &&
                     (pstate.binning_only ||
                      (pstate.last_sds_va == sds_va && pstate.last_sds_dwords == sds_dwords)) &&
-                    std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
-                                c.payload_bytes) == 0) {
+                    (c.payload_offset == pstate.last_pipe_off ||
+                     std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
+                                 c.payload_bytes) == 0)) {
                     if (!record_only) {
                         rs = attach_refs_for(idx);
                         if (rs != NM_EMIT_OK) return rs;
                     }
                     return NM_EMIT_OK;
                 }
-                NmRenderPipelinePayload rp_pl{};
-                std::memcpy(&rp_pl, cur_pipe_ptr, sizeof(rp_pl));
-                NmRenderPipelineMrtExtPayload mrt_ext{};
-                const NmRenderPipelineMrtExtPayload *mrt_ext_ptr = nullptr;
-                NmRenderPipelineLinkageExtPayload link_ext{};
-                const NmRenderPipelineLinkageExtPayload *link_ext_ptr = nullptr;
-                NmRenderPipelineExt2Payload ext2{};
-                const NmRenderPipelineExt2Payload *ext2_ptr = nullptr;
-                const uint32_t off_mrt = static_cast<uint32_t>(sizeof(NmRenderPipelinePayload));
-                const uint32_t off_link = off_mrt + static_cast<uint32_t>(sizeof(NmRenderPipelineMrtExtPayload));
-                const uint32_t off_ext2 = off_link + static_cast<uint32_t>(sizeof(NmRenderPipelineLinkageExtPayload));
-                if (c.payload_bytes >= off_link) {
-                    std::memcpy(&mrt_ext, cur_pipe_ptr + off_mrt, sizeof(mrt_ext));
-                    mrt_ext_ptr = &mrt_ext;
-                }
-                if (c.payload_bytes >= off_ext2) {
-                    std::memcpy(&link_ext, cur_pipe_ptr + off_link, sizeof(link_ext));
-                    link_ext_ptr = &link_ext;
-                }
-                if (c.payload_bytes >= off_ext2 + sizeof(NmRenderPipelineExt2Payload)) {
-                    std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
-                    ext2_ptr = &ext2;
-                }
+                BoundPipeline &bound = bound_pipeline(c);
+                NmRenderPipelinePayload &rp_pl = bound.pl;
+                const NmRenderPipelineMrtExtPayload *mrt_ext_ptr = bound.has_mrt ? &bound.mrt : nullptr;
+                const NmRenderPipelineLinkageExtPayload *link_ext_ptr = bound.has_link ? &bound.link : nullptr;
+                const NmRenderPipelineExt2Payload *ext2_ptr = bound.has_ext2 ? &bound.ext2 : nullptr;
+                // Copies without the outputs this pass does not bind (below); the unpacked payload stays as it is.
+                NmRenderPipelineMrtExtPayload masked_mrt;
+                NmRenderPipelinePayload masked_pl;
                 // UniXNU/NativeMetal#92: A pipeline colour output whose attachment the pass leaves nil:
                 // drop its writes (format NONE turns the MRT's output mask, component enable and SP
                 // output register off), and emit the pipeline inline instead of through its pre-baked
@@ -1516,17 +1637,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 bool mask_unbound = false;
                 if (!pstate.binning_only) {
                     if (mrt_ext_ptr != nullptr) {
-                        for (uint32_t i = 0u; i < mrt_ext.mrt_count && i < 8u; ++i) {
-                            if (mrt_ext.mrts[i].pixel_format != NM_FMT_NONE &&
-                                (pstate.color_mask & (1u << i)) == 0u) {
-                                mrt_ext.mrts[i].pixel_format = NM_FMT_NONE;
+                        for (uint32_t i = 0u; i < bound.mrt.mrt_count && i < 8u; ++i) {
+                            const auto &out = bound.mrt.mrts[i];
+                            if (out.pixel_format != NM_FMT_NONE && (pstate.color_mask & (1u << i)) == 0u) {
+#if NM_PM4_GEN8
+                                // Its pre-baked state already has this output's writes and blending off.
+                                if (limits.chip_id == NM_ADRENO829_CHIP_ID && out.color_write_mask == 0u &&
+                                    out.blend_enable == 0u) {
+                                    continue;
+                                }
+#endif
+                                if (!mask_unbound) masked_mrt = bound.mrt;
+                                masked_mrt.mrts[i].pixel_format = NM_FMT_NONE;
+                                mrt_ext_ptr = &masked_mrt;
                                 mask_unbound = true;
                             }
                         }
                     } else if (rp_pl.mrt0_format != NM_FMT_NONE && (pstate.color_mask & 1u) == 0u) {
-                        rp_pl.mrt0_format = NM_FMT_NONE;
                         mask_unbound = true;
                     }
+                }
+                const bool mask_mrt0 = mask_unbound && mrt_ext_ptr == nullptr;
+                if (mask_mrt0) {
+                    masked_pl = bound.pl;
+                    masked_pl.mrt0_format = NM_FMT_NONE;
                 }
                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
                 if (!record_only) {
@@ -1553,8 +1687,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
                     }
-                    rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
-                    if (rs != NM_EMIT_OK) return rs;
+                    if (!bound.dynamic_words.empty()) {
+                        rs = dst_writer.append_state_words(bound.dynamic_words.data(),
+                                                           static_cast<uint32_t>(bound.dynamic_words.size()));
+                        if (rs != NM_EMIT_OK) return rs;
+                    } else {
+                        const size_t from = dst_writer.total_words();
+                        rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                        if (rs != NM_EMIT_OK) return rs;
+                        const uint32_t *w = dst_writer.words_at(from);
+                        bound.dynamic_words.assign(w, w + (dst_writer.total_words() - from));
+                    }
                     pstate.last_sds_va = sds_va;
                     pstate.last_sds_dwords = sds_dwords;
                 } else {
@@ -1564,7 +1707,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         pstate.last_sds_va = 0ULL;
                         pstate.last_sds_dwords = 0u;
                     }
-                    rs = emit_render_pipeline_state(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                    rs = emit_render_pipeline_state(dst_writer, mask_mrt0 ? masked_pl : rp_pl, mrt_ext_ptr, link_ext_ptr,
+                                                    ext2_ptr);
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 // Mesa tu_cmd_buffer.cc:8306: standalone STENCIL8 (implemented as DEPTH6_32 + separate S8)
@@ -1606,6 +1750,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 pstate.pipe_bound = true;
                 pstate.pipe_reads_fb = reads_fb;
+                pstate.pipe_feeds_back = (((rp_pl.fs_flags >> 8u) & 0xFFu) & bound.output_mask()) != 0u;
                 pstate.cull_mode = rp_pl.cull_mode;
                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
@@ -2365,6 +2510,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             resolve_mask |= (1u << i);
                         }
                     }
+#if NM_PM4_GEN8
+                    // CoreAnimation binds two transient targets (a clip mask and path coverage) to every pass, and most
+                    // passes use neither. Without this such a pass counts as one that needs tile memory, and every tile
+                    // loads, clears and holds 12 bytes a pixel for nothing (the A829 has 960 KiB for all of them).
+                    if (limits.chip_id == NM_ADRENO829_CHIP_ID) drop_unused_transient_colors(ci, pass_id, resolve_mask, &rp);
+#endif
                     NmRenderPassAttachmentDesc sep_stencil{};
                     bool has_sep_stencil = false;
                     if (rp.has_depth_stencil &&
@@ -3033,6 +3184,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // framebuffer-feedback drain, which cleans CCU colour and blit and invalidates
                                 // UCHE before each reading draw. The outer branch already required
                                 // can_fallback_to_sysmem(rp), so this is a legal sysmem pass.
+                                rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                            } else if (limits.chip_id == NM_ADRENO829_CHIP_ID &&
+                                       reading_pass_has_many_tiles(ci, gmem_end_ci, plan)) {
+                                g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
                                 rp.render_mode = NM_RENDER_MODE_SYSMEM;
 #endif
                             }
@@ -4925,26 +5080,35 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
 #if NM_PM4_GEN8
-                            // Scope only reflected colour reads in a plain, single-plane
-                            // sysmem pass. Aliasing and explicit order requests stay strict.
-                            const auto &rt = rp.colors[0];
-                            if (limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_mask == 1u &&
-                                fbd_mode == 1u && !raster_order_feedback && !sys_has_any_barrier &&
-                                rp.color_count == 1u && rp.sample_count == 1u && rp.reserved <= 1u &&
+                            // Order only the draws whose pipeline reads an attachment, as Turnip's per-pipeline
+                            // prim mode does (tu_pipeline_builder_parse_rasterization_order). The drain before such a
+                            // draw covers the finished writes of every colour target, so their number, format and
+                            // layout do not matter: CoreAnimation's GPU paths add coverage into an R32F target with
+                            // hundreds of overlapping strips and read it back once. Depth, resolves, explicit
+                            // order requests and barriers stay strict, except the front end's own barrier right
+                            // before a reading draw.
+                            if (limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_mask != 0u &&
+                                fbd_mode == 1u && !raster_order_feedback &&
+                                rp.sample_count <= 1u && rp.reserved <= 1u &&
                                 !rp.has_depth_stencil && !sep_stencil_ptr && !resolve_mask &&
-                                rt.layout == NM_LAYOUT_LINEAR && rt.pixel_format == NM_FMT_BGRA8_UNORM &&
-                                rt.load_action == NM_LOAD_ACTION_LOAD && rt.store_action == NM_STORE_ACTION_STORE &&
                                 sysmem_feedback_single_prim_mode(true) == FLUSH_PER_OVERLAP_AND_OVERWRITE) {
-                                bool reading = false, plain_draw = false, fetch_draw = false;
+                                bool reading = false, plain_draw = false, fetch_draw = false, fetch_barrier = false;
                                 for (uint32_t j = ci + 1u; j < sys_end; ++j) {
                                     const auto &op = commands[j];
                                     if (op.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
                                         reading = bind_fb_fetch_mask(op) != 0;
-                                    } else if (op.opcode == NM_CMD_DRAW_PRIMITIVES ||
-                                               op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                                    } else if (op.opcode == NM_CMD_BARRIER && op.inline_args[0] == 1ULL &&
+                                               op.inline_args[1] == 0ULL) {
+                                        fetch_barrier = true;
+                                    } else if ((op.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                                op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) &&
+                                               (reading || !fetch_barrier)) {
                                         plain_draw |= !reading;
                                         fetch_draw |= reading;
-                                    } else if (op.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                                        fetch_barrier = false;
+                                    } else if (op.opcode == NM_CMD_BARRIER || op.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                               op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                                               op.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
                                                op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
                                         plain_draw = false;
                                         break;
@@ -7564,6 +7728,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_BARRIER: {
+#if NM_PM4_GEN8
+                // Only reading draws follow the front end's read barrier in a scoped pass, and fbd_before_draw cleans,
+                // invalidates and waits right before each of them.
+                if (writer.in_pass() && cur_pass_state.scope_fetch && cmd.inline_args[0] == 1ULL &&
+                    cmd.inline_args[1] == 0ULL) {
+                    break;
+                }
+#endif
                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);

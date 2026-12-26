@@ -1556,13 +1556,17 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
     return build_batch(cmds, ress, rels, payload);
 }
 
-// The drain of 0038, packet for packet (IbWriter::emit_a840_sysmem_fb_feedback_drain).
-bool is_fbf_drain_at(const std::vector<Op> &ops, size_t i) {
-    if (i + 7u > ops.size()) return false;
+// The drain of 0038, packet for packet (IbWriter::emit_a840_sysmem_fb_feedback_drain): how many packets it takes, 0 if there
+// is none. It ends with a wait for the ME, except in a pass that orders only the draws that need it.
+size_t fbf_drain_at(const std::vector<Op> &ops, size_t i) {
+    if (i + 6u > ops.size()) return 0u;
     const auto ev = [&](size_t k, uint32_t e) { return ops[k].opcode == CP_EVENT_WRITE7 && ops[k].event == e; };
-    return ev(i, CCU_CLEAN_COLOR) && ev(i + 1u, CCU_CLEAN_DEPTH) && ev(i + 2u, CACHE_INVALIDATE7) &&
-           ev(i + 3u, CCU_RESOLVE_CLEAN) && ops[i + 4u].opcode == CP_WAIT_MEM_WRITES &&
-           ops[i + 5u].opcode == CP_WAIT_FOR_IDLE && ops[i + 6u].opcode == CP_WAIT_FOR_ME;
+    if (!(ev(i, CCU_CLEAN_COLOR) && ev(i + 1u, CCU_CLEAN_DEPTH) && ev(i + 2u, CACHE_INVALIDATE7) &&
+          ev(i + 3u, CCU_RESOLVE_CLEAN) && ops[i + 4u].opcode == CP_WAIT_MEM_WRITES &&
+          ops[i + 5u].opcode == CP_WAIT_FOR_IDLE)) {
+        return 0u;
+    }
+    return i + 6u < ops.size() && ops[i + 6u].opcode == CP_WAIT_FOR_ME ? 7u : 6u;
 }
 
 bool is_draw_op(uint32_t opcode) {
@@ -1612,14 +1616,17 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
               "%s: gmem=%llu sysmem=%llu, want %s", k.name, static_cast<unsigned long long>(ps.gmem_emitted),
               static_cast<unsigned long long>(ps.sysmem_emitted), k.want_sysmem ? "sysmem" : "GMEM");
         const std::vector<Op> ops = decode_pkt7(words);
+        const bool scoped = k.chip == NM_ADRENO829_CHIP_ID && k.want_sysmem && k.fetch && !k.explicit_feedback &&
+                            want_mode == 1u && !spm;
         unsigned drains = 0u, draws = 0u, drained = 0u, orphan = 0u;
         bool pending = false;
         for (size_t i = 0; i < ops.size(); ++i) {
-            if (is_fbf_drain_at(ops, i)) {
+            if (const size_t n = fbf_drain_at(ops, i)) {
+                CHECK(n == (scoped ? 6u : 7u), "%s: the drain takes %zu packets", k.name, n);
                 if (pending) ++orphan;
                 pending = true;
                 ++drains;
-                i += 6u;
+                i += n - 1u;
                 continue;
             }
             if (is_draw_op(ops[i].opcode)) {
@@ -1649,9 +1656,9 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
             unsigned n = 0u, mask = 0u;
             bool p = false;
             for (size_t i = 0; i < ops.size(); ++i) {
-                if (is_fbf_drain_at(ops, i)) {
+                if (const size_t len = fbf_drain_at(ops, i)) {
                     p = true;
-                    i += 6u;
+                    i += len - 1u;
                     continue;
                 }
                 if (is_draw_op(ops[i].opcode)) {
@@ -1677,8 +1684,6 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
                                               : static_cast<uint32_t>(FLUSH_PER_OVERLAP_AND_OVERWRITE);
             // Compare the hardware state at the draw, not just the last
             // register write. The two middle draws read colour, the outer two do not.
-            const bool scoped = k.chip == NM_ADRENO829_CHIP_ID && k.want_sysmem && k.fetch &&
-                                !k.explicit_feedback && !k.ubwc && want_mode == 1u && !spm;
             CHECK(nm_pm4_a8xx_get_a829_mixed_passes() == (scoped ? 1u : 0u),
                   "%s: wrong mixed pass count", k.name);
             if (k.want_sysmem) {
@@ -1709,6 +1714,169 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
                     static_cast<unsigned long long>(fs.fetch_draws), static_cast<unsigned long long>(fs.passes),
                     spm_field == ~0u ? -1 : static_cast<int>(spm_field));
     }
+}
+
+// A system memory pass of the A829 as QuartzCore fills paths: c0 the surface, c1 and c2 transient. Draws, each with its own
+// pipeline: 0 writes c0; 1 adds into c2; 2 reads c2, writes c0 and c2; 3 adds into c2; 4 reads c2, writes c0. The front end's
+// read barrier goes before 2 and 4. c1 is used by none of them, unless `use_c1` has draw 0 write it.
+std::vector<uint8_t> make_targets_batch(uint64_t c1_va, bool use_c1) {
+    constexpr uint32_t w = 256u, h = 256u;
+    struct { uint64_t va; uint16_t fmt; uint32_t bpp; } const targets[3] = {
+        {kColorVa, NM_FMT_BGRA8_UNORM, 4u}, {c1_va, NM_FMT_RGBA16_FLOAT, 8u}, {c1_va + 0x100000ULL, NM_FMT_R32_FLOAT, 4u}};
+    std::vector<NmResourceDescriptor> ress;
+    NmRenderPassBeginPayload rp{};
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.color_count = 3;
+    rp.sample_count = 1;
+    rp.render_width = w;
+    rp.render_height = h;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const auto &t = targets[i];
+        ress.push_back(make_res(i + 1u, NM_RES_TEXTURE_2D, t.va, static_cast<uint64_t>(w) * h * t.bpp, t.fmt, w, h, w * t.bpp));
+        auto &c = rp.colors[i];
+        c.va = t.va;
+        c.size_bytes = static_cast<uint64_t>(w) * h * t.bpp;
+        c.width = w;
+        c.height = h;
+        c.stride_bytes = w * t.bpp;
+        c.array_pitch_bytes = w * h * t.bpp;
+        c.pixel_format = t.fmt;
+        c.layout = NM_LAYOUT_LINEAR;
+        c.load_action = i == 0u ? NM_LOAD_ACTION_LOAD : i == 1u ? NM_LOAD_ACTION_DONT_CARE : NM_LOAD_ACTION_CLEAR;
+        c.store_action = i == 0u ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE;
+    }
+    ress.push_back(make_res(4, NM_RES_SHADER_BINARY, kVsVa, 4096));
+    ress.push_back(make_res(5, NM_RES_SHADER_BINARY, kFsVa, 4096));
+
+    // writes: the targets the shader has an output for. A reading pipeline keeps the full write mask on a target it has no
+    // output for, as QuartzCore's do.
+    const auto pipe = [&](uint32_t reads, uint32_t writes, uint32_t adds) {
+        Pipe p = blend_pipe();
+        p.pl.fs_flags |= reads << 8;
+        p.mrt.mrt_count = 3;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            auto &m = p.mrt.mrts[i];
+            m = NmRenderPipelineMrtState{};
+            m.pixel_format = targets[i].fmt;
+            m.color_write_mask = 0xF;
+            m.ps_output_regid = (writes & (1u << i)) ? static_cast<uint8_t>(0x21u + 4u * i) : 0xFCu;
+            m.blend_enable = (adds & (1u << i)) ? 1u : 0u;
+            m.src_rgb_factor = m.src_alpha_factor = NM_BLEND_ONE;
+            m.dst_rgb_factor = m.dst_alpha_factor = m.blend_enable ? NM_BLEND_ONE : NM_BLEND_ZERO;
+            if (!(writes & (1u << i)) && !(reads & (1u << i))) m.color_write_mask = 0;
+        }
+        return p;
+    };
+    const Pipe pipes[5] = {pipe(0u, use_c1 ? 3u : 1u, 0u), pipe(0u, 4u, 4u), pipe(4u, 5u, 0u), pipe(0u, 4u, 4u), pipe(4u, 1u, 0u)};
+
+    std::vector<uint8_t> payload;
+    const auto push = [&](const void *v, size_t n) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(payload.size());
+        payload.resize(off + n);
+        std::memcpy(payload.data() + off, v, n);
+        return off;
+    };
+    std::vector<NmCommandRecord> cmds;
+    std::vector<NmRelocEntry> rels;
+    const auto base = [](uint16_t opcode) {
+        NmCommandRecord c{};
+        c.opcode = opcode;
+        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        c.pass_id = 1;
+        return c;
+    };
+    NmCommandRecord begin = base(NM_CMD_BEGIN_PASS);
+    begin.resource_count = 3;
+    begin.payload_offset = push(&rp, sizeof(rp));
+    begin.payload_bytes = sizeof(rp);
+    begin.inline_args[0] = 1;
+    begin.inline_args[1] = 1;
+    cmds.push_back(begin);
+    for (uint32_t i = 0; i < 3u; ++i) rels.push_back(NmRelocEntry{0, i, 0, targets[i].va, 2, 0});
+    for (uint32_t d = 0; d < 5u; ++d) {
+        NmCommandRecord b = base(NM_CMD_BIND_RENDER_PIPELINE);
+        b.resource_start = 3;
+        b.resource_count = 2;
+        b.payload_offset = push(&pipes[d].pl, sizeof(pipes[d].pl));
+        push(&pipes[d].mrt, sizeof(pipes[d].mrt));
+        push(&pipes[d].link, sizeof(pipes[d].link));
+        push(&pipes[d].ext2, sizeof(pipes[d].ext2));
+        b.payload_bytes = static_cast<uint32_t>(payload.size()) - b.payload_offset;
+        const uint32_t ci = static_cast<uint32_t>(cmds.size());
+        cmds.push_back(b);
+        rels.push_back(NmRelocEntry{ci, 3, 0, kVsVa, 4, 0});
+        rels.push_back(NmRelocEntry{ci, 4, 0, kFsVa, 4, 0});
+        if (d == 2u || d == 4u) {
+            NmCommandRecord c = base(NM_CMD_BARRIER);
+            c.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            c.inline_args[0] = 1;
+            cmds.push_back(c);
+        }
+        NmCommandRecord c = base(NM_CMD_DRAW_PRIMITIVES);
+        c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
+        c.inline_args[1] = 4ULL << 32;
+        c.inline_args[2] = 1ULL;
+        cmds.push_back(c);
+    }
+    NmCommandRecord end{};
+    end.opcode = NM_CMD_END_PASS;
+    end.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    end.pass_id = 1;
+    end.inline_args[0] = 1;
+    cmds.push_back(end);
+    return build_batch(cmds, ress, rels, payload);
+}
+
+// Such a pass waits once before each reading draw and nowhere else, orders only the draw that writes what it reads, and
+// leaves out the transient target nobody uses.
+void test_targets_pass() {
+    constexpr uint32_t kRegGrasScCntl = 0x8230u;
+    constexpr uint64_t kC1Va = 0x1a0000000ULL;
+    for (const bool use_c1 : {false, true}) {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const NmEmitStatus st = emit(NM_ADRENO829_CHIP_ID, true, make_targets_batch(kC1Va, use_c1), &words);
+        CHECK(st == NM_EMIT_OK && !words.empty(), "A829 three targets: emit rc=%d [%s]", static_cast<int>(st),
+              nm_pm4_a8xx_last_error_detail());
+        CHECK(nm_pm4_a8xx_get_a829_mixed_passes() == 1u, "A829 three targets: not a mixed pass");
+        // Walk the stream: what happened since the draw before, and the prim mode each draw sees.
+        unsigned draw = 0u, drains = 0u, waits = 0u, cleans = 0u;
+        uint32_t mode = ~0u;
+        bool c1_seen = false;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t head = words[i], op = (head >> 16) & 0x7Fu;
+            const bool pkt7 = (head >> 28) == 7u;
+            const uint32_t count = pkt7 ? head & 0x7FFFu : (head >> 28) == 4u ? head & 0x7Fu : 0u;
+            for (uint32_t k = 1; k <= count; ++k) c1_seen = c1_seen || words[i + k] == static_cast<uint32_t>(kC1Va);
+            if (!pkt7 && count != 0u) {
+                const uint32_t reg = (head >> 8) & 0x3FFFFu;
+                if (kRegGrasScCntl >= reg && kRegGrasScCntl < reg + count) {
+                    mode = (words[i + 1u + kRegGrasScCntl - reg] & A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >>
+                           A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT;
+                }
+            } else if (pkt7 && op == CP_WAIT_FOR_IDLE) {
+                ++waits;
+            } else if (pkt7 && op == CP_EVENT_WRITE7) {
+                const uint32_t ev = (words[i + 1u] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT;
+                if (ev == CCU_CLEAN_COLOR) ++cleans;
+                if (ev == CCU_RESOLVE_CLEAN) ++drains;
+            } else if (pkt7 && is_draw_op(op)) {
+                const bool reads = draw == 2u || draw == 4u;
+                if (draw != 0u) {   // before the first draw stands the start of the pass
+                    CHECK(waits == (reads ? 1u : 0u) && cleans == waits && drains == waits,
+                          "A829 three targets, draw %u: %u waits, %u cleans, %u drains before it", draw, waits, cleans, drains);
+                }
+                const uint32_t want = draw == 2u ? static_cast<uint32_t>(FLUSH_PER_OVERLAP_AND_OVERWRITE) : 0u;
+                CHECK(mode == want, "A829 three targets, draw %u: prim mode %u, want %u", draw, mode, want);
+                ++draw;
+                waits = cleans = drains = 0u;
+            }
+            i += 1u + count;
+        }
+        CHECK(draw == 5u, "A829 three targets: %u draws", draw);
+        CHECK(c1_seen == use_c1, "A829 three targets: the second target is %s", c1_seen ? "bound" : "not bound");
+    }
+    std::printf("%-30s waits only before the reading draws, unused transient target left out\n", "A829 three targets");
 }
 
 // iceland NMPERF (0041): the A840 sysmem-first rule beyond the pass-mode table: a large linear pass and a depth pass
@@ -2285,6 +2453,7 @@ int main(int argc, char **argv) {
     test_gmem_scissor_clip((on || comp_off) && !clip_off);
     const uint32_t fbd_mode = fbd_off ? 0u : fbd_all ? 2u : 1u;
     test_fb_fetch_drain(fbd_mode, fbd_spm);
+    if (fbd_mode == 1u && !fbd_spm) test_targets_pass();
     if (g_fail) {
         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
         return 1;
