@@ -78,7 +78,13 @@ TAG=$( { echo "$MESA_TREE"; cat tools/a830-build-config patches/*.patch "${AIR_S
 compiler_flags "$OUT/mesa" "$OUT/mesa-build" "$TAG"
 
 step "[2/6] Rust core"
-quiet rust env RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0 CARGO_TARGET_DIR="$OUT/cargo" \
+# Building std from source otherwise records the builder's home directory
+# in the panic locations of the linked Rust runtime, even after strip.
+sep=$'\x1f'
+flags=${RUSTFLAGS:-}
+flags=${CARGO_ENCODED_RUSTFLAGS:-${flags// /$sep}}
+flags="${flags:+$flags$sep}--remap-path-prefix=$HOME=/build"
+quiet rust env RUSTC_BOOTSTRAP=1 CARGO_ENCODED_RUSTFLAGS="$flags" MACOSX_DEPLOYMENT_TARGET=27.0 CARGO_TARGET_DIR="$OUT/cargo" \
     cargo +1.98.0 build --locked --release --target "$RUST_TARGET" -p native-metal-v2-ffi -Z build-std=std,panic_unwind
 prepare_rust_pac "$OUT/cargo/$RUST_TARGET/release/libnative_metal_v2_ffi.a" "$OUT/librust_pac.a"
 
@@ -116,6 +122,7 @@ python3 "$OUT/rust-pac-rewrite.py" "$BIN" "$OUT/link.map" librust_pac.a | tee "$
 grep -q '^PASS' "$OUT/pac-rewrite.txt"
 cp "$BIN" "$OUT/NMAdrenoMetal.unstripped"   # for symbolicating crash reports
 strip -x "$BIN"
+if LC_ALL=C grep -aFq -- "$HOME/" "$BIN"; then echo "FAIL: home path in plug-in" >&2; exit 1; fi
 test "$(lipo -archs "$BIN")" = arm64e
 xcrun vtool -show-build "$BIN" | grep -q 'minos 27.0'
 otool -L "$BIN" > "$OUT/otool-L.txt"; nm -m "$BIN" > "$OUT/nm.txt"
