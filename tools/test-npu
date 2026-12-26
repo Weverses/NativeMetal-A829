@@ -20,7 +20,7 @@ check = out / 'check'
 daemon = out / 'simulator/opd-npud'
 source = runtime / 'tools/tablet/OPDNativeNPU'
 tests = Path('objc/NativeAdrenoMetalV2/npu/tests')
-env = dict(os.environ, NM_NPU_OFFLOAD='1')
+env = dict(os.environ, NM_NPU_OFFLOAD='1', NM_NPU_FP32='1')
 env.pop('OPD_NPU_FAULT', None)
 env.pop('NM_NPU_STATS', None)
 instances = itertools.count()
@@ -79,11 +79,11 @@ with service() as p:
     print(f'PASS one startup timeout at {failed[1]} ms',flush=True)
 # Three missed warm samples used to consume calls 2–4, leaving the graph
 # "qualified" at call 7 but with no measured runs on the chosen path.
-for mode, samples in [('basic',7),('matrix',6)]:
+for mode in ['basic','matrix']:
     with service('retry3'):
         result = subprocess.run([check,mode],env=env,capture_output=True,text=True,timeout=12)
         print(result.stdout,end='',flush=True)
-        if result.returncode or result.stdout.count(f'eagain=3 samples={samples} ') != 1:
+        if result.returncode or result.stdout.count('eagain=3 samples=12 ') != 1:
             raise RuntimeError('lost warm-up sample: ' + result.stderr)
 with service('eagain'):
     start = time.monotonic()
@@ -104,6 +104,11 @@ with service('delay') as p:
             raise RuntimeError('daemon death fallback')
     print('PASS simulator killed during RUN', flush=True)
 with service():
-    for mode in ['ranges','varied','refusals','threads','stress','bench']:
+    default = env.copy()
+    default.pop('NM_NPU_FP32')
+    run(check,'precision',env=default)
+    for mode in ['precision','review','matrix']:
+        run(check,mode,env=dict(env,NM_NPU_FP32='0'))
+    for mode in ['precision','review','rechecks','ranges','varied','refusals','threads','stress','bench','variants']:
         run(check,mode,env=env)
     run('leaks','--atExit','--',check,'basic',env=env)

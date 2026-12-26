@@ -82,7 +82,7 @@ struct MatrixJob {
         if (nd) [(MPSNDArrayMatrixMultiplication *)kernel encodeToCommandBuffer:cb sourceArrays:sources destinationArray:destination];
         else [(MPSMatrixMultiplication *)kernel encodeToCommandBuffer:cb leftMatrix:sources[0] rightMatrix:sources[1] resultMatrix:destination];
     }
-    bool build(Plan &p) const {
+    bool build(Plan &p, bool allowFP32) const {
         Graph graph;
         for (unsigned i = 0; i < 3; ++i) {
             auto &v = views[i];
@@ -94,7 +94,7 @@ struct MatrixJob {
             } else { op.kind = Op::Placeholder; p.inputs.push_back(s); }
             graph.ops.push_back(op);
         }
-        return compile(graph,p);
+        return compile(graph,p,allowFP32);
     }
 };
 
@@ -168,6 +168,7 @@ static void installMatrix(Class cbClass) {
     dirty<void,id,uint64_t>("encodeSignalEvent:value:");
     dirty<void,id,uint64_t>("encodeWaitForEvent:value:");
     dirty<void>("enqueue");
+#if OPD_NPU_SIMULATOR
     dirty<BOOL>("commitAndWaitUntilSubmitted");
     hook(commandClass,"commit",[](IMP p, SEL s) {
         return ^(id cb) {
@@ -176,5 +177,21 @@ static void installMatrix(Class cbClass) {
             if (!flush(cb,submit)) submit();
         };
     });
+#else
+    // NativeMetal commits explicitly and from both implicit waits here.
+    // Materialize pending encoding before the queue snapshots its work;
+    // don't count the buffer itself as a predecessor of its own GEMM.
+    hook(queueClass,"_commitBuffer:preferInline:",[](IMP p, SEL s) {
+        return ^(id q, id cb, BOOL preferInline) {
+            using Fn = void (*)(id,SEL,id,BOOL);
+            Original submit = ^id{
+                tracking(cb);
+                (Fn(p))(q,s,cb,preferInline);
+                return nil;
+            };
+            if (!flush(cb,submit)) submit();
+        };
+    });
+#endif
 }
 } // namespace nm_npu

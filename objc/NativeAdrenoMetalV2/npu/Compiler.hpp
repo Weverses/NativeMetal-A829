@@ -134,7 +134,24 @@ static inline bool try_a_prepack_nchw_conv(uint32_t Nb, uint32_t Ci, uint32_t Hi
 
 
 // All dimension products used by lowering must be bounded before packing.
-static bool compile(Graph &rec, Plan &plan) {
+static bool compile(Graph &rec, Plan &plan, bool allowFP32) {
+    // Nodes are topologically ordered. Track provenance, not just the feed
+    // type: a constant or any intermediate can introduce a narrowing.
+    std::unordered_set<Key> narrowed;
+    for (const auto &op : rec.ops) {
+        if (op.out_dtype == fp32 && !allowFP32) {
+            plan.reason = "fp32-needs-consent";
+            return false;
+        }
+        bool fromFP32 = std::any_of(op.in_tensors.begin(),op.in_tensors.end(),
+                                    [&](Key k) { return narrowed.count(k); });
+        if (fromFP32 && (op.kind == Op::Compare || op.kind == Op::Select || op.out_dtype == i32 ||
+                         (op.kind == Op::Reduce && op.mode == X1E_NPU_RED_ARGMAX))) {
+            plan.reason = "fp32-discrete";
+            return false;
+        }
+        if (op.out_dtype == fp32 || fromFP32) narrowed.insert(op.out_tensor);
+    }
     std::unordered_map<Key, uint32_t> feed_slot_idx, result_slot_idx;
     for (auto &input : plan.inputs) {
         feed_slot_idx[input.key] = uint32_t(&input - plan.inputs.data());
@@ -185,6 +202,15 @@ static bool compile(Graph &rec, Plan &plan) {
             }
         }
     }
+
+    // Broadcasting follows the *use* shape, including a reshape of a
+    // constant. Left padding with ones cannot turn a spatial axis into C.
+    auto shapeOfKey = [&](Key k) -> const Shape & { return rec.ops[prod_idx.at(k)].out_shape; };
+    auto channelOnly = [&](Key k, const Shape &out) {
+        auto &shape = shapeOfKey(k);
+        return !shape.empty() && shape.size() <= out.size() && shape.back() == out.back() &&
+               std::all_of(shape.begin(),shape.end()-1,[](int64_t d) { return d == 1; });
+    };
 
     // Helper: resolve constant tensor (follows Reshape aliases)
     auto resolve_const = [&](Key t) -> const Constant * {
@@ -525,7 +551,8 @@ static bool compile(Graph &rec, Plan &plan) {
                     Key other = (bop.in_tensors[0] == cur_t) ? bop.in_tensors[1] : bop.in_tensors[0];
                     const Constant *brc = resolve_const(other);
                     std::vector<float> bv;
-                    if (brc && const_to_f32_vec(brc, bv) && bv.size() == Co) {
+                    if (brc && bop.out_shape == op.out_shape && channelOnly(other,op.out_shape) &&
+                        const_to_f32_vec(brc, bv) && bv.size() == Co) {
                         std::vector<uint16_t> bf16(Co);
                         for (uint32_t c = 0; c < Co; ++c) bf16[c] = f32_to_f16_bits(bv[c]);
                         bias_tid = add_wt(bf16.data(), Co * 2u, X1E_NPU_DTYPE_FP16, 1u, 1u, 1u, Co);
@@ -653,11 +680,10 @@ static bool compile(Graph &rec, Plan &plan) {
                 if (ta.is_nchw != tb.is_nchw) { ta = ensure_flat(ta); tb = ensure_flat(tb); }
                 tid_a = ta.tid; tid_b = tb.tid;
                 out_tm = ta;
-                uint32_t ea = ta.dims[0] * ta.dims[1] * ta.dims[2] * ta.dims[3];
-                uint32_t eb = tb.dims[0] * tb.dims[1] * tb.dims[2] * tb.dims[3];
-                if (ea == eb) {
+                if (shapeOfKey(op.in_tensors[0]) == op.out_shape && shapeOfKey(op.in_tensors[1]) == op.out_shape) {
                     bmode = 0u;
-                } else if (ta.is_nchw && eb == ta.dims[1] && tb.dims[2] == 1u && tb.dims[3] == 1u) {
+                } else if (ta.is_nchw && shapeOfKey(op.in_tensors[0]) == op.out_shape &&
+                           channelOnly(op.in_tensors[1],op.out_shape)) {
                     bmode = 2u; p2 = ta.dims[1]; p3 = ta.dims[2] * ta.dims[3];
                 } else {
                     bmode = 4u;
@@ -669,13 +695,15 @@ static bool compile(Graph &rec, Plan &plan) {
                 std::vector<float> fv;
                 if (!const_to_f32_vec(rc, fv)) { plan.reason = "bin2 non-const rhs"; return false; }
                 out_tm = ta;
-                if (fv.size() == 1u) {
+                bool sameShape = shapeOfKey(op.in_tensors[0]) == op.out_shape;
+                bool byChannel = sameShape && channelOnly(op.in_tensors[1],op.out_shape);
+                if (sameShape && fv.size() == 1u) {
                     tid_b = make_const_tensor(op.in_tensors[1], 1u);
                     bmode = 1u;
-                } else if (ta.is_nchw && fv.size() == ta.dims[1]) {
+                } else if (byChannel && ta.is_nchw && fv.size() == ta.dims[1]) {
                     tid_b = make_const_tensor(op.in_tensors[1], 0u);
                     bmode = 2u; p2 = ta.dims[1]; p3 = ta.dims[2] * ta.dims[3];
-                } else if (!ta.is_nchw && fv.size() == ta.dims[3]) {
+                } else if (byChannel && !ta.is_nchw && fv.size() == ta.dims[3]) {
                     tid_b = make_const_tensor(op.in_tensors[1], 0u);
                     bmode = 3u; p2 = ta.dims[3];
                 } else {
@@ -979,6 +1007,14 @@ static bool compile(Graph &rec, Plan &plan) {
             const uint32_t Nb = tin.dims[0], C = tin.dims[1], Hi = tin.dims[2], Wi = tin.dims[3];
             const uint32_t Ho = (uint32_t)op.out_shape[1], Wo = (uint32_t)op.out_shape[2];
             if (op.resizeMode > 1 || (op.resizeMode == 1 && !op.centerResult && !op.alignCorners)) return false;
+            // The wire nearest mode floors an unshifted coordinate. MPS
+            // rounds nearest (ties up). Centered integer expansion is the
+            // case where these pick the same source pixel at every index.
+            if (op.resizeMode == 0 && (Hi != Ho || Wi != Wo) &&
+                (!op.centerResult || op.alignCorners || Ho%Hi || Wo%Wi)) {
+                plan.reason = "nearest-coordinates";
+                return false;
+            }
             uint16_t out_tid = add_interm(Nb * C * Ho * Wo * 2u, Nb, C, Ho, Wo);
             x1e_npu_graph_op_t gop{};
             gop.opcode = X1E_NPU_GOP_RESIZE;
@@ -1137,7 +1173,9 @@ static bool compile(Graph &rec, Plan &plan) {
         auto it = tmap.find(slot.key);
         if (it == tmap.end()) return false;
         auto tm = it->second;
-        if (slot.type != fp32 && tm.is_nchw) tm = ensure_flat(tm);
+        // The host planar converter has one plane stride, not a batch
+        // stride. Emit NHWC on the DSP for multiple independent images.
+        if (tm.is_nchw && (slot.type != fp32 || tm.dims[0] != 1)) tm = ensure_flat(tm);
         slot.is_nchw_conv = tm.is_nchw;
         targets.push_back(tm);
     }

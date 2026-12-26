@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 namespace nm_npu {
-static bool stats;
+static bool stats, allowFP32;
 static thread_local NMNPUDecision last;
 static thread_local NMNPUProfile lastProfile;
 static char routesKey;
@@ -25,12 +25,22 @@ struct Route {
     Loaded loaded;
     NMNPUDecision decision{};
     NMNPUProfile profile{};
-    std::array<double,15> verifiedPeak{};
+    struct Range {
+        double high = 0, low = INFINITY;
+        bool zero = false;
+        void observe(double peak) {
+            high = std::max(high,peak);
+            if (peak) low = std::min(low,peak);
+            zero = peak == 0;
+        }
+    };
+    std::array<Range,15> ranges{};
     std::array<NMNPUTimings,3> parts{};
     std::vector<uint8_t> timingBytes;
     std::array<double,3> gpu{}, npu{};
     unsigned samples = 0;
-    bool rejected = false;
+    uint64_t generation = 0, age = 0;
+    bool rejected = false, due = false;
     id<MTLCommandQueue> timingQueue = nil;
     MatrixView timingOutput;
     void finishTiming() {
@@ -45,6 +55,25 @@ struct Route {
         decision.eligible = 0;
         std::vector<uint8_t>().swap(plan.weights);
         std::vector<uint8_t>().swap(plan.wire);
+    }
+    void beginCall() {
+        auto current = Session::shared().generation.load();
+        if (current != generation) {
+            generation = current;
+            if (rejected && !strcmp(decision.reason,"slower")) {
+                plan = {};
+                rejected = false;
+            }
+            age = samples = 0;
+            ranges = {};
+            profile.warm = {};
+            decision.eligible = 0;
+            decision.gpu_us = decision.npu_us = decision.cosine = decision.l2 = 0;
+            finishTiming();
+        }
+        ++age;
+        due |= samples < 4 || age == 5 || (age >= 8 && age <= 512 && std::has_single_bit(age)) ||
+               (age-1)%1000 == 0;
     }
 };
 } // namespace nm_npu
@@ -86,10 +115,16 @@ static bool enabled() {
     uint32_t size = sizeof path;
     if (_NSGetExecutablePath(path,&size) || !strncmp(path,"/System/",8) || !strncmp(path,"/usr/",5) ||
         !strncmp(path,"/Library/Apple/",15) || !strncmp(path,"/Applications/Utilities/",24)) return false;
-    if (env) return true;
-    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:@(prefs)] error:nil];
-    id list = plist[@"EnabledProcesses"];
-    return [list isKindOfClass:NSArray.class] && [list containsObject:@(name)];
+    const char *fp = getenv("NM_NPU_FP32");
+    NSDictionary *plist = nil;
+    if (!env || !fp) plist = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:@(prefs)] error:nil];
+    auto listed = [&](NSString *key) {
+        id list = plist[key];
+        return [list isKindOfClass:NSArray.class] && [list containsObject:@(name)];
+    };
+    if (!env && !listed(@"EnabledProcesses")) return false;
+    allowFP32 = fp ? !strcmp(fp,"1") : listed(@"ReducedPrecisionProcesses");
+    return true;
 }
 static void report(NMNPUDecision &d, const char *reason, const Route *route = nullptr) {
     const Plan *p = route ? &route->plan : nullptr;
@@ -209,7 +244,7 @@ struct Bindings {
         return executable ? returned : [returned objectsForKeys:targets notFoundMarker:NSNull.null];
     }
     bool build(Plan &p, NSArray<MPSGraphTensorData *> *results) const {
-        if (matrix) return matrix->build(p);
+        if (matrix) return matrix->build(p,allowFP32);
         Graph g;
         std::unordered_set<Key> seen;
         if (results && results.count != targets.count) return false;
@@ -229,7 +264,7 @@ struct Bindings {
             if (!seen.count(key)) return false;
             p.inputs.push_back({key,shapeOf(inputs[i].shape),inputs[i].dataType});
         }
-        try { return compile(g,p); }
+        try { return compile(g,p,allowFP32); }
         catch (const std::length_error &) { p.reason = "plan-too-large"; return false; }
     }
 };
@@ -241,7 +276,7 @@ static NSArray *shapeArray(const Shape &shape) {
 }
 struct Trial {
     std::array<double,15> peak{};
-    bool growth = false;
+    const char *shift = nullptr;
     const char *refusal = nullptr;
     NMNPUTimings time{};
 };
@@ -273,6 +308,8 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
     // contract before packing instead of waiting behind another graph.
     std::unique_lock guard(s.mutex,std::try_to_lock);
     if (!guard) return EAGAIN;
+    // Another graph may have disconnected while we ran the GPU reference.
+    if (r.generation != s.generation) return EAGAIN;
     if (now() < s.retry) return EPIPE;
     if (s.client && !s.ready) {
         if (int e = s.connect()) return e;
@@ -302,7 +339,14 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
             trial.refusal = "input-range";
             return 0;
         }
-        if (r.samples >= 4 && trial.peak[i] > 2*r.verifiedPeak[i]) trial.growth = true;
+        if (r.samples >= 4) {
+            const auto &range = r.ranges[i];
+            double value = trial.peak[i];
+            if ((value == 0) != range.zero) trial.shift = "input-zero-change";
+            else if (value > 2*range.high) trial.shift = "input-growth";
+            else if (value && value < range.low/8) trial.shift = "input-shrink";
+            if (trial.shift) r.due = true;
+        }
     }
     trial.time.convert_us = (now()-begin)/1000.;
     if (!loaded) {
@@ -344,7 +388,7 @@ static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __
         }
     }
     buffers = storage;
-    verify |= trial.growth;
+    verify |= trial.shift != nullptr;
     if (b.destinations && (!verify || r.samples < 4)) {
         for (size_t i = 0; i < p.outputs.size(); ++i) {
             id<MTLBuffer> out = storage[i];
@@ -433,12 +477,13 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
     auto &d = r.decision;
     ++d.calls;
     d.compared = d.used = 0;
+    r.beginCall();
     if (r.rejected) {
         report(d,d.reason,&r);
         guard.unlock();
         return original();
     }
-    bool verify = r.samples < 4 || (d.calls-1)%1000 == 0;
+    bool verify = r.due;
     double overhead = double(now()-start)/1000;
     double gpu = 0;
     id reference = nil;
@@ -486,9 +531,9 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
         guard.unlock();
         return verify ? reference : original();
     }
-    if (trial.growth) {
+    if (trial.shift) {
         if (!verify && !referenceRun()) return reference;
-        ++r.profile.growth_checks;
+        if (!strcmp(trial.shift,"input-growth")) ++r.profile.growth_checks;
         verify = true;
     }
     if (!verify) {
@@ -505,8 +550,8 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
         report(d,loose ? "reference-only" : "mismatch",&r);
         return reference;
     }
-    for (size_t i = 0; i < r.plan.inputs.size(); ++i)
-        r.verifiedPeak[i] = std::max(r.verifiedPeak[i],trial.peak[i]);
+    r.due = false;
+    for (size_t i = 0; i < r.plan.inputs.size(); ++i) r.ranges[i].observe(trial.peak[i]);
     if (r.samples < 4) {
         if (r.samples) {
             r.gpu[r.samples-1] = gpu;
@@ -527,7 +572,7 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
             d.gpu_us = gpu; d.npu_us = npu;
             report(d,r.samples == 1 ? "verified" : "warm",&r);
         }
-    } else report(d,trial.growth ? "input-growth" : "rechecked",&r);
+    } else report(d,trial.shift ?: "rechecked",&r);
     return reference;
 }
 static void commitMatrix(const MatrixJob &job, id<MTLCommandBuffer> cb, Original submit) {
@@ -625,7 +670,41 @@ void nm_npu_install(id<MTLDevice> device) {
         }
     });
 }
+#if NM_V2_HOST_TEST
+// Real NativeMetal queue and command buffer, host transport (no GPU).
+// Exercise the actual deferred encoding boundary, not the Apple simulator's
+// public commit hook. The tablet checker verifies the GEMM bytes.
+extern "C" bool nm_npu_test_implicit(id<MTLDevice> device) {
+    using namespace nm_npu;
+    nm_npu_install(device);
+    auto q = [device newCommandQueue];
+    for (bool scheduled : {true,false}) {
+        auto cb = q.commandBuffer;
+        if (objc_getAssociatedObject(cb,&pendingKey) != NSNull.null || !idle()) return false;
+        __block unsigned calls = 0;
+        Pending work = ^(id<MTLCommandBuffer> buffer, Original submit) {
+            if (submit && buffer.status == MTLCommandBufferStatusNotEnqueued) ++calls;
+            if (submit) submit();
+        };
+        objc_setAssociatedObject(cb,&pendingKey,work,OBJC_ASSOCIATION_COPY);
+        if (scheduled) [cb waitUntilScheduled];
+        else [cb waitUntilCompleted];
+        {
+            std::lock_guard lock(submissionLock);
+            if (![submitted containsObject:cb]) return false;
+        }
+        [cb waitUntilCompleted];
+        if (calls != 1 || cb.status != MTLCommandBufferStatusCompleted || !idle()) return false;
+    }
+    return true;
+}
+#endif
 #if OPD_NPU_SIMULATOR
+extern "C" void nm_npu_test_disconnect() {
+    auto &s = nm_npu::Session::shared();
+    std::lock_guard guard(s.mutex);
+    s.disconnect();
+}
 extern "C" uint64_t nm_npu_test_next_info() {
     auto &s = nm_npu::Session::shared();
     std::lock_guard guard(s.mutex);

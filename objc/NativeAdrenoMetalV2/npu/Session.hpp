@@ -11,7 +11,8 @@ inline uint64_t now() { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 struct Session {
     std::mutex mutex;
     opd_npu_client *client = nullptr;
-    uint64_t generation = 1, retry = 0, nextInfo = 0;
+    std::atomic<uint64_t> generation{1};
+    uint64_t retry = 0, nextInfo = 0;
     bool ready = false, simulated = false;
 
     static Session &shared() {

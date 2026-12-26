@@ -25,6 +25,7 @@ static NMNPUProfile (*profile)();
 static NMNPUDecision (*decision)();
 static int (*pollReady)();
 #if OPD_NPU_SIMULATOR
+static void (*disconnectSession)();
 static bool (*exportPlan)(MPSGraph *, NSDictionary *, NSArray *, NSString *);
 static uint64_t (*nextInfo)();
 #endif
@@ -55,6 +56,7 @@ static std::vector<float> read(Data td) {
     [td.mpsndarray readBytes:result.data() strideBytes:nullptr];
     return result;
 }
+#if OPD_NPU_SIMULATOR
 static bool same(Data td, const std::vector<float> &expected) {
     if (!td || count(td.shape) != expected.size()) return false;
     auto output = read(td);
@@ -64,7 +66,6 @@ static bool same(Data td, const std::vector<float> &expected) {
     return q.acceptable();
 }
 
-#if OPD_NPU_SIMULATOR
 static std::vector<IMP> implementations() {
     std::vector<IMP> result;
     auto queue = [device newCommandQueue];
@@ -91,6 +92,7 @@ static bool setup() {
     if (!install) return false;
     install(device);
     exportPlan = (decltype(exportPlan))dlsym(library,"nm_npu_export_plan");
+    disconnectSession = (decltype(disconnectSession))dlsym(library,"nm_npu_test_disconnect");
     nextInfo = (decltype(nextInfo))dlsym(library,"nm_npu_test_next_info");
     bool same = implementations() == before;
     bool off = !getenv("NM_NPU_OFFLOAD") || strcmp(getenv("NM_NPU_OFFLOAD"),"1");
@@ -145,105 +147,95 @@ static bool fallbackOK(const NMNPUDecision &d) {
     return !d.used && !d.compared && !strcmp(d.reason,"EPIPE") && !profile().submissions;
 }
 
+#include "Review.hpp"
+#include "Oracle.hpp"
+
 // A recycled DSP process can defer any sample, including the first one
 // after qualification. Check the GPU result, but replace the lost timing.
 struct Samples {
     int count = 0;
-    unsigned eagain = 0;
-    uint64_t deadline = 0;
+    RetryWindow retry;
     std::vector<double> wall;
+    Oracle oracle;
 
     bool record(const char *label, const NMNPUDecision &d, double us) {
-        if (!gpuOnly && !noDaemon && !strcmp(d.reason,"EAGAIN")) {
-            ++eagain;
-            uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-            if (!deadline) deadline = now + 5*NSEC_PER_SEC;
-            if (now < deadline) usleep(std::min<uint64_t>(100000,(deadline-now)/1000));
-            if (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline) return true;
-            printf("FAIL %s reason=EAGAIN eagain=%u samples=%d timeout_ms=5000\n",label,eagain,count);
-            return false;
-        }
-        deadline = 0;
-        if (count >= (gpuOnly || noDaemon ? 1 : 4)) wall.push_back(us);
+        if (!gpuOnly && !noDaemon && !strcmp(d.reason,"EAGAIN")) return retry.wait(label,count);
+        retry.deadline = 0;
+        if (count >= (gpuOnly || noDaemon ? 1 : 4) && !d.compared) wall.push_back(us);
         ++count;
         return true;
     }
 };
 static void printDecision(bool ok, const char *label, const NMNPUDecision &d, const NMNPUProfile &p,
                           const Samples &samples, bool used) {
-    double returned = median(samples.wall);
+    double returned = samples.wall.empty() ? 0 : median(samples.wall);
     if (gpuOnly || noDaemon) {
-        printf("%s %s GPU-only=%.1fus%s\n",ok?"PASS":"FAIL",label,returned,
-               noDaemon ? (ok ? " fallback=EPIPE" : " fallback-check-failed") : "");
+        printf("%s %s GPU-only=%.1fus%s%s npu_checked=%u worst_l2=%.8g\n",ok?"PASS":"FAIL",label,
+               returned,noDaemon?" fallback=":"",noDaemon?d.reason:"",samples.oracle.checked,samples.oracle.worst.l2);
         return;
     }
     auto &t = p.warm;
     printf("%s %s%s GPU-only=%.1fus Metal + NPU=%.1fus convert=%.1fus submit=%.1fus DSP=%.1fus wake=%.1fus "
            "convert_back=%.1fus weights=%uB scratch=%uB arena=%uB vtcm=%uB returned=%.1fus used=%d "
-           "cosine=%.7f L2=%.6g eagain=%u samples=%d reason=%s\n",ok?"PASS":"FAIL",label,d.simulated?" [sim]":"",
+           "cosine=%.7f L2=%.6g eagain=%u samples=%d npu_checked=%u worst_l2=%.8g min_cosine=%.8f exact=%u reason=%s\n",ok?"PASS":"FAIL",label,d.simulated?" [sim]":"",
            d.gpu_us,d.npu_us,t.convert_us,t.submit_us,t.dsp_us,t.wake_us,t.convert_back_us,
            p.weight_bytes,p.scratch_bytes,p.arena_bytes,p.vtcm_bytes,returned,used,d.cosine,d.l2,
-           samples.eagain,samples.count,d.reason);
+           samples.retry.count,samples.count,samples.oracle.checked,samples.oracle.worst.l2,
+           samples.oracle.worst.cosine,samples.oracle.worst.exact,d.reason);
 }
-static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *targets, int runs = 7,
-                  bool supplied = false, bool executable = false) {
+static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *targets, int runs = samplesPerCase,
+                  bool supplied = false, bool executable = false, bool variant = false,
+                  MPSGraphCompilationDescriptor *options = nil) {
     auto q = [device newCommandQueue];
     NSMutableDictionary *dest = [NSMutableDictionary dictionary];
     if (supplied) for (Tensor t in targets) dest[t] = data(t.shape);
     MPSGraphExecutable *exe = nil;
-    NSArray *inputs = nil;
     if (executable) {
         auto types = [NSMutableDictionary dictionary];
         for (Tensor t in feeds) types[t] = [[MPSGraphShapedType alloc] initWithShape:feeds[t].shape dataType:t.dataType];
         exe = [g compileWithDevice:[MPSGraphDevice deviceWithMTLDevice:device] feeds:types targetTensors:targets
-                 targetOperations:nil compilationDescriptor:nil];
-        inputs = [feeds objectsForKeys:exe.feedTensors notFoundMarker:(id)NSNull.null];
-    }
-    std::vector<std::vector<float>> expected;
-    // An explicit wait descriptor forces the unmodified Metal path. This is
-    // independent of the later synchronous calls under test, even on EPIPE.
-    if (noDaemon) {
-        auto desc = [MPSGraphExecutionDescriptor new];
-        desc.waitUntilCompleted = YES;
-        auto gpu = [g runAsyncWithMTLCommandQueue:q feeds:feeds targetTensors:targets targetOperations:nil executionDescriptor:desc];
-        for (Tensor t in targets) {
-            if (!gpu[t]) { printf("FAIL %s missing GPU reference\n",label); return false; }
-            expected.push_back(read(gpu[t]));
-        }
+                 targetOperations:nil compilationDescriptor:options];
+        if (!exe) { printf("FAIL %s executable compilation\n",label); return false; }
     }
     NMNPUDecision last{};
     bool ok = true, checked = false, used = false;
     Samples samples;
     while (samples.count < runs) @autoreleasepool {
+        auto live = freshFeeds(feeds,samples.count);
+        auto ref = gpuReference(g,q,live,targets);
+        NSArray *inputs = exe ? [live objectsForKeys:exe.feedTensors notFoundMarker:(id)NSNull.null] : nil;
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         Results r;
         if (exe) {
             auto values = [exe runWithMTLCommandQueue:q inputsArray:inputs resultsArray:nil executionDescriptor:nil];
             r = [NSDictionary dictionaryWithObjects:values forKeys:exe.targetTensors];
         } else if (supplied) {
-            [g runWithMTLCommandQueue:q feeds:feeds targetOperations:nil resultsDictionary:dest]; r = dest;
-        } else r = [g runWithMTLCommandQueue:q feeds:feeds targetTensors:targets targetOperations:nil];
+            [g runWithMTLCommandQueue:q feeds:live targetOperations:nil resultsDictionary:dest]; r = dest;
+        } else r = [g runWithMTLCommandQueue:q feeds:live targetTensors:targets targetOperations:nil];
         double us = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
         last = decision();
-        if (noDaemon) ok &= fallbackOK(last);
         checked |= last.compared; used |= last.used;
-        for (NSUInteger j = 0; j < targets.count; ++j) {
-            auto td = r[targets[j]];
-            if (!td || td.dataType != [(MPSGraphTensor *)targets[j] dataType]) {
-                printf("FAIL %s result type\n",label); return false;
-            }
-            if (noDaemon) {
-                auto got = read(td);
-                ok &= got.size() == expected[j].size() && !memcmp(got.data(),expected[j].data(),got.size()*4);
-            }
-            else if (j == expected.size()) expected.push_back(read(td));
-            else if (!same(td,expected[j])) ok = false;
+        if (!samples.oracle.answers(ref,r,targets,last.used)) {
+            printf("FAIL %s sample=%d reason=%s worst_l2=%.8g min_cosine=%.8f\n",label,samples.count+1,
+                   last.reason,samples.oracle.worst.l2,samples.oracle.worst.cosine);
+            ok = false;
         }
         if (!samples.record(label,last,us)) return false;
     }
-    if (gpuOnly || noDaemon) ok &= !checked && !used;
-    else ok &= checked && last.cosine >= 0.9995 && last.l2 <= 0.01 &&
-            ((!strcmp(last.reason,"verified-fast") && used && last.npu_us <= .90*last.gpu_us) ||
+    const bool discrete = !strcmp(last.reason,"fp32-discrete");
+    const bool consent = !strcmp(last.reason,"fp32-needs-consent") && !expectsFP32();
+    if (gpuOnly || discrete || consent) ok &= !checked && !used && !profile().submissions;
+    else if (noDaemon) ok &= fallbackOK(last) && !checked && !used;
+    else if (variant && !checked) {
+        // Some operations (notably convolutions) are explicitly batch-one.
+        // The fallback still has to reproduce the GPU for every input.
+        ok &= !used && (!strcmp(last.reason,"conv bad out_shape") || !strcmp(last.reason,"unsupported") ||
+                        !strcmp(last.reason,"nearest-coordinates") || !strcmp(last.reason,"ENOTSUP") ||
+                        !strcmp(last.reason,"plan-too-large"));
+    } else if (!strcmp(last.reason,"mismatch") || !strcmp(last.reason,"reference-only")) {
+        ok &= checked && !last.used && !last.eligible;
+    } else ok &= checked && last.cosine >= 0.9995 && last.l2 <= 0.01 &&
+            ((last.eligible && used && last.npu_us <= .90*last.gpu_us) ||
              (!strcmp(last.reason,"slower") && !used && last.npu_us > .90*last.gpu_us));
     printDecision(ok,label,last,profile(),samples,used);
     return ok;
@@ -277,14 +269,20 @@ static Tensor shuffle(MPSGraph *g, Tensor x, bool pixel) {
 }
 #include "Networks.hpp"
 
-static int networks(const char *name, NSString *directory = nil) {
+static int networks(const char *name, NSString *directory = nil, int batch = 1) {
     bool matched = false;
     int failures = 0;
     for (const auto &w : workloads) @autoreleasepool {
         if (name && strcmp(w.name,name)) continue;
         matched = true;
         Network net;
-        auto y = w.make(net);
+        auto workload = w;
+        std::string label(w.name);
+        if (batch != 1) {
+            workload.size -= batch == 2 ? 1 : 3;
+            label += "-n"+std::to_string(batch)+"-"+std::to_string(workload.size);
+        }
+        auto y = workload.make(net,batch);
 #if OPD_NPU_SIMULATOR
         if (directory) {
             NSString *base = [directory stringByAppendingPathComponent:@(w.name)];
@@ -297,7 +295,7 @@ static int networks(const char *name, NSString *directory = nil) {
 #else
         (void)directory;
 #endif
-        failures += !check(w.name,net.g,net.feeds,@[y]);
+        failures += !check(label.c_str(),net.g,net.feeds,@[y],samplesPerCase,false,false,batch != 1);
     }
     if (!matched) {
         fprintf(stderr,"unknown workload: %s; choose",name);
@@ -308,8 +306,7 @@ static int networks(const char *name, NSString *directory = nil) {
     return failures != 0;
 }
 
-static bool matrixCase(bool nd, bool half) {
-    constexpr int n = 16;
+static bool matrixCase(bool nd, bool half, int n = 16) {
     auto q = [device newCommandQueue];
     auto type = half ? MPSDataTypeFloat16 : f32;
     unsigned width = half ? 2 : 4;
@@ -320,78 +317,96 @@ static bool matrixCase(bool nd, bool half) {
     auto spec = [MPSNDArrayDescriptor descriptorWithDataType:type shape:@[@(n),@(n)]];
     NSMutableArray *m = [NSMutableArray array], *buffers = [NSMutableArray array];
     size_t off = nd ? 0 : 64;
-    for (int i = 0; i < 3; ++i) {
-        auto b = [device newBufferWithLength:off+n*n*4 options:MTLResourceStorageModeShared];
+    size_t bytes = nd ? [[[MPSNDArray alloc] initWithDevice:device descriptor:spec] resourceSize] : n*n*width;
+    std::vector<uint8_t> dense[4];
+    for (int i = 0; i < 4; ++i) {
+        auto b = [device newBufferWithLength:off+bytes options:MTLResourceStorageModeShared];
         memset(b.contents,0,b.length);
+        if (nd) dense[i].resize(n*n*width);
         [buffers addObject:b];
         if (nd) [m addObject:[[MPSNDArray alloc] initWithBuffer:b offset:off descriptor:spec]];
         else [m addObject:[[MPSMatrix alloc] initWithBuffer:b offset:off descriptor:desc]];
     }
-    auto values = [&](int i) { return (uint8_t *)[(id<MTLBuffer>)buffers[i] contents]+off; };
-    auto store = [&](int i,int idx,float v) {
-        if (half) ((__fp16 *)values(i))[idx] = v;
-        else ((float *)values(i))[idx] = v;
+    auto raw = [&](int i) { return (uint8_t *)[(id<MTLBuffer>)buffers[i] contents]+off; };
+    auto values = [&](int i) { return nd ? dense[i].data() : raw(i); };
+    auto encode = [&](id<MTLCommandBuffer> cb, int index) {
+        if (nd) [kernel encodeToCommandBuffer:cb sourceArrays:@[m[0],m[1]] destinationArray:m[index]];
+        else [mm encodeToCommandBuffer:cb leftMatrix:m[0] rightMatrix:m[1] resultMatrix:m[index]];
     };
-    auto get = [&](int i,int idx) { return half ? float(((__fp16 *)values(i))[idx]) : ((float *)values(i))[idx]; };
-    for (int i = 0; i < n; ++i) store(1,i*n+i,1);
+    auto label = std::string(nd?"nd-matrix-f":"matrix-f")+std::to_string(width*8);
+    if (n != 16) label += "-"+std::to_string(n);
     bool ok = true, compared = false;
     NMNPUDecision d{};
-    Samples samples;
-    auto label = std::string(nd?"nd-matrix-f":"matrix-f")+std::to_string(width*8);
     NMNPUProfile parts{};
-    for (int i = 0; i < 8;) @autoreleasepool {
+    Samples samples;
+    for (int i = 0; i < samplesPerCase+2;) @autoreleasepool {
+        bool dirty = i == samplesPerCase, handler = i == samplesPerCase+1;
+        for (int input = 0; input < 2; ++input) randomInput(values(input),n*n,type,i,input);
+        if (dirty) memset(values(0),0,width*n*n);
+        if (nd) for (int j : {0,1}) [(MPSNDArray *)m[j] writeBytes:values(j) strideBytes:nullptr];
+        auto gpu = q.commandBuffer;
+        // A handler before encode forces immediate GPU encoding.
+        [gpu addCompletedHandler:^(id<MTLCommandBuffer>) {}];
+        encode(gpu,3);
+        [gpu commit]; [gpu waitUntilCompleted];
+        if (gpu.status != MTLCommandBufferStatusCompleted || decision().used) return false;
+        uint8_t first[4];
+        memcpy(first,raw(0),width);
+        memset(raw(0),0xff,width);
+        memset(raw(2),0xff,bytes);
         auto start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        auto cb = [q commandBuffer];
-        if (i == 6) {
+        auto cb = q.commandBuffer;
+        if (dirty) {
             auto blit = [cb blitCommandEncoder];
-            [blit fillBuffer:buffers[0] range:NSMakeRange(off,width*n*n) value:0];
+            [blit fillBuffer:buffers[0] range:NSMakeRange(off,bytes) value:0];
             [blit endEncoding];
         }
-        store(0,0,-1); store(2,0,-2);
-        if (nd) [kernel encodeToCommandBuffer:cb sourceArrays:@[m[0],m[1]] destinationArray:m[2]];
-        else [mm encodeToCommandBuffer:cb leftMatrix:m[0] rightMatrix:m[1] resultMatrix:m[2]];
-        ok &= get(2,0) == -2;
-        store(0,0,i+1); // A post-encode write is visible when the buffer is committed.
+        encode(cb,2);
+        // A write after encoding but before submission must be visible.
+        memcpy(raw(0),first,width);
         __block unsigned completions = 0;
-        if (i == 7) [cb addCompletedHandler:^(id<MTLCommandBuffer>) { ++completions; }];
+        if (handler) [cb addCompletedHandler:^(id<MTLCommandBuffer>) { ++completions; }];
         [cb commit]; [cb waitUntilCompleted];
-        ok &= cb.status == MTLCommandBufferStatusCompleted && get(2,0) == (i == 6 ? 0 : i+1);
-        if (i < 6) {
-            d = decision(); parts = profile(); compared |= d.compared;
-            double us = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
-            if (!samples.record(label.c_str(),d,us)) return false;
-            if (noDaemon) ok &= fallbackOK(d);
-        }
-        if (noDaemon) {
-            // B is the identity. Verify all elements, including the dirty CB
-            // and the one with a completion handler.
-            for (int j = 0; j < n*n; ++j) ok &= get(2,j) == get(0,j);
-        }
-        if (i == 7) ok &= completions == 1;
-        // The dirty buffer and handler tests are deliberate GPU calls.
-        i = i < 6 ? samples.count : i+1;
+        double us = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
+        ok &= cb.status == MTLCommandBufferStatusCompleted && (!handler || completions == 1);
+        bool served = !dirty && !handler && decision().used;
+        if (nd) for (int j : {2,3}) [(MPSNDArray *)m[j] readBytes:values(j) strideBytes:nullptr];
+        ok &= samples.oracle.compare(values(3),values(2),type,n*n,served);
+        if (noDaemon) ok &= !memcmp(values(3),values(2),n*n*width);
+        samples.oracle.checked += served;
+        if (dirty || handler) { ++i; continue; }
+        d = decision(); parts = profile(); compared |= d.compared;
+        if (!samples.record(label.c_str(),d,us)) return false;
+        if (noDaemon && strcmp(d.reason,"fp32-needs-consent")) ok &= fallbackOK(d);
+        i = samples.count;
     }
-    if (gpuOnly || noDaemon) ok &= !compared && !d.used;
-    else ok &= compared && d.cosine >= 0.9995 && d.l2 <= 0.01 && (d.used || !strcmp(d.reason,"slower"));
-    printDecision(ok,label.c_str(),d,parts,samples,d.used);
+    if (gpuOnly || noDaemon) ok &= !compared && !samples.oracle.checked;
+    else if (!half && !strcmp(d.reason,"fp32-needs-consent"))
+        ok &= !compared && !samples.oracle.checked && !expectsFP32();
+    else ok &= compared && (samples.oracle.checked || !strcmp(d.reason,"slower") ||
+                             !strcmp(d.reason,"mismatch") || !strcmp(d.reason,"reference-only"));
+    printDecision(ok,label.c_str(),d,parts,samples,samples.oracle.checked != 0);
     return ok;
 }
-static int matrices() {
+static int matrices(int n = 16) {
     int failed = 0;
-    for (bool nd : {false,true}) for (bool half : {false,true}) failed += !matrixCase(nd,half);
+    for (bool nd : {false,true}) for (bool half : {false,true}) failed += !matrixCase(nd,half,n);
     return failed != 0;
 }
 
-static int cases() {
+static int cases(int batch = 1) {
     int failures = 0;
-    auto normal = @[@1,@6,@6,@4];
+    bool variant = batch > 1;
+    int side = batch == 1 ? 6 : batch == 2 ? 7 : 9;
+    auto normal = @[@(batch),@(side),@(side),@4];
+    std::string suffix = variant ? "-n"+std::to_string(batch)+"-"+std::to_string(side) : "";
     auto test = [&](const char *name, auto make, NSArray *shape = nil) {
         @autoreleasepool {
             auto g = [MPSGraph new];
             auto dims = shape ?: normal;
             auto x = [g placeholderWithShape:dims dataType:f32 name:nil];
             auto y = make(g,x);
-            if (!check(name,g,@{x:data(dims)},@[y])) ++failures;
+            if (!check((name+suffix).c_str(),g,@{x:data(dims)},@[y],samplesPerCase,false,false,variant)) ++failures;
         }
     };
 #define CASE(name, expr) test(name, [](MPSGraph *g, Tensor x) { return (expr); })
@@ -413,10 +428,10 @@ static int cases() {
     CASE("max",[g maximumWithPrimaryTensor:x secondaryTensor:[g constantWithScalar:.25 dataType:f32] name:nil]);
     test("last-dimension-broadcast",[](MPSGraph *g, Tensor x) {
         return [g additionWithPrimaryTensor:x secondaryTensor:weights(g,@[@4]) name:nil];
-    },@[@2,@3,@4,@4]);
+    },@[@(batch),@3,@5,@4]);
     test("general-broadcast",[](MPSGraph *g, Tensor x) {
         return [g additionWithPrimaryTensor:x secondaryTensor:weights(g,@[@1,@3,@1,@4]) name:nil];
-    },@[@1,@3,@4,@4]);
+    },@[@(batch),@3,@5,@4]);
     CASE("softmax",[g softMaxWithTensor:x axis:-1 name:nil]);
     CASE("sum",[g reductionSumWithTensor:x axis:1 name:nil]);
     CASE("reduce-max",[g reductionMaximumWithTensor:x axis:2 name:nil]);
@@ -430,7 +445,7 @@ static int cases() {
     CASE("dwconv",depthwise(g,x));
     CASE("pool-avg",pool(g,x,false));
     CASE("pool-max",pool(g,x,true));
-    CASE("pool-global",pool(g,x,false,6));
+    CASE("pool-global",pool(g,x,false,x.shape[1].intValue));
     CASE("nearest",resize(g,x,true));
     CASE("bilinear",resize(g,x,false));
     CASE("align-corners",resize(g,x,false,true));
@@ -441,7 +456,7 @@ static int cases() {
     CASE("depth-to-space",shuffle(g,x,false));
     CASE("tile",([g tileTensor:x withMultiplier:@[@1,@1,@2,@1] name:nil]));
     CASE("concat",([g concatTensors:@[x,x,x,x,x] dimension:3 name:nil]));
-    CASE("reshape",([g reshapeTensor:x withShape:@[@36,@4] name:nil]));
+    CASE("reshape",([g reshapeTensor:x withShape:@[@(-1),@4] name:nil]));
     CASE("norm",([g normalizationWithTensor:x meanTensor:weights(g,@[@4]) varianceTensor:[g constantWithScalar:1 shape:@[@4] dataType:f32]
            gammaTensor:weights(g,@[@4]) betaTensor:weights(g,@[@4]) epsilon:1e-5 name:nil]));
     CASE("folded-pad",depthwise(g,[g padTensor:x withPaddingMode:MPSGraphPaddingModeZero
@@ -466,17 +481,17 @@ static int cases() {
         int32_t indices[] = {3,0,2};
         auto idx = [g constantWithData:[NSData dataWithBytes:indices length:sizeof(indices)] shape:@[@3] dataType:MPSDataTypeInt32];
         return [g gatherWithUpdatesTensor:x indicesTensor:idx axis:1 batchDimensions:0 name:nil];
-    },@[@4,@8]);
+    },@[@(variant ? 5 : 4),@8]);
     test("gemm",[](MPSGraph *g, Tensor x) {
         return [g matrixMultiplicationWithPrimaryTensor:x secondaryTensor:weights(g,@[@8,@5]) name:nil];
-    },@[@4,@8]);
+    },@[@(variant ? 5 : 4),@8]);
     test("batch-matmul",[](MPSGraph *g, Tensor x) {
-        return [g matrixMultiplicationWithPrimaryTensor:x secondaryTensor:weights(g,@[@2,@8,@5]) name:nil];
-    },@[@2,@4,@8]);
+        return [g matrixMultiplicationWithPrimaryTensor:x secondaryTensor:weights(g,@[x.shape[0],@8,@5]) name:nil];
+    },@[@(batch),@(variant ? 5 : 4),@8]);
     CASE("super-resolution",shuffle(g,[g reLUWithTensor:conv(g,x,3,12) name:nil],true));
     CASE("face-tracking",conv(g,depthwise(g,[g reLUWithTensor:conv(g,x,1,8) name:nil]),1,4));
     CASE("segmentation",[g softMaxWithTensor:resize(g,conv(g,x,3,3),false) axis:-1 name:nil]);
-    CASE("classification",[g softMaxWithTensor:pool(g,conv(g,x,1,8),false,6) axis:3 name:nil]);
+    CASE("classification",[g softMaxWithTensor:pool(g,conv(g,x,1,8),false,x.shape[1].intValue) axis:3 name:nil]);
 #undef CASE
     @autoreleasepool {
         auto g = [MPSGraph new];
@@ -484,11 +499,11 @@ static int cases() {
         auto y = [g reLUWithTensor:x name:nil];
         auto feeds = @{x:data(normal)};
         auto z = [g reductionArgMaximumWithTensor:x axis:3 name:nil];
-        failures += !check("multi-output",g,feeds,@[y,z]);
-        failures += !check("supplied",g,feeds,@[y],7,true);
-        failures += !check("executable",g,feeds,@[y],7,false,true);
+        failures += !check(("multi-output"+suffix).c_str(),g,feeds,@[y,z]);
+        failures += !check(("supplied"+suffix).c_str(),g,feeds,@[y],samplesPerCase,true);
+        failures += !check(("executable"+suffix).c_str(),g,feeds,@[y],samplesPerCase,false,true);
     }
-    return (failures + matrices()) != 0;
+    return (failures + matrices(variant ? 11+2*batch : 16)) != 0;
 }
 
 #if OPD_NPU_SIMULATOR
@@ -512,19 +527,25 @@ static int stress() {
     bool ok = true;
     for (int i = 0; i < 10100; ++i) @autoreleasepool {
         if (i == 100) start = footprint();
-        ((float *)b.contents)[0] = i % 16;
+        float value = 1 + (i%16)/32.f;
+        ((float *)b.contents)[0] = value;
         auto out = [g runWithMTLCommandQueue:q feeds:feeds targetTensors:@[y] targetOperations:nil][y];
         auto d = decision();
-        if (d.used) ++routed;
+        if (d.used) {
+            auto ref = gpuReference(g,q,feeds,@[y])[y];
+            ok &= same(out,read(ref));
+            ++routed;
+        }
         if (!strcmp(d.reason,"rechecked")) {
-            ok &= i % 1000 == 0 && d.compared;
+            bool early = i == 4 || (i >= 7 && i <= 511 && std::has_single_bit(unsigned(i+1)));
+            ok &= (early || i % 1000 == 0) && d.compared;
             ++rechecks;
         }
-        if (read(out)[0] != i%16) ok = false;
+        if (read(out)[0] != value) ok = false;
     }
     size_t end = footprint();
-    ok &= start && end && end <= start+8*1024*1024 && rechecks == 10 && routed;
-    printf("%s 10000 runs after 100 warmup, footprint delta=%lld B, routed=%d rechecks=%d\n",
+    ok &= start && end && end <= start+8*1024*1024 && rechecks == 18 && routed;
+    printf("%s 10000 runs after 100 warmup, footprint delta=%lld B, npu_checked=%d rechecks=%d\n",
            ok?"PASS":"FAIL",(long long)end-(long long)start,routed,rechecks);
     return !ok;
 }
@@ -611,7 +632,9 @@ static int threads() {
                 auto ref = read(input);
                 for (float &v : ref) v = -v;
                 auto out = [g runWithMTLCommandQueue:q feeds:@{x:input} targetTensors:@[y] targetOperations:nil][y];
-                if (decision().compared) ++comparisons;
+                auto d = decision();
+                if (d.compared) ++comparisons;
+                if (d.used) ref = read(gpuReference(g,q,@{x:input},@[y])[y]);
                 if (!same(out,ref)) ++errors;
             }
         }
@@ -715,8 +738,11 @@ static bool rangeCase(MPSDataType type) {
         return decision();
     };
     bool ok = true;
+    Oracle oracle;
     auto expect = [&](const char *reason, uint64_t n) {
+        auto ref = gpuReference(g,q,feeds,@[x,y]);
         auto d = run();
+        if (d.used) ok &= oracle.answers(ref,outputs,@[x,y],true);
         if (strcmp(d.reason,reason) || profile().submissions != n) {
             fprintf(stderr,"expected %s / %llu, saw %s / %llu\n",reason,n,d.reason,profile().submissions);
             ok = false;
@@ -761,7 +787,8 @@ static bool rangeCase(MPSDataType type) {
     ok &= expect("verified-fast",10).used && get(outY,98) == 20000;
     auto p = profile();
     ok &= p.output_nonfinite == 1 && p.input_nonfinite == 2 && p.growth_checks == 1;
-    printf("%s per-call f%u peaks, growth recheck, nonfinite input/output, recovery\n",ok?"PASS":"FAIL",type & 255);
+    printf("%s per-call f%u peaks, growth recheck, nonfinite input/output, recovery npu_checked=%u worst_l2=%.8g\n",
+           ok?"PASS":"FAIL",type & 255,oracle.checked,oracle.worst.l2);
     return ok;
 }
 
@@ -826,6 +853,8 @@ static int refusals() {
 }
 #endif
 
+#include "Policy.hpp"
+
 static int basic() {
     auto g = [MPSGraph new];
     auto shape = @[@4,@8];
@@ -846,7 +875,16 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1],"no-daemon")) { noDaemon = true; return cases(); }
     if (!gpuOnly && !waitForReady()) return 1;
     if ((argc == 2 || argc == 3) && !strcmp(argv[1],"bench")) return networks(argc == 3 ? argv[2] : nullptr);
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1],"review")) return review(argc == 3 ? argv[2] : nullptr);
     if (argc > 1 && !strcmp(argv[1],"matrix")) return matrices();
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1],"variants")) {
+        int failed = 0;
+        for (int batch : {2,3}) @autoreleasepool {
+            if (argc == 2 || !strcmp(argv[2],"small")) failed |= cases(batch);
+            if (argc == 2 || strcmp(argv[2],"small")) failed |= networks(argc == 3 ? argv[2] : nullptr,nil,batch);
+        }
+        return failed;
+    }
 #if OPD_NPU_SIMULATOR
     if (argc > 1 && !strcmp(argv[1],"stress")) return stress();
     if (argc > 1 && !strcmp(argv[1],"varied")) return varied();
@@ -854,9 +892,15 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1],"ranges")) return ranges();
     if (argc > 1 && !strcmp(argv[1],"refusals")) return refusals();
 #endif
+    if (argc == 2 && !strcmp(argv[1],"precision")) return precision();
+#if OPD_NPU_SIMULATOR
+    if (argc == 2 && !strcmp(argv[1],"rechecks")) return rechecks();
+#else
+    if (argc == 2 && !strcmp(argv[1],"implicit")) return implicitSubmission();
+#endif
     if (argc == 1) return cases();
     if (argc == 2 && !strcmp(argv[1],"basic")) return basic();
-    fprintf(stderr,"usage: npu_metal_check [no-daemon | matrix | bench [name]]\nbench names:");
+    fprintf(stderr,"usage: npu_metal_check [no-daemon | matrix | precision | review [name] | implicit | variants [small|name] | bench [name]]\nbench names:");
     for (auto &w : workloads) fprintf(stderr," %s",w.name);
     fputc('\n',stderr);
     return 64;

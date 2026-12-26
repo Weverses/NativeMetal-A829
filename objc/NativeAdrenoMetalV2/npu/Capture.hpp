@@ -237,7 +237,11 @@ static void installBuilders() {
         return ^id(id g,id d,id f,id t,id o,id desc) {
             using Fn = id (*)(id,SEL,id,id,id,id,id);
             id e = Fn(p)(g,s,d,f,t,o,desc);
-            if (e && !depth && ![o count] && !desc && object_getClass(g) == objc_getClass("MPSGraph"))
+            // A fast-math hint (including the Winograd-only FP16 bit) is
+            // not consent to change the precision of graph inputs/outputs.
+            MPSGraphCompilationDescriptor *options = desc;
+            if (e && !depth && ![o count] && !options.compilationCompletionHandler &&
+                !options.callables.count && object_getClass(g) == objc_getClass("MPSGraph"))
                 objc_setAssociatedObject(e,&executableKey,@YES,OBJC_ASSOCIATION_RETAIN);
             return e;
         };

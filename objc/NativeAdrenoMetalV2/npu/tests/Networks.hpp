@@ -48,7 +48,7 @@ struct Network {
         // 64-channel spatial blocks, then project to four RGB subpixels.
         x = layer(x,32,3);
         for (int i = 0; i < 3; ++i) {
-            if (n == 256) x = layer(x,64);
+            if (n <= 256) x = layer(x,64);
             x = layer(spatial(x),32);
         }
         return shuffle(g,layer(x,12,1,1,false),true);
@@ -66,7 +66,7 @@ struct Network {
         x = layer(spatial(skip,2),48);
         x = layer(spatial(x,2),96);
         for (int i = 0; i < 3; ++i) x = layer(spatial(x),96);
-        x = up(layer(x,24),n/2);
+        x = up(layer(x,24),skip.shape[1].intValue);
         x = [g concatTensors:@[x,skip] dimension:3 name:nil];
         x = layer(spatial(x),32);
         return [g softMaxWithTensor:up(layer(x,8,1,1,false),n) axis:3 name:nil];
@@ -77,10 +77,12 @@ struct Network {
             x = layer(spatial(x,2),c);
             x = layer(spatial(x),c);
         }
-        x = [g reshapeTensor:x withShape:@[@1,@3456] name:nil];
-        auto w = filters(@[@3456,@136],3456);
+        NSNumber *batch = x.shape[0];
+        int features = int(count(x.shape)/batch.unsignedIntegerValue);
+        x = [g reshapeTensor:x withShape:@[batch,@(features)] name:nil];
+        auto w = filters(@[@(features),@136],features);
         x = [g matrixMultiplicationWithPrimaryTensor:x secondaryTensor:w name:nil];
-        return [g reshapeTensor:x withShape:@[@1,@68,@2] name:nil];
+        return [g reshapeTensor:x withShape:@[batch,@68,@2] name:nil];
     }
 };
 
@@ -89,13 +91,13 @@ struct Workload {
     const char *name;
     Family family;
     int size;
-    Tensor make(Network &net) const {
+    Tensor make(Network &net, int batch = 1) const {
         if (family == Family::Gemm) {
-            auto shape = @[@(size),@(size)];
+            auto shape = batch == 1 ? @[@(size),@(size)] : @[@(batch),@(size),@(size)];
             auto a = net.input(shape), b = net.input(shape);
             return [net.g matrixMultiplicationWithPrimaryTensor:a secondaryTensor:b name:nil];
         }
-        auto x = net.input(@[@1,@(size),@(size),@3]);
+        auto x = net.input(@[@(batch),@(size),@(size),@3]);
         switch (family) {
             case Family::SR: return net.superResolution(x,size);
             case Family::Mobile: return net.backbone(x);

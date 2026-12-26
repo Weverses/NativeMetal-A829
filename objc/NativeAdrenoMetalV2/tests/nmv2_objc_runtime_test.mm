@@ -6304,6 +6304,14 @@ static void test_wave_e5_real_msaa_depth_stencil_resolve(id<MTLDevice> dev) {
     printf("PASS: test_wave_e5_real_msaa_depth_stencil_resolve\n");
 }
 
+#if NM_A829_NPU
+extern "C" bool nm_npu_test_implicit(id<MTLDevice>);
+static void test_npu_implicit_submission(id<MTLDevice> dev) {
+    assert(nm_npu_test_implicit(dev));
+    printf("PASS: test_npu_implicit_submission\n");
+}
+#endif
+
 int main() {
     unsigned selectedTests = 0;
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
@@ -6311,6 +6319,10 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+#if NM_A829_NPU
+        if (getenv("NM_NPU_OFFLOAD") && !strcmp(getenv("NM_NPU_OFFLOAD"),"1"))
+            NMV2_RUN_TEST(test_npu_implicit_submission, dev);
+#endif
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);

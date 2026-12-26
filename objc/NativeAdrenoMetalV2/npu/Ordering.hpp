@@ -33,15 +33,16 @@ static bool idle() {
 }
 static void observeSubmissions(Class bufferClass) {
     submitted = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
-    for (const char *name : {"commit","enqueue"}) {
-        hook(bufferClass,name,[](IMP p, SEL s) {
-            return ^(id cb) {
-                tracking(cb);
-                using Fn = void (*)(id,SEL);
-                (Fn(p))(cb,s);
-            };
-        });
-    }
+    auto observe = [](IMP p, SEL s) {
+        return ^(id cb) {
+            tracking(cb);
+            using Fn = void (*)(id,SEL);
+            (Fn(p))(cb,s);
+        };
+    };
+    hook(bufferClass,"enqueue",observe);
+#if OPD_NPU_SIMULATOR
+    hook(bufferClass,"commit",observe);
     hook(bufferClass,"commitAndWaitUntilSubmitted",[](IMP p, SEL s) {
         return ^BOOL(id cb) {
             tracking(cb);
@@ -49,5 +50,6 @@ static void observeSubmissions(Class bufferClass) {
             return Fn(p)(cb,s);
         };
     });
+#endif
 }
 } // namespace nm_npu
