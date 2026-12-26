@@ -11,7 +11,7 @@ os.chdir(Path(__file__).resolve().parents[1])
 runtime = Path(sys.argv[1] if len(sys.argv) > 1 else '../../pad-mini-npu')
 out = Path('build/npu')
 check = out / 'check'
-daemon = runtime / 'out/npu-sim/opd-npud'
+daemon = out / 'simulator/opd-npud'
 source = runtime / 'tools/tablet/OPDNativeNPU'
 tests = Path('objc/NativeAdrenoMetalV2/npu/tests')
 env = dict(os.environ, NM_NPU_OFFLOAD='1')
@@ -38,12 +38,13 @@ def service(fault=''):
 
 run('tools/check-npu-client', source)
 run('tools/build-npu-test')
+run('bash',source/'daemon/build-sim.sh',daemon.parent)
 run('xcrun','clang++','-std=c++20','-DOPD_NPU_SIMULATOR=1','-I',source,
     tests/'InFlight.cpp','-o',out/'in-flight')
 run(check,env=dict(env,NM_NPU_OFFLOAD='0'))
 env['OPD_NPU_SERVICE'] = f'org.opd2515.npud.metal.absent.{os.getpid()}'
-run(check,'fault','EPIPE',env=env)
-for fault, reason in [('eagain','EAGAIN'),('eio','EIO'),('corrupt','mismatch')]:
+run(check,'no-daemon',env=env)
+for fault, reason in [('eagain','EAGAIN'),('eio','EIO'),('corrupt','output-nonfinite')]:
     with service(fault):
         run(check,'fault',reason,env=env)
 with service('delay') as p:
@@ -55,6 +56,6 @@ with service('delay') as p:
     print('PASS simulator killed during RUN', flush=True)
 with service():
     run(check,env=env)
-    for mode in ['varied','refusals','threads','stress']:
+    for mode in ['ranges','varied','refusals','threads','stress','bench']:
         run(check,mode,env=env)
     run('leaks','--atExit','--',check,'basic',env=env)

@@ -2,44 +2,93 @@
 #pragma once
 #include <arm_neon.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
 namespace nm_npu {
-inline void narrow(const float *src, uint16_t *dst, size_t n) {
+// Absolute IEEE encodings sort in magnitude order, with infinities and
+// NaNs above every finite value. Integer reductions cannot drop a NaN lane.
+inline uint32_t narrow(const float *src, uint16_t *dst, size_t n) {
+    auto peak = vdupq_n_u32(0);
     while (n >= 8) {
-        float16x8_t h = vcvt_high_f16_f32(vcvt_f16_f32(vld1q_f32(src)), vld1q_f32(src+4));
-        vst1q_u16(dst, vreinterpretq_u16_f16(h));
+        auto lo = vld1q_f32(src), hi = vld1q_f32(src+4);
+        auto a = vreinterpretq_u32_f32(vabsq_f32(lo)), b = vreinterpretq_u32_f32(vabsq_f32(hi));
+        peak = vmaxq_u32(peak,vmaxq_u32(a,b));
+        float16x8_t h = vcvt_high_f16_f32(vcvt_f16_f32(lo),hi);
+        vst1q_u16(dst,vreinterpretq_u16_f16(h));
         src += 8; dst += 8; n -= 8;
     }
-    while (n--) { __fp16 h = *src++; memcpy(dst++, &h, 2); }
+    uint32_t maximum = vmaxvq_u32(peak);
+    while (n--) {
+        maximum = std::max(maximum,std::bit_cast<uint32_t>(*src) & 0x7fffffffU);
+        __fp16 h = *src++;
+        memcpy(dst++,&h,2);
+    }
+    return maximum;
 }
-inline void widen(const uint16_t *src, float *dst, size_t n) {
+
+template<class Output>
+inline uint32_t unpack(const uint16_t *src, Output *dst, size_t n) {
+    auto peak = vdupq_n_u16(0);
     while (n >= 8) {
-        auto h = vreinterpretq_f16_u16(vld1q_u16(src));
-        vst1q_f32(dst, vcvt_f32_f16(vget_low_f16(h)));
-        vst1q_f32(dst+4, vcvt_high_f32_f16(h));
+        auto bits = vld1q_u16(src);
+        peak = vmaxq_u16(peak,vandq_u16(bits,vdupq_n_u16(0x7fff)));
+        if constexpr (sizeof(Output) == 2) {
+            vst1q_u16(dst,bits);
+        } else {
+            auto h = vreinterpretq_f16_u16(bits);
+            vst1q_f32(dst,vcvt_f32_f16(vget_low_f16(h)));
+            vst1q_f32(dst+4,vcvt_high_f32_f16(h));
+        }
         src += 8; dst += 8; n -= 8;
     }
-    while (n--) { __fp16 h; memcpy(&h, src++, 2); *dst++ = h; }
+    uint32_t maximum = vmaxvq_u16(peak);
+    while (n--) {
+        uint16_t bits = *src++;
+        maximum = std::max(maximum,bits & 0x7fffU);
+        if constexpr (sizeof(Output) == 2) *dst++ = bits;
+        else *dst++ = std::bit_cast<__fp16>(bits);
+    }
+    return maximum;
+}
+inline uint32_t widen(const uint16_t *src, float *dst, size_t n) {
+    return unpack(src,dst,n);
+}
+inline uint32_t copyIndices(const int32_t *src, int32_t *dst, size_t n) {
+    auto peak = vdupq_n_u32(0);
+    while (n >= 4) {
+        auto x = vld1q_s32(src);
+        peak = vmaxq_u32(peak,vreinterpretq_u32_s32(vabsq_s32(x)));
+        vst1q_s32(dst,x);
+        src += 4; dst += 4; n -= 4;
+    }
+    uint32_t maximum = vmaxvq_u32(peak);
+    while (n--) {
+        int32_t x = *src++;
+        maximum = std::max(maximum,uint32_t(std::abs(int64_t(x))));
+        *dst++ = x;
+    }
+    return maximum;
 }
 
 // Transpose in bounded strips so both sides of the FP32/FP16 conversion
 // see contiguous vectors even for channel counts that are not powers of two.
 template<bool toDSP>
-inline void convert(float *metal, uint16_t *dsp, size_t pixels, size_t channels) {
+inline uint32_t convert(float *metal, uint16_t *dsp, size_t pixels, size_t channels) {
     if (pixels == 1 || channels == 1) {
-        if (toDSP) narrow(metal, dsp, pixels*channels);
-        else widen(dsp, metal, pixels*channels);
-        return;
+        if constexpr (toDSP) return narrow(metal,dsp,pixels*channels);
+        else return widen(dsp,metal,pixels*channels);
     }
+    uint32_t peak = 0;
     alignas(64) float band[32][32];
     for (size_t x = 0; x < pixels; x += 32) {
         size_t w = std::min<size_t>(32, pixels-x);
         for (size_t y = 0; y < channels; y += 32) {
             size_t h = std::min<size_t>(32, channels-y);
-            if (!toDSP) for (size_t i = 0; i < h; ++i) widen(dsp+(y+i)*pixels+x, band[i], w);
+            if constexpr (!toDSP) for (size_t i = 0; i < h; ++i)
+                peak = std::max(peak,widen(dsp+(y+i)*pixels+x,band[i],w));
             for (size_t j = 0; j < w; ++j) {
                 float *row = metal+(x+j)*channels+y;
                 for (size_t i = 0; i < h; ++i) {
@@ -47,9 +96,11 @@ inline void convert(float *metal, uint16_t *dsp, size_t pixels, size_t channels)
                     else row[i] = band[i][j];
                 }
             }
-            if (toDSP) for (size_t i = 0; i < h; ++i) narrow(band[i], dsp+(y+i)*pixels+x, w);
+            if constexpr (toDSP) for (size_t i = 0; i < h; ++i)
+                peak = std::max(peak,narrow(band[i],dsp+(y+i)*pixels+x,w));
         }
     }
+    return peak;
 }
 struct Quality {
     double cosine = 1, l2 = 0;

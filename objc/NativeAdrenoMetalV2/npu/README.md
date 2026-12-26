@@ -20,9 +20,11 @@ For a single matrix multiply in a plain command buffer, inputs are sampled at co
 
 The first call compares every output to Metal, with exact integer comparison and cosine ≥ 0.9995 and relative L2 ≤ 0.01 per floating output. Three more calls measure warm medians. Only a candidate at most 90% of the GPU time can serve the next call. The first call after every thousand checks again. Measured times include conversion, IPC, synchronization and publishing the result. Failed comparisons or permanent errors retire that specialization. A lost daemon disables attempts for 30 seconds.
 
+Every candidate call checks each input while packing. Non-finite float inputs and FP32 magnitudes above 65,504 fall back before submission. All outputs are checked in private staging buffers before the first write to a supplied destination. Non-finite half results fall back to Metal. If any input exceeds twice its largest verified magnitude, both paths run again and Metal supplies that call's result. Only successful comparisons raise the per-input maxima. The statistics line counts range refusals, non-finite inputs, non-finite outputs and additional comparisons separately.
+
 ## Reproduce on a Mac
 
-Build the simulator in the companion Pad Mini checkout first. From this checkout:
+From this checkout, with the matching companion Pad Mini sources available:
 
 ```sh
 tools/check-npu-client
@@ -32,14 +34,36 @@ nice tools/test-a829
 nice tools/build-bundle-a829
 ```
 
-The host suite needs local Mach bootstrap registration and a real Apple Metal device. It starts private `--simulate` instances, including deliberately failed runs, then stops them. Simulator times test the routing logic only.
+The host suite builds the matching simulator under `build/npu/` and needs local Mach bootstrap registration and a real Apple Metal device. It starts private `--simulate` instances, including deliberately failed runs, then stops them. Simulator times test the routing logic only.
 
-For an in-process trial, put `nm_hook.dylib`, `NMAdrenoMetal.bundle` and `npu_metal_check` in one directory. After the daemon and DSP checks on the tablet:
+For an in-process trial, put `nm_hook.dylib`, `NMAdrenoMetal.bundle` and `npu_metal_check` in one directory. Before the daemon is installed, check the fallback with the switch **on**. It requires EPIPE and compares every result with a separate Metal run or the exact identity-matrix result.
+
+```sh
+export NM_HOOK_BUNDLE="$PWD/NMAdrenoMetal.bundle"
+NM_NPU_OFFLOAD=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check no-daemon
+```
+
+After the daemon and DSP checks on the tablet, use a matching module (ABI 0x0001001a):
 
 ```sh
 export NM_HOOK_BUNDLE="$PWD/NMAdrenoMetal.bundle"
 NM_NPU_OFFLOAD=0 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check
 NM_NPU_OFFLOAD=1 NM_NPU_STATS=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check
+NM_NPU_OFFLOAD=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check bench sr256
 ```
 
 Use the ABI 1 alternate only if the tablet cannot start the ABI 0 executable. Each case reports PASS or FAIL. `used=1` means a result was actually served by the NPU; a slower candidate can pass verification and remain on the GPU. Always report **Metal + NPU** alongside **GPU-only**. Do not compare a simulator time with a tablet time.
+
+### Named benchmarks
+
+Run `bench` without a name for all ten, or append one of these names. The inputs and weights are deterministic synthetic data, not trained models.
+
+- `sr256`, `sr512`: 2× RGB super-resolution, 11 or 8 convolution layers respectively, depthwise spatial filtering and pixel shuffle. The smaller image uses 32/64-channel blocks; the larger stays at 32 channels.
+- `mobile192`, `mobile224`: MobileNet-style backbone with 13 depthwise/pointwise blocks and global average pooling.
+- `seg256`, `seg512`: eight-class encoder/decoder with a skip connection and full-resolution softmax.
+- `face192`: 68 pairs of landmark coordinates from a 192×192 RGB input.
+- `gemm512`, `gemm1024`, `gemm2048`: square FP32 products with two live inputs.
+
+The time columns are in microseconds. After a cold comparison, GPU-only and Metal + NPU are the respective medians of three warm runs. Input conversion, submission, DSP execution, wake and output conversion are separate medians; they exclude some IPC and waiting overhead and need not sum to the total. Submit and wake are hardware counters, zero in simulation. `returned` measures subsequent calls on the selected path. Weights, external scratch, total shared arena (including inputs and outputs), and on-chip VTCM are in bytes.
+
+For DSP replay on the Mac, run `mkdir -p build/npu/metal-plans`, then `NM_NPU_OFFLOAD=1 build/npu/check plans` after `tools/build-npu-test`. Each `.plan` contains the unmodified wire descriptors. The matching `.spans` lists use, byte offset and byte length in decimal, in client order. Neither file contains tensor data.

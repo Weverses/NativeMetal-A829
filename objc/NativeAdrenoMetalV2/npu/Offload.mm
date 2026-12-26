@@ -16,6 +16,7 @@
 namespace nm_npu {
 static bool stats;
 static thread_local NMNPUDecision last;
+static thread_local NMNPUProfile lastProfile;
 static char routesKey;
 static std::atomic<uint64_t> deferred[4]{};
 struct Route {
@@ -23,12 +24,17 @@ struct Route {
     Plan plan;
     Loaded loaded;
     NMNPUDecision decision{};
+    NMNPUProfile profile{};
+    std::array<double,15> verifiedPeak{};
+    std::array<NMNPUTimings,3> parts{};
+    std::vector<uint8_t> timingBytes;
     std::array<double,3> gpu{}, npu{};
     unsigned samples = 0;
     bool rejected = false;
     id<MTLCommandQueue> timingQueue = nil;
     MatrixView timingOutput;
     void finishTiming() {
+        std::vector<uint8_t>().swap(timingBytes);
         timingQueue = nil;
         timingOutput = {};
     }
@@ -85,7 +91,9 @@ static bool enabled() {
     id list = plist[@"EnabledProcesses"];
     return [list isKindOfClass:NSArray.class] && [list containsObject:@(name)];
 }
-static void report(NMNPUDecision &d, const char *reason, const Plan *p = nullptr) {
+static void report(NMNPUDecision &d, const char *reason, const Route *route = nullptr) {
+    const Plan *p = route ? &route->plan : nullptr;
+    lastProfile = route ? route->profile : NMNPUProfile{};
     if (reason != d.reason) strlcpy(d.reason,reason,sizeof d.reason);
     last = d;
     if (!stats) return;
@@ -106,9 +114,11 @@ static void report(NMNPUDecision &d, const char *reason, const Plan *p = nullptr
         dimensions(p->outputs);
         opcodes = p->opcodes;
     }
-    fprintf(stderr,"NM_NPU graph=%llu call=%llu ops=%u opcodes=%s sizes=%s cosine=%.8f L2=%.8g gpu_us=%.2f npu_us=%.2f route=%s reason=%s sim=%u\n",
+    fprintf(stderr,"NM_NPU graph=%llu call=%llu ops=%u opcodes=%s sizes=%s cosine=%.8f L2=%.8g gpu_us=%.2f npu_us=%.2f route=%s reason=%s sim=%u "
+                   "input_range=%llu input_nonfinite=%llu output_nonfinite=%llu growth_checks=%llu\n",
             d.graph,d.calls,d.operators,opcodes.c_str(),sizes.c_str(),d.cosine,d.l2,d.gpu_us,d.npu_us,
-            d.used ? "NPU" : "GPU",d.reason,d.simulated);
+            d.used ? "NPU" : "GPU",d.reason,d.simulated,lastProfile.input_range,lastProfile.input_nonfinite,
+            lastProfile.output_nonfinite,lastProfile.growth_checks);
 }
 static const char *failure(int e) {
     switch (e) {
@@ -202,16 +212,17 @@ struct Bindings {
         if (matrix) return matrix->build(p);
         Graph g;
         std::unordered_set<Key> seen;
-        if (results.count != targets.count) return false;
+        if (results && results.count != targets.count) return false;
         for (NSUInteger i = 0; i < targets.count; ++i) {
             auto n = captured(targets[i]);
             if (!describe(n,g,seen)) return false;
             auto td = results[i];
-            if (![td isKindOfClass:objc_getClass("MPSGraphTensorData")] || td.dataType != n->op.out_dtype ||
-                (td.dataType != fp32 && td.dataType != fp16 && td.dataType != i32)) return false;
-            auto sh = shapeOf(td.shape);
+            if (results && ![td isKindOfClass:objc_getClass("MPSGraphTensorData")]) return false;
+            auto type = results ? td.dataType : targets[i].dataType;
+            if (type != n->op.out_dtype || (type != fp32 && type != fp16 && type != i32)) return false;
+            auto sh = shapeOf(results ? td.shape : targets[i].shape);
             if (!count(sh)) return false;
-            p.outputs.push_back({n->op.out_tensor,sh,td.dataType});
+            p.outputs.push_back({n->op.out_tensor,sh,type});
         }
         for (NSUInteger i = 0; i < feeds.count; ++i) {
             auto key = captured(feeds[i])->op.out_tensor;
@@ -228,47 +239,97 @@ static NSArray *shapeArray(const Shape &shape) {
     for (auto d : shape) [dims addObject:@(d)];
     return dims;
 }
-static void transfer(const Slot &slot, void *metal, void *shared, bool input) {
-    if (slot.type != fp32) {
-        if (input) memcpy(shared,metal,slot.bytes());
-        else memcpy(metal,shared,slot.bytes());
-        return;
+struct Trial {
+    std::array<double,15> peak{};
+    bool growth = false;
+    const char *refusal = nullptr;
+    NMNPUTimings time{};
+};
+
+static double pack(const Slot &slot, const void *src, void *dst) {
+    if (slot.type == i32) return copyIndices((const int32_t *)src,(int32_t *)dst,slot.elements());
+    if (slot.type == fp16) {
+        uint16_t bits = unpack((const uint16_t *)src,(uint16_t *)dst,slot.elements());
+        return std::bit_cast<__fp16>(bits);
     }
     size_t channels = slot.is_nchw_conv ? slot.shape.back() : 1;
-    size_t pixels = slot.elements()/channels;
-    if (input) convert<true>((float *)metal,(uint16_t *)shared,pixels,channels);
-    else convert<false>((float *)metal,(uint16_t *)shared,pixels,channels);
+    uint32_t bits = convert<true>((float *)src,(uint16_t *)dst,slot.elements()/channels,channels);
+    return std::bit_cast<float>(bits);
 }
-static int execute(Route &r, const Bindings &b, bool verify, id __strong &result, NSArray *__strong &buffers) {
+static bool unpackFinite(const Slot &slot, void *dst, void *src) {
+    if (slot.type == i32) {
+        memcpy(dst,src,slot.bytes());
+        return true;
+    }
+    size_t channels = slot.is_nchw_conv ? slot.shape.back() : 1;
+    uint32_t bits = slot.type == fp16 ? unpack((const uint16_t *)src,(uint16_t *)dst,slot.elements()) :
+        convert<false>((float *)dst,(uint16_t *)src,slot.elements()/channels,channels);
+    return bits < 0x7c00u;
+}
+static int execute(Route &r, const Bindings &b, bool verify, Trial &trial, id __strong &result, NSArray *__strong &buffers) {
     auto &p = r.plan;
     auto &s = Session::shared();
     std::unique_lock guard(s.mutex);
-    int e = s.connect();
-    if (!e) e = r.loaded.load(s,p);
-    r.decision.simulated = s.simulated;
-    if (e) { s.fail(e); return e; }
-    for (NSUInteger i = 0; i < p.inputs.size(); ++i) {
+    if (now() < s.retry) return EPIPE;
+    if (p.arena > maxBytes) return ENOTSUP;
+    // Before the first LOAD there is no shared memory yet. Stage only the
+    // inputs, so an invalid cold call never connects or submits a plan.
+    bool loaded = r.loaded.handle && r.loaded.generation == s.generation;
+    std::vector<uint8_t> staging;
+    auto begin = now();
+    if (!loaded) staging.resize(p.outputs.front().offset-p.inputs.front().offset);
+    for (size_t i = 0; i < p.inputs.size(); ++i) {
         auto &slot = p.inputs[i];
+        void *dst = loaded ? r.loaded.address(slot) : staging.data()+(slot.offset-p.inputs.front().offset);
         if (b.matrix) {
             std::vector<float> data(slot.elements());
             b.matrix->views[i].read(data.data());
-            transfer(slot,data.data(),r.loaded.address(slot),true);
-        } else transfer(slot,dense(b.inputs[i]).contents,r.loaded.address(slot),true);
+            trial.peak[i] = pack(slot,data.data(),dst);
+        } else trial.peak[i] = pack(slot,dense(b.inputs[i]).contents,dst);
+        if (!std::isfinite(trial.peak[i])) {
+            ++r.profile.input_nonfinite;
+            trial.refusal = "input-nonfinite";
+            return 0;
+        }
+        if (slot.type == fp32 && trial.peak[i] > 65504) {
+            ++r.profile.input_range;
+            trial.refusal = "input-range";
+            return 0;
+        }
+        if (r.samples >= 4 && trial.peak[i] > 2*r.verifiedPeak[i]) trial.growth = true;
+    }
+    trial.time.convert_us = (now()-begin)/1000.;
+    if (!loaded) {
+        int e = s.connect();
+        if (!e) e = r.loaded.load(s,p);
+        r.decision.simulated = s.simulated;
+        if (e) { s.fail(e); return e; }
+        memcpy(r.loaded.address(p.inputs.front()),staging.data(),staging.size());
     }
     opd_npu_run_stats run{};
-    e = opd_npu_client_run(s.client,r.loaded.handle,2000,&run);
+    ++r.profile.submissions;
+    // Large portable matrix products are CPU simulations. Keep the shorter
+    // hardware deadline and the daemon's absolute 30 s limit.
+    int e = opd_npu_client_run(s.client,r.loaded.handle,s.simulated ? 30000 : 2000,&run);
     if (e) { s.fail(e); return e; }
+    trial.time.submit_us = run.submit_us;
+    trial.time.dsp_us = run.dsp_us;
+    trial.time.wake_us = run.wake_us;
 
-    // No client-visible write until the entire operation has succeeded. On
-    // dual runs the candidate always occupies independent output storage.
+    // Check all outputs as we unpack into private storage. Even a NaN in
+    // the final lane of the last output must not expose an earlier result.
+    begin = now();
     NSMutableArray *storage = [NSMutableArray array];
     NSMutableArray *values = [NSMutableArray array];
-    for (NSUInteger i = 0; i < p.outputs.size(); ++i) {
-        auto &slot = p.outputs[i];
-        auto bytes = slot.elements() * ((slot.type & 255) / 8);
-        id<MTLBuffer> buffer = b.destinations && !verify ? dense(b.destinations[i]) :
-            [selectedDevice newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    for (const auto &slot : p.outputs) {
+        size_t bytes = slot.elements() * ((slot.type & 255) / 8);
+        id<MTLBuffer> buffer = [selectedDevice newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!buffer || !buffer.contents) return ENOMEM;
+        if (!unpackFinite(slot,buffer.contents,r.loaded.address(slot))) {
+            ++r.profile.output_nonfinite;
+            trial.refusal = "output-nonfinite";
+            return 0;
+        }
         [storage addObject:buffer];
         if (!b.destinations && !b.matrix) {
             MPSGraphTensorData *td = [objc_getClass("MPSGraphTensorData") alloc];
@@ -277,12 +338,20 @@ static int execute(Route &r, const Bindings &b, bool verify, id __strong &result
             [values addObject:td];
         }
     }
-    for (NSUInteger i = 0; i < p.outputs.size(); ++i) {
-        auto &slot = p.outputs[i];
-        id<MTLBuffer> buffer = storage[i];
-        transfer(slot,buffer.contents,r.loaded.address(slot),false);
-    }
     buffers = storage;
+    verify |= trial.growth;
+    if (b.destinations && (!verify || r.samples < 4)) {
+        for (size_t i = 0; i < p.outputs.size(); ++i) {
+            id<MTLBuffer> out = storage[i];
+            auto &slot = p.outputs[i];
+            size_t bytes = slot.elements()*((slot.type & 255)/8);
+            // Charge the same publication copy on a warm verification, but
+            // never touch the application's reference result.
+            if (verify && r.timingBytes.size() < bytes) r.timingBytes.resize(bytes);
+            void *dst = verify ? r.timingBytes.data() : dense(b.destinations[i]).contents;
+            memcpy(dst,out.contents,bytes);
+        }
+    }
     if (b.matrix) {
         id<MTLBuffer> out = storage[0];
         if (!verify) b.matrix->views[2].write(out.contents);
@@ -310,6 +379,7 @@ static int execute(Route &r, const Bindings &b, bool verify, id __strong &result
         }
     } else if (b.executable) result = b.destinations ?: values;
     else if (!b.destinations) result = [NSDictionary dictionaryWithObjects:values forKeys:b.targets];
+    trial.time.convert_back_us = (now()-begin)/1000.;
     return 0;
 }
 static Quality compare(const Plan &p, NSArray<MPSGraphTensorData *> *gpu, NSArray<id<MTLBuffer>> *dsp, const MatrixJob *matrix) {
@@ -359,7 +429,7 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
     ++d.calls;
     d.compared = d.used = 0;
     if (r.rejected) {
-        report(d,d.reason,&r.plan);
+        report(d,d.reason,&r);
         guard.unlock();
         return original();
     }
@@ -367,39 +437,55 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
     double overhead = double(now()-start)/1000;
     double gpu = 0;
     id reference = nil;
-    if (verify) {
+    auto referenceRun = [&] {
         uint64_t before = now();
         reference = original();
         if (b.matrix) [b.command waitUntilCompleted];
         gpu = double(now()-before)/1000;
         if (b.matrix && b.command.status != MTLCommandBufferStatusCompleted) {
             r.reject();
-            report(d,"GPU-error",&r.plan);
-            return reference;
+            report(d,"GPU-error",&r);
+            return false;
         }
+        return true;
+    };
+    if (verify) {
+        if (!referenceRun()) return reference;
         if (r.plan.wire.empty()) {
-            if (!b.build(r.plan,b.results(reference))) {
+            NSArray *outputs = b.results(reference);
+            if ((!b.matrix && !outputs) || !b.build(r.plan,outputs)) {
                 r.reject();
-                report(d,r.plan.reason.empty() ? "unsupported" : r.plan.reason.c_str(),&r.plan);
+                report(d,r.plan.reason.empty() ? "unsupported" : r.plan.reason.c_str(),&r);
                 return reference;
             }
             d.operators = r.plan.ops;
+            r.profile.weight_bytes = uint32_t(r.plan.weights.size());
+            r.profile.scratch_bytes = r.plan.scratch;
+            r.profile.arena_bytes = r.plan.arena;
+            r.profile.vtcm_bytes = r.plan.vtcm;
         }
     }
     id candidate = nil;
     NSArray *storage = nil;
     uint64_t before = now();
-    int e = execute(r,b,verify,candidate,storage);
+    Trial trial;
+    int e = execute(r,b,verify,trial,candidate,storage);
     double npu = overhead+double(now()-before)/1000;
-    if (e) {
-        if (e == EIO || e == ENOTSUP || e == ETIMEDOUT) r.reject();
-        report(d,failure(e),&r.plan);
+    if (e || trial.refusal) {
+        if (e == EIO || e == ENOTSUP || e == ETIMEDOUT ||
+            (verify && trial.refusal && !strcmp(trial.refusal,"output-nonfinite"))) r.reject();
+        report(d,trial.refusal ?: failure(e),&r);
         guard.unlock();
         return verify ? reference : original();
     }
+    if (trial.growth) {
+        if (!verify && !referenceRun()) return reference;
+        ++r.profile.growth_checks;
+        verify = true;
+    }
     if (!verify) {
         d.used = 1;
-        report(d,"verified-fast",&r.plan);
+        report(d,"verified-fast",&r);
         return candidate;
     }
     Quality quality = compare(r.plan,b.results(reference),storage,b.matrix);
@@ -408,21 +494,32 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
     if (!quality.acceptable()) {
         r.reject();
         const bool loose = quality.exact && d.cosine >= 0.998 && d.l2 <= 0.05;
-        report(d,loose ? "reference-only" : "mismatch",&r.plan);
-    } else if (r.samples < 4) {
-        if (r.samples) { r.gpu[r.samples-1] = gpu; r.npu[r.samples-1] = npu; }
+        report(d,loose ? "reference-only" : "mismatch",&r);
+        return reference;
+    }
+    for (size_t i = 0; i < r.plan.inputs.size(); ++i)
+        r.verifiedPeak[i] = std::max(r.verifiedPeak[i],trial.peak[i]);
+    if (r.samples < 4) {
+        if (r.samples) {
+            r.gpu[r.samples-1] = gpu;
+            r.npu[r.samples-1] = npu;
+            r.parts[r.samples-1] = trial.time;
+        }
         ++r.samples;
         if (r.samples == 4) {
             r.finishTiming();
             d.gpu_us = median(r.gpu); d.npu_us = median(r.npu);
+            for (auto part : {&NMNPUTimings::convert_us,&NMNPUTimings::submit_us,&NMNPUTimings::dsp_us,
+                              &NMNPUTimings::wake_us,&NMNPUTimings::convert_back_us})
+                r.profile.warm.*part = median({r.parts[0].*part,r.parts[1].*part,r.parts[2].*part});
             d.eligible = d.npu_us <= 0.90*d.gpu_us;
             if (!d.eligible) r.reject();
-            report(d,d.eligible ? "qualified" : "slower",&r.plan);
+            report(d,d.eligible ? "qualified" : "slower",&r);
         } else {
             d.gpu_us = gpu; d.npu_us = npu;
-            report(d,r.samples == 1 ? "verified" : "warm",&r.plan);
+            report(d,r.samples == 1 ? "verified" : "warm",&r);
         }
-    } else report(d,"rechecked",&r.plan);
+    } else report(d,trial.growth ? "input-growth" : "rechecked",&r);
     return reference;
 }
 static void commitMatrix(const MatrixJob &job, id<MTLCommandBuffer> cb, Original submit) {
@@ -480,6 +577,10 @@ extern "C" __attribute__((visibility("default"))) NMNPUDecision nm_npu_last_deci
     return nm_npu::last;
 }
 
+extern "C" __attribute__((visibility("default"))) NMNPUProfile nm_npu_last_profile() {
+    return nm_npu::lastProfile;
+}
+
 void nm_npu_install(id<MTLDevice> device) {
     using namespace nm_npu;
     static const bool active = enabled();
@@ -508,5 +609,19 @@ void nm_npu_install(id<MTLDevice> device) {
     });
 }
 #if OPD_NPU_SIMULATOR
+// Host-only plan export for replay in the companion DSP test harness.
+extern "C" bool nm_npu_export_plan(MPSGraph *g, NSDictionary *feeds, NSArray *targets, NSString *base) {
+    using namespace nm_npu;
+    Bindings b;
+    Plan plan;
+    if (!b.prepare({Kind::Graph,g,nullptr,nil,feeds,targets,nil,nil,nil}) || !b.build(plan,nil)) return false;
+    NSMutableString *spans = [NSMutableString string];
+    for (auto &s : plan.spans) [spans appendFormat:@"%u %u %u\n",s.use,s.offset,s.bytes];
+    printf("%s arena=%u scratch=%u weights=%zu vtcm=%u ops=%u\n",base.lastPathComponent.UTF8String,
+           plan.arena,plan.scratch,plan.weights.size(),plan.vtcm,plan.ops);
+    NSData *data = [NSData dataWithBytes:plan.wire.data() length:plan.wire.size()];
+    return [data writeToFile:[base stringByAppendingPathExtension:@"plan"] atomically:YES] &&
+           [spans writeToFile:[base stringByAppendingPathExtension:@"spans"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
 extern "C" void nm_npu_test_install(id<MTLDevice> device) { nm_npu_install(device); }
 #endif

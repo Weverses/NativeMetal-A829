@@ -82,7 +82,21 @@ struct Slot {
 struct Plan {
     std::vector<Slot> inputs, outputs;
     std::vector<uint8_t> wire, weights;
-    uint32_t scratch = 0, ops = 0;
+    uint32_t scratch = 0, ops = 0, arena = 0, vtcm = 0, nin = 0;
+    std::vector<opd_npu_span> spans;
+    void layout() {
+        auto add = [&](uint32_t bytes, uint32_t use) {
+            uint32_t offset = arena;
+            spans.push_back({0,offset,bytes,use});
+            arena += (bytes+127u)&~127u;
+            return offset;
+        };
+        if (!weights.empty()) add(uint32_t(weights.size()),OPD_NPU_SPAN_CONST);
+        if (scratch) add(scratch,OPD_NPU_SPAN_SCRATCH);
+        for (auto &s : inputs) s.offset = add(s.bytes(),OPD_NPU_SPAN_IN);
+        nin = uint32_t(spans.size());
+        for (auto &s : outputs) s.offset = add(s.bytes(),OPD_NPU_SPAN_OUT);
+    }
     std::string reason, opcodes;
 };
 } // namespace nm_npu

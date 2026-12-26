@@ -42,11 +42,31 @@ typedef struct {
     uint32_t backend, dsp_us, hmx_ever, completed;
 } OpdNpuStats;
 
+/* PROF_CTRL command 2 keeps its original [count,total_us,us...] layout.
+ * Command 3 returns [count,total_us] followed by count OpdNpuOpProfile records. */
+#define OPD_NPU_PROFILE_DETAIL 3u
+typedef struct {
+    uint32_t opcode, backend, us;
+} OpdNpuOpProfile;
+
+/* Direct diagnostics only; never an EXEC_GRAPH opcode. EMPTY takes a single
+ * uint32_t command and no outputs. Other commands take {kind, threads} and
+ * return OpdNpuRate, plus a second output workspace for DDR streaming. */
+#define OPD_NPU_METHOD_RAW 14u
+enum {
+    OPD_NPU_RAW_EMPTY, OPD_NPU_RAW_VTCM_READ, OPD_NPU_RAW_VTCM_WRITE,
+    OPD_NPU_RAW_DDR_READ, OPD_NPU_RAW_DDR_WRITE, OPD_NPU_RAW_HVX_FMA, OPD_NPU_RAW_HMX
+};
+#define OPD_NPU_RAW_DDR_BYTES (24u << 20)
+typedef struct {
+    uint32_t threads, us, cycles, units, check;
+} OpdNpuRate;
+
 #define OPD_NPU_HMX_UNAVAILABLE (-4)
 #define OPD_NPU_HVX_UNAVAILABLE (-5)
 #define OPD_NPU_VTCM_UNAVAILABLE (-6)
 #define OPD_NPU_UNSUPPORTED (-7)
-#define OPD_NPU_ABI_VERSION 0x00010019u
+#define OPD_NPU_ABI_VERSION 0x0001001au
 #define OPD_NPU_TAG 0x4f504431u
 #define OPD_NPU_BACKEND_NONE 0u
 #define OPD_NPU_BACKEND_HVX 1u
@@ -208,6 +228,8 @@ typedef struct __attribute__((packed, aligned(4))) {
 #else
 #define OPD_WIRE_ASSERT _Static_assert
 #endif
+OPD_WIRE_ASSERT(sizeof(OpdNpuOpProfile) == 12, "Operator timing size");
+OPD_WIRE_ASSERT(sizeof(OpdNpuRate) == 20, "Rate size");
 OPD_WIRE_ASSERT(sizeof(OpdNpuSysInfo) == 48, "SYS_INFO size");
 OPD_WIRE_ASSERT(sizeof(x1e_npu_graph_hdr_t) == 32, "Graph header size");
 OPD_WIRE_ASSERT(sizeof(x1e_npu_graph_tensor_t) == 32, "Tensor record size");

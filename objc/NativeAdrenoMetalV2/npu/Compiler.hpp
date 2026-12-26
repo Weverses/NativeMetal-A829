@@ -1291,8 +1291,10 @@ static bool compile(Graph &rec, Plan &plan) {
         if (!plan.opcodes.empty()) plan.opcodes += ",";
         plan.opcodes += std::to_string(op.opcode);
     }
+    plan.vtcm = vtcm_cursor;
     plan.scratch = ext_cursor;
     plan.weights = std::move(wt_data);
+    plan.layout();
     x1e_npu_graph_hdr_t header{X1E_NPU_GRAPH_MAGIC, 1u, nT, plan.ops, vtcm_cursor, 0, {}};
     auto append = [&](const void *p, size_t n) {
         auto bytes = static_cast<const uint8_t *>(p);

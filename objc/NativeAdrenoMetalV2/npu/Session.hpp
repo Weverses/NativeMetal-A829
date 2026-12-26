@@ -66,27 +66,14 @@ struct Loaded {
             handle = 0; region = {}; generation = session.generation;
         }
         if (handle) return 0;
-        uint32_t total = 0, n = 0;
-        opd_npu_span spans[15]{};
-        auto span = [&](uint32_t size, uint32_t use) {
-            spans[n++] = {0,total,size,use};
-            uint32_t offset = total;
-            total += (size+127u)&~127u;
-            return offset;
-        };
-        if (!p.weights.empty()) span(uint32_t(p.weights.size()),OPD_NPU_SPAN_CONST);
-        if (p.scratch) span(p.scratch,OPD_NPU_SPAN_SCRATCH);
-        for (auto &s : p.inputs) s.offset = span(s.bytes(),OPD_NPU_SPAN_IN);
-        uint32_t nin = n;
-        for (auto &s : p.outputs) s.offset = span(s.bytes(),OPD_NPU_SPAN_OUT);
-        if (total > maxBytes) return ENOTSUP;
+        if (p.arena > maxBytes) return ENOTSUP;
         if (!region.ptr) {
-            int e = opd_npu_client_alloc(session.client,total,&region);
+            int e = opd_npu_client_alloc(session.client,p.arena,&region);
             if (e) return e;
             if (!p.weights.empty()) memcpy(region.ptr,p.weights.data(),p.weights.size());
         }
-        for (uint32_t i = 0; i < n; ++i) spans[i].region = region.id;
-        return opd_npu_client_load(session.client,p.wire.data(),p.wire.size(),spans,nin,n-nin,&handle);
+        for (auto &span : p.spans) span.region = region.id;
+        return opd_npu_client_load(session.client,p.wire.data(),p.wire.size(),p.spans.data(),p.nin,uint32_t(p.outputs.size()),&handle);
     }
 };
 } // namespace nm_npu
