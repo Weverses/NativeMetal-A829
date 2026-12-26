@@ -144,8 +144,34 @@ static double median(std::vector<double> times) {
 static bool fallbackOK(const NMNPUDecision &d) {
     return !d.used && !d.compared && !strcmp(d.reason,"EPIPE") && !profile().submissions;
 }
+
+// A recycled DSP process can defer any sample, including the first one
+// after qualification. Check the GPU result, but replace the lost timing.
+struct Samples {
+    int count = 0;
+    unsigned eagain = 0;
+    uint64_t deadline = 0;
+    std::vector<double> wall;
+
+    bool record(const char *label, const NMNPUDecision &d, double us) {
+        if (!gpuOnly && !noDaemon && !strcmp(d.reason,"EAGAIN")) {
+            ++eagain;
+            uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+            if (!deadline) deadline = now + 5*NSEC_PER_SEC;
+            if (now < deadline) usleep(std::min<uint64_t>(100000,(deadline-now)/1000));
+            if (clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline) return true;
+            printf("FAIL %s reason=EAGAIN eagain=%u samples=%d timeout_ms=5000\n",label,eagain,count);
+            return false;
+        }
+        deadline = 0;
+        if (count >= (gpuOnly || noDaemon ? 1 : 4)) wall.push_back(us);
+        ++count;
+        return true;
+    }
+};
 static void printDecision(bool ok, const char *label, const NMNPUDecision &d, const NMNPUProfile &p,
-                          double returned, bool used) {
+                          const Samples &samples, bool used) {
+    double returned = median(samples.wall);
     if (gpuOnly || noDaemon) {
         printf("%s %s GPU-only=%.1fus%s\n",ok?"PASS":"FAIL",label,returned,
                noDaemon ? (ok ? " fallback=EPIPE" : " fallback-check-failed") : "");
@@ -154,9 +180,10 @@ static void printDecision(bool ok, const char *label, const NMNPUDecision &d, co
     auto &t = p.warm;
     printf("%s %s%s GPU-only=%.1fus Metal + NPU=%.1fus convert=%.1fus submit=%.1fus DSP=%.1fus wake=%.1fus "
            "convert_back=%.1fus weights=%uB scratch=%uB arena=%uB vtcm=%uB returned=%.1fus used=%d "
-           "cosine=%.7f L2=%.6g reason=%s\n",ok?"PASS":"FAIL",label,d.simulated?" [sim]":"",
+           "cosine=%.7f L2=%.6g eagain=%u samples=%d reason=%s\n",ok?"PASS":"FAIL",label,d.simulated?" [sim]":"",
            d.gpu_us,d.npu_us,t.convert_us,t.submit_us,t.dsp_us,t.wake_us,t.convert_back_us,
-           p.weight_bytes,p.scratch_bytes,p.arena_bytes,p.vtcm_bytes,returned,used,d.cosine,d.l2,d.reason);
+           p.weight_bytes,p.scratch_bytes,p.arena_bytes,p.vtcm_bytes,returned,used,d.cosine,d.l2,
+           samples.eagain,samples.count,d.reason);
 }
 static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *targets, int runs = 7,
                   bool supplied = false, bool executable = false) {
@@ -186,8 +213,8 @@ static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *target
     }
     NMNPUDecision last{};
     bool ok = true, checked = false, used = false;
-    std::vector<double> wall;
-    for (int i = 0; i < runs; ++i) @autoreleasepool {
+    Samples samples;
+    while (samples.count < runs) @autoreleasepool {
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         Results r;
         if (exe) {
@@ -198,7 +225,6 @@ static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *target
         } else r = [g runWithMTLCommandQueue:q feeds:feeds targetTensors:targets targetOperations:nil];
         double us = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
         last = decision();
-        if (i >= (gpuOnly || noDaemon ? 1 : 4)) wall.push_back(us);
         if (noDaemon) ok &= fallbackOK(last);
         checked |= last.compared; used |= last.used;
         for (NSUInteger j = 0; j < targets.count; ++j) {
@@ -210,15 +236,16 @@ static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *target
                 auto got = read(td);
                 ok &= got.size() == expected[j].size() && !memcmp(got.data(),expected[j].data(),got.size()*4);
             }
-            else if (!i) expected.push_back(read(td));
+            else if (j == expected.size()) expected.push_back(read(td));
             else if (!same(td,expected[j])) ok = false;
         }
+        if (!samples.record(label,last,us)) return false;
     }
     if (gpuOnly || noDaemon) ok &= !checked && !used;
     else ok &= checked && last.cosine >= 0.9995 && last.l2 <= 0.01 &&
             ((!strcmp(last.reason,"verified-fast") && used && last.npu_us <= .90*last.gpu_us) ||
              (!strcmp(last.reason,"slower") && !used && last.npu_us > .90*last.gpu_us));
-    printDecision(ok,label,last,profile(),median(wall),used);
+    printDecision(ok,label,last,profile(),samples,used);
     return ok;
 }
 static Tensor conv(MPSGraph *g, Tensor x, int kernel, int out, int sx = 1, int sy = 1) {
@@ -309,9 +336,10 @@ static bool matrixCase(bool nd, bool half) {
     for (int i = 0; i < n; ++i) store(1,i*n+i,1);
     bool ok = true, compared = false;
     NMNPUDecision d{};
-    std::vector<double> times;
+    Samples samples;
+    auto label = std::string(nd?"nd-matrix-f":"matrix-f")+std::to_string(width*8);
     NMNPUProfile parts{};
-    for (int i = 0; i < 8; ++i) @autoreleasepool {
+    for (int i = 0; i < 8;) @autoreleasepool {
         auto start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         auto cb = [q commandBuffer];
         if (i == 6) {
@@ -330,7 +358,8 @@ static bool matrixCase(bool nd, bool half) {
         ok &= cb.status == MTLCommandBufferStatusCompleted && get(2,0) == (i == 6 ? 0 : i+1);
         if (i < 6) {
             d = decision(); parts = profile(); compared |= d.compared;
-            if (i >= (gpuOnly || noDaemon ? 1 : 4)) times.push_back((clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.);
+            double us = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
+            if (!samples.record(label.c_str(),d,us)) return false;
             if (noDaemon) ok &= fallbackOK(d);
         }
         if (noDaemon) {
@@ -339,11 +368,12 @@ static bool matrixCase(bool nd, bool half) {
             for (int j = 0; j < n*n; ++j) ok &= get(2,j) == get(0,j);
         }
         if (i == 7) ok &= completions == 1;
+        // The dirty buffer and handler tests are deliberate GPU calls.
+        i = i < 6 ? samples.count : i+1;
     }
     if (gpuOnly || noDaemon) ok &= !compared && !d.used;
     else ok &= compared && d.cosine >= 0.9995 && d.l2 <= 0.01 && (d.used || !strcmp(d.reason,"slower"));
-    auto label = std::string(nd?"nd-matrix-f":"matrix-f")+std::to_string(width*8);
-    printDecision(ok,label.c_str(),d,parts,median(times),d.used);
+    printDecision(ok,label.c_str(),d,parts,samples,d.used);
     return ok;
 }
 static int matrices() {

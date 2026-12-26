@@ -9,6 +9,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 os.chdir(Path(__file__).resolve().parents[1])
 runtime = Path('../../OPPO-Pad-Mini-npu')
@@ -44,6 +45,9 @@ def service(fault=''):
 
 run('tools/check-npu-client')
 run('tools/build-npu-test')
+run('xcrun','clang++','-std=c++20','-O2','-Wall','-Wextra','-fblocks',
+    tests/'Convert.cpp','-o',out/'convert')
+run(out/'convert')
 run('bash',source/'daemon/build-sim.sh',daemon.parent)
 run('xcrun','clang++','-std=c++20','-DOPD_NPU_SIMULATOR=1','-I',source,
     tests/'InFlight.cpp','-o',out/'in-flight')
@@ -73,6 +77,22 @@ with service() as p:
     if result.returncode != 1 or not failed or not 4900 <= float(failed[1]) < 5500:
         raise RuntimeError('READY timeout: ' + result.stdout + result.stderr)
     print(f'PASS one startup timeout at {failed[1]} ms',flush=True)
+# Three missed warm samples used to consume calls 2–4, leaving the graph
+# "qualified" at call 7 but with no measured runs on the chosen path.
+for mode, samples in [('basic',7),('matrix',6)]:
+    with service('retry3'):
+        result = subprocess.run([check,mode],env=env,capture_output=True,text=True,timeout=12)
+        print(result.stdout,end='',flush=True)
+        if result.returncode or result.stdout.count(f'eagain=3 samples={samples} ') != 1:
+            raise RuntimeError('lost warm-up sample: ' + result.stderr)
+with service('eagain'):
+    start = time.monotonic()
+    result = subprocess.run([check,'basic'],env=env,capture_output=True,text=True,timeout=10)
+    elapsed = time.monotonic() - start
+    timeout = re.search(r'^FAIL relu reason=EAGAIN eagain=(\d+) samples=0 timeout_ms=5000$',result.stdout,re.M)
+    if result.returncode != 1 or not timeout or int(timeout[1]) < 2 or not 4.9 <= elapsed < 8:
+        raise RuntimeError('sample timeout: ' + result.stdout + result.stderr)
+    print(f'PASS persistent EAGAIN: {timeout[1]} deferrals, one failure after {elapsed:.2f} s',flush=True)
 for fault, reason in [('eagain','EAGAIN'),('eio','EIO'),('corrupt','output-nonfinite')]:
     with service(fault):
         run(check,'fault',reason,env=env)

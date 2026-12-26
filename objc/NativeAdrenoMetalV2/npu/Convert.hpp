@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <arm_neon.h>
+#include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -73,54 +75,17 @@ inline uint32_t copyIndices(const int32_t *src, int32_t *dst, size_t n) {
     return maximum;
 }
 
-// Transpose in bounded strips so both sides of the FP32/FP16 conversion
-// see contiguous vectors even for channel counts that are not powers of two.
+// Keep the full plane stride when different workers own different pixels.
 template<bool toDSP>
-inline uint32_t convert(float *metal, uint16_t *dsp, size_t pixels, size_t channels) {
-    if (pixels == 1 || channels == 1) {
-        if constexpr (toDSP) return narrow(metal,dsp,pixels*channels);
-        else return widen(dsp,metal,pixels*channels);
-    }
+inline uint32_t convertBands(float *metal, uint16_t *dsp, size_t pixels, size_t channels, size_t stride) {
     uint32_t peak = 0;
-    size_t x = 0;
-    // RGB is the input and final output of super-resolution. Deinterleave
-    // directly into registers instead of shuffling millions of scalar lanes
-    // through the strip buffer. The generic loop handles the partial tail.
-    if (channels == 3 && pixels >= 8) {
-        auto max32 = vdupq_n_u32(0);
-        auto max16 = vdupq_n_u16(0);
-        for (; x+8 <= pixels; x += 8) {
-            if constexpr (toDSP) {
-                auto lo = vld3q_f32(metal+3*x), hi = vld3q_f32(metal+3*x+12);
-                for (unsigned c = 0; c < 3; ++c) {
-                    auto a = vreinterpretq_u32_f32(vabsq_f32(lo.val[c]));
-                    auto b = vreinterpretq_u32_f32(vabsq_f32(hi.val[c]));
-                    max32 = vmaxq_u32(max32,vmaxq_u32(a,b));
-                    auto h = vcvt_high_f16_f32(vcvt_f16_f32(lo.val[c]),hi.val[c]);
-                    vst1q_u16(dsp+c*pixels+x,vreinterpretq_u16_f16(h));
-                }
-            } else {
-                float32x4x3_t lo, hi;
-                for (unsigned c = 0; c < 3; ++c) {
-                    auto bits = vld1q_u16(dsp+c*pixels+x);
-                    max16 = vmaxq_u16(max16,vandq_u16(bits,vdupq_n_u16(0x7fff)));
-                    auto h = vreinterpretq_f16_u16(bits);
-                    lo.val[c] = vcvt_f32_f16(vget_low_f16(h));
-                    hi.val[c] = vcvt_high_f32_f16(h);
-                }
-                vst3q_f32(metal+3*x,lo);
-                vst3q_f32(metal+3*x+12,hi);
-            }
-        }
-        peak = toDSP ? vmaxvq_u32(max32) : vmaxvq_u16(max16);
-    }
     alignas(64) float band[32][32];
-    for (; x < pixels; x += 32) {
+    for (size_t x = 0; x < pixels; x += 32) {
         size_t w = std::min<size_t>(32, pixels-x);
         for (size_t y = 0; y < channels; y += 32) {
             size_t h = std::min<size_t>(32, channels-y);
             if constexpr (!toDSP) for (size_t i = 0; i < h; ++i)
-                peak = std::max(peak,widen(dsp+(y+i)*pixels+x,band[i],w));
+                peak = std::max(peak,widen(dsp+(y+i)*stride+x,band[i],w));
             for (size_t j = 0; j < w; ++j) {
                 float *row = metal+(x+j)*channels+y;
                 for (size_t i = 0; i < h; ++i) {
@@ -129,10 +94,126 @@ inline uint32_t convert(float *metal, uint16_t *dsp, size_t pixels, size_t chann
                 }
             }
             if constexpr (toDSP) for (size_t i = 0; i < h; ++i)
-                peak = std::max(peak,narrow(band[i],dsp+(y+i)*pixels+x,w));
+                peak = std::max(peak,narrow(band[i],dsp+(y+i)*stride+x,w));
         }
     }
     return peak;
+}
+
+// Four pixels per register. Eight-class segmentation interleaves two
+// groups of four channels: unzip/zip the two halves of each pixel.
+template<unsigned C>
+inline auto loadPixels(const float *p) {
+    if constexpr (C == 2) return vld2q_f32(p);
+    if constexpr (C == 3) return vld3q_f32(p);
+    if constexpr (C == 4) return vld4q_f32(p);
+    if constexpr (C == 8) {
+        struct { float32x4_t val[8]; } v;
+        auto a = vld4q_f32(p), b = vld4q_f32(p+16);
+        for (unsigned i = 0; i < 4; ++i) {
+            v.val[i] = vuzp1q_f32(a.val[i],b.val[i]);
+            v.val[i+4] = vuzp2q_f32(a.val[i],b.val[i]);
+        }
+        return v;
+    }
+}
+
+template<unsigned C, class V>
+inline void storePixels(float *p, const V &v) {
+    if constexpr (C == 2) vst2q_f32(p,v);
+    if constexpr (C == 3) vst3q_f32(p,v);
+    if constexpr (C == 4) vst4q_f32(p,v);
+    if constexpr (C == 8) {
+        float32x4x4_t a, b;
+        for (unsigned i = 0; i < 4; ++i) {
+            a.val[i] = vzip1q_f32(v.val[i],v.val[i+4]);
+            b.val[i] = vzip2q_f32(v.val[i],v.val[i+4]);
+        }
+        vst4q_f32(p,a);
+        vst4q_f32(p+16,b);
+    }
+}
+
+template<bool toDSP, unsigned C>
+inline uint32_t convertPixels(float *metal, uint16_t *dsp, size_t pixels, size_t stride) {
+    auto max32 = vdupq_n_u32(0);
+    auto max16 = vdupq_n_u16(0);
+    size_t x = 0;
+    for (; x+8 <= pixels; x += 8) {
+        float *p = metal+C*x;
+        if constexpr (toDSP) {
+            auto lo = loadPixels<C>(p), hi = loadPixels<C>(p+4*C);
+            for (unsigned c = 0; c < C; ++c) {
+                auto a = vreinterpretq_u32_f32(vabsq_f32(lo.val[c]));
+                auto b = vreinterpretq_u32_f32(vabsq_f32(hi.val[c]));
+                max32 = vmaxq_u32(max32,vmaxq_u32(a,b));
+                auto h = vcvt_high_f16_f32(vcvt_f16_f32(lo.val[c]),hi.val[c]);
+                vst1q_u16(dsp+c*stride+x,vreinterpretq_u16_f16(h));
+            }
+        } else {
+            decltype(loadPixels<C>(p)) lo, hi;
+            for (unsigned c = 0; c < C; ++c) {
+                auto bits = vld1q_u16(dsp+c*stride+x);
+                max16 = vmaxq_u16(max16,vandq_u16(bits,vdupq_n_u16(0x7fff)));
+                auto h = vreinterpretq_f16_u16(bits);
+                lo.val[c] = vcvt_f32_f16(vget_low_f16(h));
+                hi.val[c] = vcvt_high_f32_f16(h);
+            }
+            storePixels<C>(p,lo);
+            storePixels<C>(p+4*C,hi);
+        }
+    }
+    uint32_t peak = toDSP ? vmaxvq_u32(max32) : vmaxvq_u16(max16);
+    if (x < pixels)
+        peak = std::max(peak,convertBands<toDSP>(metal+C*x,dsp+x,pixels-x,C,stride));
+    return peak;
+}
+
+template<bool toDSP>
+inline uint32_t convertRange(float *metal, uint16_t *dsp, size_t pixels, size_t channels, size_t stride) {
+    switch (channels) {
+        case 1:
+            if constexpr (toDSP) return narrow(metal,dsp,pixels);
+            else return widen(dsp,metal,pixels);
+        case 2: return convertPixels<toDSP,2>(metal,dsp,pixels,stride);
+        case 3: return convertPixels<toDSP,3>(metal,dsp,pixels,stride);
+        case 4: return convertPixels<toDSP,4>(metal,dsp,pixels,stride);
+        case 8: return convertPixels<toDSP,8>(metal,dsp,pixels,stride);
+        default: return convertBands<toDSP>(metal,dsp,pixels,channels,stride);
+    }
+}
+
+constexpr size_t maxWorkers = 4;
+inline size_t conversionWorkers(size_t pixels, size_t channels) {
+    // Dispatch cost outweighed the gain through 512 Ki elements on the
+    // host. A 512² RGB frame is the first parallel image in the suite.
+    if (pixels*channels < 768 * 1024 || pixels < 64) return 1;
+    static const size_t limit = [] {
+        int cores = 0;
+        size_t bytes = sizeof cores;
+        if (sysctlbyname("hw.perflevel0.physicalcpu",&cores,&bytes,nullptr,0) || cores < 1) return size_t(1);
+        return std::min(maxWorkers,size_t(cores));
+    }();
+    return std::min(limit,pixels/32);
+}
+
+template<bool toDSP>
+inline uint32_t convert(float *metal, uint16_t *dsp, size_t pixels, size_t channels) {
+    if (pixels == 1) { pixels = channels; channels = 1; }
+    size_t workers = conversionWorkers(pixels,channels);
+    if (workers == 1) return convertRange<toDSP>(metal,dsp,pixels,channels,pixels);
+
+    // Align boundaries to both a cache line of halves and a full band.
+    // dispatch_apply joins all writes before the caller checks any peak.
+    size_t step = (pixels/workers) & ~size_t(31);
+    uint32_t peaks[maxWorkers];
+    auto *result = peaks;
+    dispatch_apply(workers,DISPATCH_APPLY_AUTO,^(size_t i) {
+        size_t x = i*step;
+        size_t n = i+1 == workers ? pixels-x : step;
+        result[i] = convertRange<toDSP>(metal+x*channels,dsp+x,n,channels,pixels);
+    });
+    return *std::max_element(peaks,peaks+workers);
 }
 struct Quality {
     double cosine = 1, l2 = 0;

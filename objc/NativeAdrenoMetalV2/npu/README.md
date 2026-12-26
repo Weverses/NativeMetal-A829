@@ -26,6 +26,8 @@ A terminal operation can write straight into its private DSP output span when th
 
 Every candidate call checks each input while packing. Non-finite float inputs and FP32 magnitudes above 65,504 fall back before submission. All outputs are checked in private staging buffers before the first write to a supplied destination. Non-finite half results fall back to Metal. If any input exceeds twice its largest verified magnitude, both paths run again and Metal supplies that call's result. Only successful comparisons raise the per-input maxima. The statistics line counts range refusals, non-finite inputs, non-finite outputs and additional comparisons separately.
 
+The FP32↔FP16 layout conversion uses interleaved NEON loads and stores for two, three and four channels, and two groups of four for eight-class segmentation. Other planar layouts use 32×32 bands. Starting at 786,432 elements (512×512 RGB), large conversions split into disjoint pixel ranges across at most four workers, capped at the performance-core count. Each worker checks its own range; the caller combines all peaks before submission or publication.
+
 ## Reproduce on a Mac
 
 From this checkout, with the matching companion Pad Mini sources available:
@@ -39,6 +41,8 @@ nice tools/build-bundle-a829
 ```
 
 The host suite builds the matching simulator under `build/npu/` and needs local Mach bootstrap registration and a real Apple Metal device. It starts private `--simulate` instances, including one-second STARTING and PAUSED intervals, an unresponsive daemon and deliberately failed runs, then stops them. Simulator times test the routing logic only.
+
+The same suite builds `build/npu/convert`. Run it separately to compare output bits and peak values against the original serial band conversion. Its `CONVERT` lines report medians of 21 warm calls on preallocated buffers, excluding Metal allocation, IPC and the DSP.
 
 For an in-process trial, put `nm_hook.dylib`, `NMAdrenoMetal.bundle` and `npu_metal_check` in one directory. Before the daemon is installed, check the fallback with the switch **on**. It requires EPIPE and compares every result with a separate Metal run or the exact identity-matrix result.
 
@@ -59,6 +63,8 @@ NM_NPU_OFFLOAD=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check be
 Use the ABI 1 alternate only if the tablet cannot start the ABI 0 executable. With offload enabled, the checker waits up to five seconds for the plug-in's session before the first case and prints `READY wait_ms=…`. A startup failure stops the run with a single diagnostic. GPU-only and `no-daemon` skip this wait.
 
 Each case reports PASS or FAIL. `used=1` means a result was actually served by the NPU; a slower candidate can pass verification and remain on the GPU. Always report **Metal + NPU** alongside **GPU-only**. Do not compare a simulator time with a tablet time.
+
+The checker retries each deferred call for up to five seconds. `eagain` counts deferrals across the case. The GPU fallback is checked but does not consume a sample or enter the timing medians. A graph case needs seven samples: one initial comparison, three warm comparisons and three calls on the selected path. Matrix cases take six samples, then separately exercise a dirty command buffer and a completion handler.
 
 ### Named benchmarks
 
