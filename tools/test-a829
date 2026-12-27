@@ -114,7 +114,7 @@ shaders() {
     # Each invocation requires a cold miss followed by a hit. Share the
     # directory across processes to catch missing code/reflection key fields.
     (
-        unset NM_AIR_LOOPS NM_AIR_LOOPS3 NM_AIR_CS_SALU NM_AIR_FS_SALU NM_AIR_FORCE_SAFE_DELAY NM_AIR_ENABLE_PREDICATION NM_IR3_ADAPT_FETCH NM_IR3_TUNE
+        unset NM_AIR_CS_UNIFORM_LOADS NM_AIR_LOOPS NM_AIR_LOOPS3 NM_AIR_CS_SALU NM_AIR_FS_SALU NM_AIR_FORCE_SAFE_DELAY NM_AIR_ENABLE_PREDICATION NM_IR3_ADAPT_FETCH NM_IR3_TUNE
         unset NM_AIR_NARROW_RW_BINDINGS NM_AIR_PREAMBLE_GLOBAL_OPT NM_AIR_RO_SSBO_ISAM
         "$o/backend" "$o/cache"
         NM_AIR_NARROW_RW_BINDINGS=0 "$o/backend" "$o/cache"
@@ -125,10 +125,12 @@ shaders() {
         NM_IR3_ADAPT_FETCH=1 "$o/backend" "$o/cache"
         NM_AIR_CS_SALU=0 "$o/backend" "$o/cache"
         NM_AIR_CS_SALU=1 "$o/backend" "$o/cache"
+        NM_AIR_CS_UNIFORM_LOADS=0 "$o/backend" "$o/cache"
         NM_AIR_FS_SALU=auto "$o/backend" "$o/cache"
         NM_AIR_FS_SALU=auto NM_AIR_LOOPS3=0 "$o/backend" "$o/cache"
     )
     NM_AIR_NO_ALIAS=0 NM_AIR_NO_DIR_RO=1 NM_AIR_RO_SSBO_ISAM=1 "$o/gen2" --own "$o/cases.metallib"
+    NM_AIR_CS_UNIFORM_LOADS=0 "$o/gen2" --own "$o/cases.metallib"
     # A process for each library: one that stops the compiler does not hide the others.
     pids=(); "$o/gen2" --own "$o/cases.metallib" > "$o/0.txt" 2>&1 & pids+=($!)
     for f in "${found[@]}"; do "$o/gen2" "$f" > "$o/${#pids[@]}.txt" 2>&1 & pids+=($!); done

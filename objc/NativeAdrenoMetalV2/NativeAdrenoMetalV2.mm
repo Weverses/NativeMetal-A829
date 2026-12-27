@@ -28124,10 +28124,29 @@ static bool nm_v2_alias_overlap(NMV2ComputeCommandEncoder *enc, const NmAirCsAli
     return false;
 }
 
+// Check the effective range, not the allocation or the AIR pointee size.
+// The hardware rounds up to 16-byte units and saturates at 15 bits. Never
+// silently truncate a device pointer, or stage it on the host for alignment.
+static bool nm_v2_cs_views_fit(NMV2ComputeCommandEncoder *enc, const NmAirCsAlias &guard) {
+    for (uint32_t sources = guard.ubo_views | guard.ssbo_views; sources; sources &= sources - 1) {
+        const unsigned i = __builtin_ctz(sources);
+        __unsafe_unretained NMV2Buffer *buf = enc->_boundBuffers[i];
+        __unsafe_unretained NMV2TransientBO *tb = enc->_boundTransientBuffers[i];
+        if (!buf && !tb) return false;
+        const uint64_t base = buf ? buf->_res.gpu_va : tb->_res.gpu_va;
+        const uint64_t length = buf ? buf->_length : tb->_res.size_bytes;
+        const uint64_t offset = enc->_boundOffsets[i], bytes = enc->_boundSizes[i];
+        if (!base || offset >= length || !bytes || bytes > length - offset ||
+            bytes > 0x7fffull * 16 || ((base + offset) & 15u)) return false;
+    }
+    return true;
+}
+
 static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePipelineState *pipeline) {
-    if (!pipeline->_alias.reads) return false;
+    if (!pipeline->_alias.reads && !pipeline->_alias.view_slots) return false;
     if (enc->_aliasCheckedPipeline != pipeline) {
-        enc->_aliasOverlap = nm_v2_alias_overlap(enc, pipeline->_alias);
+        enc->_aliasOverlap = !nm_v2_cs_views_fit(enc, pipeline->_alias) ||
+                             nm_v2_alias_overlap(enc, pipeline->_alias);
         enc->_aliasCheckedPipeline = pipeline;
         if (nm_v2_log_cache_enabled()) {
             nm_v2_diag_logf("CS-ALIAS reads=%08x writes=%08x safe=%d",
@@ -28367,6 +28386,9 @@ static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize &exac
         _lastCsBindlessPso->_hasBindingReflection != pso->_hasBindingReflection ||
         _lastCsBindlessPso->_maxBindlessSlot < pso->_maxBindlessSlot ||
         _lastCsBindlessPso->_usedBufSlotMask != pso->_usedBufSlotMask ||
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+        _lastCsBindlessPso->_alias.view_slots || pso->_alias.view_slots ||
+#endif
         _lastCsBindlessPso->_uboSlotMask != pso->_uboSlotMask ||
         _lastCsBindlessPso->_rwBufSlotMask != pso->_rwBufSlotMask ||
         _lastCsBindlessPso->_rwTexSlotMaskLo != pso->_rwTexSlotMaskLo ||
@@ -28920,10 +28942,11 @@ static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize &exac
             fast->_aliasSafeError = error;
         });
         activePipe = fast->_aliasSafePipeline;
-        if (!activePipe || activePipe->_alias.reads || activePipe->_pairAxis != fast->_pairAxis) {
+        if (!activePipe || activePipe->_alias.reads || activePipe->_alias.view_slots ||
+            activePipe->_pairAxis != fast->_pairAxis) {
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = fast->_aliasSafeError ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                    @"Cannot compile an overlapping-buffer compute pipeline");
+                    @"Cannot compile the conservative compute buffer layout");
             }
             return;
         }
@@ -29089,6 +29112,11 @@ static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize &exac
     if (needCsBindless) {
         const uint32_t activeBufMask = _csBufMask & csReflBufMask;
         uint32_t maxSlot = _pipeline->_maxBindlessSlot;
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+        const auto &views = _pipeline->_alias;
+        if (views.view_slots)
+            maxSlot = std::max(maxSlot, 31u - (uint32_t)__builtin_clz(views.view_slots));
+#endif
         if (activeBufMask != 0u) {
             const uint32_t hiBuf = 31u - (uint32_t)__builtin_clz(activeBufMask);
             maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUFFER_BASE + hiBuf);
@@ -29297,6 +29325,24 @@ static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize &exac
                 }
             }
         }
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+        // The original descriptor stays live for tails and mixed indexing.
+        // The same resource is already retained and tracked once above.
+        uint32_t destinations = views.view_slots;
+        for (uint32_t sources = views.ubo_views | views.ssbo_views; sources; sources &= sources - 1) {
+            const unsigned src = __builtin_ctz(sources), dst = __builtin_ctz(destinations);
+            destinations &= destinations - 1;
+            const NmEmitStatus status = (views.ubo_views & (1u << src))
+                ? nm_v2_pack_ubo_descriptor(slotVAs[src], _boundSizes[src], slotPtr(dst))
+                : nm_v2_pack_buffer_descriptor(slotVAs[src], _boundSizes[src], slotPtr(dst));
+            if (status != NM_EMIT_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Cannot pack alternate compute buffer view");
+                }
+                return;
+            }
+        }
+#endif
         _cachedCsBoundCount = boundCount;
         _cachedCsPushConstBytes = pushConstBytes;
 

@@ -149,6 +149,7 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_needs_safe(id<MTLComputeCommandEncoder> encoder);
+extern "C" void nm_v2_host_test_desc_arena_poison_and_read(id<MTLCommandBuffer>, uint8_t **, uint64_t *);
 extern "C" void nm_v2_host_test_mark_simdgroups32(id<MTLFunction> fn);
 extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType,
                                                              const uint64_t slotMask[4], uint32_t maxSlot, BOOL fsUsesDescSet1);
@@ -3988,6 +3989,42 @@ static void test_guarded_buffer_dispatch(id<MTLDevice> dev) {
     auto q = [dev newCommandQueue];
     auto cb = [q commandBuffer];
     auto e = [cb computeCommandEncoder];
+    // Alternate descriptors have their own guard even without alias pairs.
+    auto viewed = make("view_range", 0);
+    NmAirCsAlias views{};
+    views.mode = NM_AIR_FLAG_ALIAS_VARIANT;
+    views.ubo_views = 1;
+    views.view_slots = 4;
+    set_ivar_bytes(viewed, "_alias", &views, sizeof(views));
+    [e setComputePipelineState:viewed];
+    assert(nm_v2_host_test_needs_safe(e));
+    auto large = [dev newBufferWithLength:0x80000 options:MTLResourceStorageModeShared];
+    [e setBuffer:large offset:0 atIndex:0];
+    assert(nm_v2_host_test_needs_safe(e)); // one vec4 over the descriptor limit
+    [e setBufferOffset:16 atIndex:0];
+    assert(!nm_v2_host_test_needs_safe(e)); // exactly 0x7fff vec4
+    [e setBufferOffset:20 atIndex:0];
+    assert(nm_v2_host_test_needs_safe(e)); // short enough but not aligned
+    [e setBufferOffset:large.length atIndex:0];
+    assert(nm_v2_host_test_needs_safe(e));
+    const uint32_t bytes[] = {11, 22, 33, 44};
+    [e setBytes:bytes length:sizeof(bytes) atIndex:0];
+    assert(!nm_v2_host_test_needs_safe(e));
+    [e setBuffer:b offset:0 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    uint8_t *arena = nullptr;
+    uint64_t end = 0;
+    nm_v2_host_test_desc_arena_poison_and_read(cb, &arena, &end);
+    assert(arena && end >= 3 * 64);
+    // The first dispatch in this command buffer uses slot 2 for its UBO
+    // view of a single uint4. Size is the high 15 bits of descriptor word 1.
+    uint32_t high;
+    memcpy(&high, arena + 2 * 64 + 4, sizeof(high));
+    assert((high >> 17) == 1);
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    cb = [q commandBuffer];
+    e = [cb computeCommandEncoder];
     [e setComputePipelineState:known];
     [e setBuffer:a offset:0 atIndex:0];
     assert(nm_v2_host_test_needs_safe(e)); // unbound destination
