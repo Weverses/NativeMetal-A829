@@ -779,7 +779,7 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
                                                             options:MTLResourceStorageModeShared
                                                         deallocator:^(void *ptr, NSUInteger len) {
                                                             assert(ptr == rawPages && len == pageLen);
-                                                            deallocCalled = YES;
+                                                            __atomic_store_n(&deallocCalled, YES, __ATOMIC_RELEASE);
                                                         }];
             assert(noCopyBuf != nil);
             desc.storageMode = noCopyBuf.storageMode;
@@ -827,6 +827,9 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
             [cb waitUntilCompleted];
             assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
         }
+        // The completion thread may hold the last reference a moment longer
+        // than the waiter, noticeably so on a busy host.
+        for (int i = 0; i < 5000 && !__atomic_load_n(&deallocCalled, __ATOMIC_ACQUIRE); ++i) usleep(1000);
         assert(deallocCalled);
 
         // Path B: Tight `MTLBuffer` of exact `offset + bpi` length (`< offset + bpr * height`!)
