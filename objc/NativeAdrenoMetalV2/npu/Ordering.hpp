@@ -31,6 +31,25 @@ static bool idle() {
     }
     return true;
 }
+// Work committed earlier to the graph's own queue precedes the graph in any
+// case. Wait for it here, as Metal would. Another queue has no such order, and
+// a buffer that is only enqueued may never be committed: leave those to Metal.
+static bool settle(id<MTLCommandQueue> queue) {
+    NSArray *buffers;
+    {
+        std::lock_guard guard(submissionLock);
+        buffers = submitted.allObjects;
+    }
+    NSMutableArray<id<MTLCommandBuffer>> *open = [NSMutableArray array];
+    for (id<MTLCommandBuffer> cb in buffers) {
+        auto status = cb.status;
+        if (status >= MTLCommandBufferStatusCompleted) continue;
+        if (cb.commandQueue != queue || status < MTLCommandBufferStatusCommitted) return false;
+        [open addObject:cb];
+    }
+    for (id<MTLCommandBuffer> cb in open) [cb waitUntilCompleted];
+    return idle();
+}
 static void observeSubmissions(Class bufferClass) {
     submitted = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
     auto observe = [](IMP p, SEL s) {

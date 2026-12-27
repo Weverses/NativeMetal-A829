@@ -504,6 +504,39 @@ static Quality compare(const Plan &p, NSArray<MPSGraphTensorData *> *gpu, NSArra
     }
     return quality;
 }
+// NM_NPU_EXPORT=DIRECTORY saves each compiled graph once for a replay with
+// `opd-npu bench DSP_DIRECTORY plans NAME`: the plan, its converted weights,
+// the inputs of this call and Metal's answer. That is the program's data, so
+// only whoever starts the program can ask for it. Nothing is overwritten.
+static void exportGraph(const Bindings &b, const Plan &p, NSArray<MPSGraphTensorData *> *answers, uint64_t graph) {
+    static const char *directory = getenv("NM_NPU_EXPORT");
+    if (!directory || !*directory || b.matrix) return;
+    auto base = [NSString stringWithFormat:@"%s/graph%llu",directory,graph];
+    auto save = [&](NSString *suffix, const void *bytes, size_t n) {
+        auto data = [NSData dataWithBytesNoCopy:(void *)bytes length:n freeWhenDone:NO];
+        [data writeToFile:[base stringByAppendingString:suffix] options:NSDataWritingWithoutOverwriting error:nil];
+    };
+    auto table = [NSMutableString string];
+    save(@".plan",p.wire.data(),p.wire.size());
+    for (size_t i = 0; i < p.spans.size(); ++i) {
+        auto &span = p.spans[i];
+        [table appendFormat:@"%u %u %u\n",span.use,span.offset,span.bytes];
+        const bool out = span.use == OPD_NPU_SPAN_OUT;
+        auto name = [NSString stringWithFormat:@".%zu.%s",i+1,out ? "ref" : "bin"];
+        if (span.use == OPD_NPU_SPAN_CONST) save(name,p.weights.data(),p.weights.size());
+        if (span.use != OPD_NPU_SPAN_IN && !out) continue;
+        auto &slots = out ? p.outputs : p.inputs;
+        for (size_t k = 0; k < slots.size(); ++k) {
+            if (slots[k].offset != span.offset) continue;
+            std::vector<float> values(slots[k].elements());
+            std::vector<uint8_t> packed(slots[k].bytes());
+            [(out ? answers : b.inputs)[k].mpsndarray readBytes:values.data() strideBytes:nullptr];
+            pack(slots[k],values.data(),packed.data());
+            save(name,packed.data(),packed.size());
+        }
+    }
+    save(@".spans",table.UTF8String,[table lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+}
 static double median(std::array<double,3> times) {
     std::sort(times.begin(),times.end());
     return times[1];
@@ -561,6 +594,7 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
                 return reference;
             }
             d.operators = r.plan.ops;
+            exportGraph(b,r.plan,outputs,d.graph);
             r.profile.weight_bytes = uint32_t(r.plan.weights.size());
             r.profile.scratch_bytes = r.plan.scratch;
             r.profile.arena_bytes = r.plan.arena;
@@ -647,40 +681,73 @@ static void commitMatrix(const MatrixJob &job, id<MTLCommandBuffer> cb, Original
     });
     if (!submitted) submit();
 }
-// runAsync with a descriptor that waits returns after completion, like run.
-// Handlers, events and compilation callbacks still need Metal's own execution.
-// Events have no getter: mark the descriptor when the program adds one.
-static char eventKey;
-static bool eventsObserved;
-static void observeEvents() {
-    Class cls = objc_getClass("MPSGraphExecutionDescriptor");
-    eventsObserved = class_getInstanceMethod(cls,sel_registerName("waitForEvent:value:")) &&
-                     class_getInstanceMethod(cls,sel_registerName("signalEvent:atExecutionEvent:value:"));
-    hook(cls,"waitForEvent:value:",[](IMP p, SEL s) {
-        return ^(id d, id event, uint64_t value) {
-            objc_setAssociatedObject(d,&eventKey,@YES,OBJC_ASSOCIATION_RETAIN);
-            using Fn = void (*)(id,SEL,id,uint64_t);
-            (Fn(p))(d,s,event,value);
-        };
-    });
-    hook(cls,"signalEvent:atExecutionEvent:value:",[](IMP p, SEL s) {
-        return ^(id d, id event, MPSGraphExecutionStage stage, uint64_t value) {
-            objc_setAssociatedObject(d,&eventKey,@YES,OBJC_ASSOCIATION_RETAIN);
-            using Fn = void (*)(id,SEL,id,MPSGraphExecutionStage,uint64_t);
-            (Fn(p))(d,s,event,stage,value);
-        };
-    });
+// Compare raw instance variables, not properties: no getter of the program
+// runs, and a private or future setting counts as a difference by itself.
+static bool sameState(id a, id b, const char *except) {
+    if (!a || !b || object_getClass(a) != object_getClass(b)) return false;
+    for (Class cls = object_getClass(a); cls && cls != NSObject.class; cls = class_getSuperclass(cls)) {
+        unsigned n = 0;
+        std::unique_ptr<Ivar[],decltype(&free)> list(class_copyIvarList(cls,&n),free);
+        for (unsigned i = 0; i < n; ++i) {
+            const char *type = ivar_getTypeEncoding(list[i]);
+            if (!strcmp(ivar_getName(list[i]),except)) continue;
+            if (!type || !*type || *type == 'b') return false;
+            if (*type == '@' || *type == '#') {
+                id x = object_getIvar(a,list[i]), y = object_getIvar(b,list[i]);
+                if (x != y && ![x isEqual:y]) return false;
+                continue;
+            }
+            NSUInteger size = 0;
+            NSGetSizeAndAlignment(type,&size,nullptr);
+            auto at = [&](id o) { return (const char *)(__bridge void *)o + ivar_getOffset(list[i]); };
+            if (!size || memcmp(at(a),at(b),size)) return false;
+        }
+    }
+    return true;
+}
+static id member(id object, const char *name) {
+    Ivar v = class_getInstanceVariable(object_getClass(object),name);
+    return v ? object_getIvar(object,v) : nil;
+}
+// runAsync returns finished results, like run, when its descriptor waits and
+// asks for nothing else: handlers, events, callables, devices and private
+// controls all have to be as in a new descriptor. The public optimization
+// level may differ. Its setter changes further members, so keep one template
+// for each level instead of excepting members by name.
+static MPSGraphExecutionDescriptor *plainWait;
+static NSArray<MPSGraphCompilationDescriptor *> *plainCompilation;
+static void prepareDescriptors() {
+    auto execution = [] {
+        MPSGraphExecutionDescriptor *d = [objc_getClass("MPSGraphExecutionDescriptor") new];
+        d.waitUntilCompleted = YES;
+        return d;
+    };
+    auto compilation = [] {
+        NSMutableArray *levels = [NSMutableArray array];
+        for (auto level : {MPSGraphOptimizationLevel0,MPSGraphOptimizationLevel1}) {
+            MPSGraphCompilationDescriptor *d = [objc_getClass("MPSGraphCompilationDescriptor") new];
+            d.optimizationLevel = level;
+            [levels addObject:d];
+        }
+        return levels;
+    };
+    // Two new objects have to compare equal, or no descriptor ever will.
+    auto x = execution(), y = execution();
+    auto a = compilation(), b = compilation();
+    if (!class_getInstanceVariable(object_getClass(x),"_compilationDescriptor") ||
+        !sameState(x,y,"_compilationDescriptor") || !sameState(a[0],b[0],"") || !sameState(a[1],b[1],"")) return;
+    plainCompilation = a;
+    plainWait = x;
+}
+static bool onlyWaits(id descriptor) {
+    if (!plainWait || !sameState(descriptor,plainWait,"_compilationDescriptor")) return false;
+    id options = member(descriptor,"_compilationDescriptor");
+    return !options || sameState(options,plainCompilation[0],"") || sameState(options,plainCompilation[1],"");
 }
 static bool synchronous(const Call &c) {
     const char *name = sel_getName(c.selector);
     if (!strncmp(name,"runWithMTLCommandQueue:",23)) return !c.descriptor;
-    if (c.kind != Kind::Graph || strncmp(name,"runAsyncWithMTLCommandQueue:",28)) return false;
-    MPSGraphExecutionDescriptor *d = c.descriptor;
-    if (!eventsObserved || object_getClass(d) != objc_getClass("MPSGraphExecutionDescriptor") ||
-        !d.waitUntilCompleted || d.completionHandler || d.scheduledHandler ||
-        objc_getAssociatedObject(d,&eventKey)) return false;
-    auto options = d.compilationDescriptor;
-    return !options.compilationCompletionHandler && !options.callables.count;
+    return c.kind == Kind::Graph && !strncmp(name,"runAsyncWithMTLCommandQueue:",28) && onlyWaits(c.descriptor);
 }
 // Once per graph: how the program calls it and where its tensors live.
 // It explains a graph that stays on Metal before any plan exists.
@@ -689,6 +756,11 @@ static void describeCall(const Call &c) {
     if (!stats || !(c.kind == Kind::Graph || c.kind == Kind::Executable) ||
         objc_getAssociatedObject(c.receiver,&seen)) return;
     objc_setAssociatedObject(c.receiver,&seen,@YES,OBJC_ASSOCIATION_RETAIN);
+    if (!synchronous(c)) {
+        fprintf(stderr,"NM_NPU_CALL graph=%llu api=%s descriptor=%s\n",routes(c.receiver)->graph,
+                sel_getName(c.selector),c.descriptor ? "other" : "none");
+        return;
+    }
     auto tensors = [](id set) {
         std::string s;
         for (id item in set) {
@@ -718,11 +790,9 @@ static void describeCall(const Call &c) {
             if (first) missing += std::string(missing.empty() ? "" : ",") + object_getClassName(t.operation);
         }
     }
-    MPSGraphExecutionDescriptor *d = c.kind == Kind::Graph ? c.descriptor : nil;
-    fprintf(stderr,"NM_NPU_CALL graph=%llu api=%s wait=%d handlers=%d events=%d optimization=%llu options=%llu idle=%d feeds=%s results=%s targets=%lu missing=%s\n",
-            routes(c.receiver)->graph,sel_getName(c.selector),d.waitUntilCompleted,
-            d.completionHandler || d.scheduledHandler,objc_getAssociatedObject(d,&eventKey) != nil,
-            d.compilationDescriptor.optimizationLevel,[(MPSGraph *)c.receiver options],idle(),
+    fprintf(stderr,"NM_NPU_CALL graph=%llu api=%s descriptor=%s idle=%d feeds=%s results=%s targets=%lu missing=%s\n",
+            routes(c.receiver)->graph,sel_getName(c.selector),
+            c.descriptor ? "waits" : "none",idle(),
             tensors(c.feeds).c_str(),tensors(c.results).c_str(),(unsigned long)[c.targets count],
             missing.empty() ? "none" : missing.c_str());
 }
@@ -749,7 +819,10 @@ static id route(const Call &c, Original original) {
     id<MTLCommandQueue> q = c.queue;
     if (!q || object_getClass(q) != queueClass || q.device != selectedDevice) return fallback("device");
     auto start = now();
-    if (!idle()) return fallback("outstanding-command-buffer");
+    if (!idle()) {
+        if (!settle(q)) return fallback("outstanding-command-buffer");
+        start = now(); // the earlier work isn't part of either candidate's time
+    }
     Bindings b;
     if (!b.prepare(c)) return fallback("untracked-or-layout");
     return runBound(c.receiver,b,original,start,fallback);
@@ -800,7 +873,7 @@ void nm_npu_install(id<MTLDevice> device) {
             observeSubmissions(cb);
             installMatrix(cb);
             installBuilders();
-            observeEvents();
+            prepareDescriptors();
             installEntries(route);
         }
     });
