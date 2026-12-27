@@ -15,6 +15,7 @@
 #include "air_to_nir/mip_write.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -144,6 +145,15 @@ int main(int argc, char **argv) {
                     if (!std::strcmp(d.name, "walk") &&
                         (!(facts.isam_v + facts.ldib + facts.ldg) || !(facts.stib + facts.stg) || !facts.sy))
                         fail("profile did not count memory instructions");
+                    if (!std::strncmp(d.name, "counted_", 8)) {
+                        const char *off = std::getenv("NM_AIR_LOOPS");
+                        const bool enabled = !off || *off != '0';
+                        const bool strided = !std::strcmp(d.name, "counted_stride");
+                        const bool packed = std::strstr(exact.disasm_utf8, "(u32)(xyzw)") != nullptr;
+                        if (!strided && packed != enabled) fail("unexpected scalar/vec4 load for counted loop");
+                        if (strided && facts.isam_v != (enabled ? 5u : 1u)) fail("strided bulk and tail loads");
+                        if (facts.spill_bytes || facts.max_waves != 32u) fail("counted loop lost occupancy");
+                    }
                     nm_air_shader_free(&exact);
                 }
                 if (own && !std::strncmp(d.name, "alias_", 6)) {
