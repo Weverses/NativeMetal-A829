@@ -227,3 +227,11 @@ kernel void quad_votes_scan(device const uint *a [[buffer(0)]], device uint *d [
         if (quad_ballot(a[i] > 1).any() && quad_all(a[i] != 9)) d[i] = x + quad_broadcast_first(a[i]);
     }
 }
+
+kernel void packed_color(device const rg11b10f<float3> *src [[buffer(0)]],
+                         device const uint *packed [[buffer(1)]], device float4 *dst [[buffer(2)]],
+                         device uint *bits [[buffer(3)]]) {
+    dst[0] = float4(float3(src[0]), 1.0f);
+    dst[1] = unpack_snorm10a2_to_float(packed[0]);
+    bits[0] = pack_half_to_snorm10a2(half4(dst[0]));
+}

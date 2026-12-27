@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
 #include "air_to_nir/mip_write.hpp"
+#ifdef NM_AIR_HAS_MESA
+#include "compiler/nir/nir_format_convert.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -7981,6 +7984,11 @@ private:
             return true;
         }
 
+        // For a single sample the only position is the pixel center.
+        if (starts_with(name, "air.get_sample_position.") && opts_.single_sample) {
+            out.ssa = nir_imm_vec2(&b_, 0.5f, 0.5f);
+            return true;
+        }
         // Render-target raster sample count query (MSL get_num_samples() -> air.get_num_samples{.i32,.i16})
         if (name == "air.get_num_samples.i32" || name == "air.get_num_samples.i16" ||
             name == "air.get_num_samples") {
@@ -8034,6 +8042,20 @@ private:
         }
 
         // Pack / Unpack helpers (both air.unpack.unorm4x8.* and air.unpack.unorm.4x8.* spellings)
+        if ((starts_with(name, "air.unpack.unorm.rg11b10f.") ||
+             starts_with(name, "air.unpack.snorm.rgb10a2.")) && !args.empty() && args[0].ssa) {
+            nir_def *bits = as_u32(args[0].ssa);
+            nir_def *rgb = contains(name, ".rg11b10f.") ? nir_format_unpack_11f11f10f(&b_, bits)
+                            : nir_format_unpack_rgba(&b_, bits, PIPE_FORMAT_R10G10B10A2_SNORM);
+            out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, rgb) : rgb;
+            return true;
+        }
+        if (starts_with(name, "air.pack.snorm.rgb10a2.") && !args.empty() && args[0].ssa) {
+            nir_def *v = args[0].ssa;
+            if (v->bit_size == 16) v = nir_f2f32(&b_, v);
+            out.ssa = nir_format_pack_rgba(&b_, PIPE_FORMAT_R10G10B10A2_SNORM, v);
+            return true;
+        }
         if ((starts_with(name, "air.unpack.unorm.rgb10a2.") || starts_with(name, "air.unpack.unorm10a2.")) &&
             !args.empty() && args[0].ssa) {
             nir_def *u = as_u32(args[0].ssa);
