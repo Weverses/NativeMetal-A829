@@ -217,9 +217,16 @@ static bool check(const char *label, MPSGraph *g, Results feeds, NSArray *target
         if (exe) {
             auto values = [exe runWithMTLCommandQueue:q inputsArray:inputs resultsArray:nil executionDescriptor:nil];
             r = [NSDictionary dictionaryWithObjects:values forKeys:exe.targetTensors];
-        } else if (supplied) {
-            [g runWithMTLCommandQueue:q feeds:live targetOperations:nil resultsDictionary:dest]; r = dest;
-        } else r = [g runWithMTLCommandQueue:q feeds:live targetTensors:targets targetOperations:nil];
+        } else {
+            // Both forms of a synchronous call take turns on the same route.
+            auto wait = !bench && samples.count%2 ? waitOnly() : nil;
+            if (supplied) {
+                if (wait) [g runAsyncWithMTLCommandQueue:q feeds:live targetOperations:nil resultsDictionary:dest executionDescriptor:wait];
+                else [g runWithMTLCommandQueue:q feeds:live targetOperations:nil resultsDictionary:dest];
+                r = dest;
+            } else if (wait) r = [g runAsyncWithMTLCommandQueue:q feeds:live targetTensors:targets targetOperations:nil executionDescriptor:wait];
+            else r = [g runWithMTLCommandQueue:q feeds:live targetTensors:targets targetOperations:nil];
+        }
         double us = (clock_gettime_nsec_np(CLOCK_MONOTONIC)-start)/1000.;
         last = decision();
         checked |= last.compared; used |= last.used;
@@ -765,11 +772,10 @@ static bool rangeCase(MPSDataType type) {
     set(left,98,NAN);
     // Do not assume a particular GPU NaN canonicalization or half rounding.
     auto reference = [&] {
-        auto desc = [MPSGraphExecutionDescriptor new];
-        desc.waitUntilCompleted = YES;
         auto rx = alloc(), ry = alloc();
         [g runAsyncWithMTLCommandQueue:q feeds:feeds targetOperations:nil
-             resultsDictionary:@{x:wrap(rx),y:wrap(ry)} executionDescriptor:desc];
+             resultsDictionary:@{x:wrap(rx),y:wrap(ry)} executionDescriptor:metalOnly()];
+        requireMetal();
         return std::pair{rx,ry};
     };
     auto cold = reference();
@@ -867,6 +873,7 @@ static int refusals() {
 #endif
 
 #include "Policy.hpp"
+#include "Waiting.hpp"
 
 static int basic() {
     auto g = [MPSGraph new];
@@ -907,6 +914,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1],"refusals")) return refusals();
 #endif
     if (argc == 2 && !strcmp(argv[1],"precision")) return precision();
+    if (argc == 2 && !strcmp(argv[1],"waiting")) return waiting();
 #if OPD_NPU_SIMULATOR
     if (argc == 2 && !strcmp(argv[1],"rechecks")) return rechecks();
 #else
@@ -914,7 +922,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
 #endif
     if (argc == 1) return cases();
     if (argc == 2 && !strcmp(argv[1],"basic")) return basic();
-    fprintf(stderr,"usage: npu_metal_check [no-daemon | matrix | precision | review [name] | implicit | variants [small|name] | bench [name]]\nbench names:");
+    fprintf(stderr,"usage: npu_metal_check [no-daemon | matrix | precision | waiting | review [name] | implicit | variants [small|name] | bench [name]]\nbench names:");
     for (auto &w : workloads) fprintf(stderr," %s",w.name);
     fputc('\n',stderr);
     return 64;

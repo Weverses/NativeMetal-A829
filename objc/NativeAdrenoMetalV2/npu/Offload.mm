@@ -647,6 +647,85 @@ static void commitMatrix(const MatrixJob &job, id<MTLCommandBuffer> cb, Original
     });
     if (!submitted) submit();
 }
+// runAsync with a descriptor that waits returns after completion, like run.
+// Handlers, events and compilation callbacks still need Metal's own execution.
+// Events have no getter: mark the descriptor when the program adds one.
+static char eventKey;
+static bool eventsObserved;
+static void observeEvents() {
+    Class cls = objc_getClass("MPSGraphExecutionDescriptor");
+    eventsObserved = class_getInstanceMethod(cls,sel_registerName("waitForEvent:value:")) &&
+                     class_getInstanceMethod(cls,sel_registerName("signalEvent:atExecutionEvent:value:"));
+    hook(cls,"waitForEvent:value:",[](IMP p, SEL s) {
+        return ^(id d, id event, uint64_t value) {
+            objc_setAssociatedObject(d,&eventKey,@YES,OBJC_ASSOCIATION_RETAIN);
+            using Fn = void (*)(id,SEL,id,uint64_t);
+            (Fn(p))(d,s,event,value);
+        };
+    });
+    hook(cls,"signalEvent:atExecutionEvent:value:",[](IMP p, SEL s) {
+        return ^(id d, id event, MPSGraphExecutionStage stage, uint64_t value) {
+            objc_setAssociatedObject(d,&eventKey,@YES,OBJC_ASSOCIATION_RETAIN);
+            using Fn = void (*)(id,SEL,id,MPSGraphExecutionStage,uint64_t);
+            (Fn(p))(d,s,event,stage,value);
+        };
+    });
+}
+static bool synchronous(const Call &c) {
+    const char *name = sel_getName(c.selector);
+    if (!strncmp(name,"runWithMTLCommandQueue:",23)) return !c.descriptor;
+    if (c.kind != Kind::Graph || strncmp(name,"runAsyncWithMTLCommandQueue:",28)) return false;
+    MPSGraphExecutionDescriptor *d = c.descriptor;
+    if (!eventsObserved || object_getClass(d) != objc_getClass("MPSGraphExecutionDescriptor") ||
+        !d.waitUntilCompleted || d.completionHandler || d.scheduledHandler ||
+        objc_getAssociatedObject(d,&eventKey)) return false;
+    auto options = d.compilationDescriptor;
+    return !options.compilationCompletionHandler && !options.callables.count;
+}
+// Once per graph: how the program calls it and where its tensors live.
+// It explains a graph that stays on Metal before any plan exists.
+static void describeCall(const Call &c) {
+    static char seen;
+    if (!stats || !(c.kind == Kind::Graph || c.kind == Kind::Executable) ||
+        objc_getAssociatedObject(c.receiver,&seen)) return;
+    objc_setAssociatedObject(c.receiver,&seen,@YES,OBJC_ASSOCIATION_RETAIN);
+    auto tensors = [](id set) {
+        std::string s;
+        for (id item in set) {
+            MPSGraphTensorData *td = [set isKindOfClass:NSDictionary.class] ? set[item] : item;
+            if (object_getClass(td) != objc_getClass("MPSGraphTensorData")) { s += "[?]"; continue; }
+            s += "[";
+            for (NSNumber *n in td.shape) s += n.stringValue.UTF8String + std::string("x");
+            id<MTLBuffer> b = objc_getAssociatedObject(td,&bufferKey);
+            s += "type" + std::to_string(td.dataType) + (b ? ",storage" + std::to_string(b.storageMode) : ",untracked") + "]";
+        }
+        return s;
+    };
+    // The first operations that no builder hook understood. Whatever uses
+    // their results is missing too and would only repeat the reason.
+    std::string missing;
+    if (c.kind == Kind::Graph) {
+        NSMutableArray<MPSGraphTensor *> *todo = [(c.targets ?: [c.results allKeys]) mutableCopy];
+        NSMutableSet *visited = [NSMutableSet set];
+        while (todo.count) {
+            auto t = todo.lastObject;
+            [todo removeLastObject];
+            if (captured(t) || [visited containsObject:t]) continue;
+            [visited addObject:t];
+            bool first = true;
+            for (MPSGraphTensor *in in t.operation.inputTensors)
+                if (!captured(in)) { first = false; [todo addObject:in]; }
+            if (first) missing += std::string(missing.empty() ? "" : ",") + object_getClassName(t.operation);
+        }
+    }
+    MPSGraphExecutionDescriptor *d = c.kind == Kind::Graph ? c.descriptor : nil;
+    fprintf(stderr,"NM_NPU_CALL graph=%llu api=%s wait=%d handlers=%d events=%d optimization=%llu options=%llu idle=%d feeds=%s results=%s targets=%lu missing=%s\n",
+            routes(c.receiver)->graph,sel_getName(c.selector),d.waitUntilCompleted,
+            d.completionHandler || d.scheduledHandler,objc_getAssociatedObject(d,&eventKey) != nil,
+            d.compilationDescriptor.optimizationLevel,[(MPSGraph *)c.receiver options],idle(),
+            tensors(c.feeds).c_str(),tensors(c.results).c_str(),(unsigned long)[c.targets count],
+            missing.empty() ? "none" : missing.c_str());
+}
 static id route(const Call &c, Original original) {
     if (depth) return original();
     Scope scope;
@@ -657,13 +736,13 @@ static id route(const Call &c, Original original) {
         report(d,reason);
         return original();
     };
-    const char *name = sel_getName(c.selector);
+    describeCall(c);
     if (c.kind == Kind::Matrix || c.kind == Kind::NDMatrix) {
         if (deferMatrix(c)) return nil;
         flush(c.queue);
         return fallback("matrix-layout-or-order");
     }
-    if (strncmp(name,"runWithMTLCommandQueue:",23) || c.descriptor || [c.operations count])
+    if (!synchronous(c) || [c.operations count])
         return fallback("async-encode-or-descriptor");
     if (object_getClass(c.receiver) != objc_getClass(c.kind == Kind::Graph ? "MPSGraph" : "MPSGraphExecutable") ||
         !([(MPSGraph *)c.receiver options] & MPSGraphOptionsSynchronizeResults)) return fallback("receiver-or-sync");
@@ -721,6 +800,7 @@ void nm_npu_install(id<MTLDevice> device) {
             observeSubmissions(cb);
             installMatrix(cb);
             installBuilders();
+            observeEvents();
             installEntries(route);
         }
     });

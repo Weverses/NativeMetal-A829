@@ -52,6 +52,7 @@ run('bash',source/'daemon/build-sim.sh',daemon.parent)
 run('xcrun','clang++','-std=c++20','-DOPD_NPU_SIMULATOR=1','-I',source,
     tests/'InFlight.cpp','-o',out/'in-flight')
 run(check,env=dict(env,NM_NPU_OFFLOAD='0'))
+run(check,'waiting',env=dict(env,NM_NPU_OFFLOAD='0'))
 env['OPD_NPU_SERVICE'] = f'org.opd2515.npud.metal.absent.{os.getpid()}'
 run(check,'no-daemon',env=env)
 for fault in ['cold','paused1s']:
@@ -109,6 +110,6 @@ with service():
     run(check,'precision',env=default)
     for mode in ['precision','review','matrix']:
         run(check,mode,env=dict(env,NM_NPU_FP32='0'))
-    for mode in ['precision','review','rechecks','storage','ranges','varied','refusals','threads','stress','bench','variants']:
+    for mode in ['precision','waiting','review','rechecks','storage','ranges','varied','refusals','threads','stress','bench','variants']:
         run(check,mode,env=env)
     run('leaks','--atExit','--',check,'basic',env=env)

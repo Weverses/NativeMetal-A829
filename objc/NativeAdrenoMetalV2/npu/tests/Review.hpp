@@ -7,10 +7,28 @@
 #include <unistd.h>
 #include "Retry.hpp"
 
-static Results gpuReference(MPSGraph *g, id<MTLCommandQueue> q, Results feeds, NSArray *targets) {
+// A completion handler keeps a run on Metal; a descriptor that only waits doesn't.
+static MPSGraphExecutionDescriptor *metalOnly() {
     auto desc = [MPSGraphExecutionDescriptor new];
     desc.waitUntilCompleted = YES;
-    return [g runAsyncWithMTLCommandQueue:q feeds:feeds targetTensors:targets targetOperations:nil executionDescriptor:desc];
+    desc.completionHandler = ^(Results,NSError *) {};
+    return desc;
+}
+static MPSGraphExecutionDescriptor *waitOnly() {
+    auto desc = [MPSGraphExecutionDescriptor new];
+    desc.waitUntilCompleted = YES;
+    return desc;
+}
+static void requireMetal() {
+    if (gpuOnly || (!decision().used && !decision().compared &&
+                    !strcmp(decision().reason,"async-encode-or-descriptor"))) return;
+    printf("FAIL the GPU reference took the route %s\n",decision().reason);
+    exit(1);
+}
+static Results gpuReference(MPSGraph *g, id<MTLCommandQueue> q, Results feeds, NSArray *targets) {
+    auto r = [g runAsyncWithMTLCommandQueue:q feeds:feeds targetTensors:targets targetOperations:nil executionDescriptor:metalOnly()];
+    requireMetal();
+    return r;
 }
 
 static bool reviewGraph(const char *name) {

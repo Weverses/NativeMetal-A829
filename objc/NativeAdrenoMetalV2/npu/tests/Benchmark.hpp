@@ -39,10 +39,9 @@ struct Benchmark {
     }
     void oracle(MPSGraph *g, id<MTLCommandQueue> q) {
         @autoreleasepool {
-            auto desc = [MPSGraphExecutionDescriptor new];
-            desc.waitUntilCompleted = YES;
             [g runAsyncWithMTLCommandQueue:q feeds:feeds targetOperations:nil resultsDictionary:reference
-                       executionDescriptor:desc];
+                       executionDescriptor:metalOnly()];
+            requireMetal();
         }
     }
     void finish(int index, double cost, const NMNPUDecision &d, const NMNPUSample &s) {
