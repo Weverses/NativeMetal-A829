@@ -3538,6 +3538,56 @@ static void test_surface_tail_deadlines() {
     printf("PASS: surface tail timeout, fault and zero-budget poll do not grant retirement\n");
 }
 
+extern "C" uint32_t nm_v2_host_test_resume_calls(id<MTLCommandBuffer> cb);
+extern "C" bool nm_v2_host_test_has_waiter(id<MTLCommandBuffer> cb);
+
+static void test_compute_resume_edges(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLFunction> f = make_reflected_function(dev, @"resume_cs", MTLFunctionTypeKernel, YES, 0u, NO);
+    NSError *err = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
+    assert(p && !err);
+    auto make = [&]() -> id<MTLCommandBuffer> {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p];
+        [enc dispatchThreads:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc endEncoding];
+        return cb;
+    };
+    nm_v2_host_mock_hold_fences(1);
+    id<MTLCommandBuffer> cb = make();
+    [cb commit];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        [cb waitUntilCompleted];
+        dispatch_semaphore_signal(done);
+    });
+    for (int i=0; i<3000 && !nm_v2_host_test_has_waiter(cb); ++i) usleep(1000);
+    assert(nm_v2_host_test_has_waiter(cb) && !nm_v2_host_test_resume_calls(cb));
+    nm_v2_host_mock_hold_fences(0);
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)) == 0);
+    assert(cb.status == MTLCommandBufferStatusCompleted && nm_v2_host_test_resume_calls(cb) == 1);
+    [cb waitUntilCompleted];
+    assert(nm_v2_host_test_resume_calls(cb) == 1);
+
+    id<MTLCommandBuffer> chain = make();
+    [chain addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        id<MTLCommandBuffer> next = [q commandBuffer];
+        [[next computeCommandEncoder] endEncoding];
+        assert(nm_v2_host_test_resume_calls(completed) == 1);
+        [next commit];
+    }];
+    [chain commit];
+    [chain waitUntilCompleted];
+    assert(nm_v2_host_test_resume_calls(chain) == 1);
+    id<MTLCommandBuffer> empty = [q commandBuffer];
+    [empty commit];
+    [empty waitUntilCompleted];
+    assert(!nm_v2_host_test_resume_calls(empty));
+    printf("PASS: compute resume follows the blocked caller or encoding callback once\n");
+}
+
 extern "C" uint32_t nm_v2_host_test_tail_wait_calls(id<MTLCommandBuffer> cb);
 
 // Metal lets a caller read an IOSurface once the command buffer that wrote it is scheduled. Where the kernel's IOSurface
@@ -6459,6 +6509,7 @@ int main() {
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
         NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
         NMV2_RUN_TEST(test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp, dev);
+        NMV2_RUN_TEST(test_compute_resume_edges, dev);
         NMV2_RUN_TEST(test_r13_compute_bindless_skip_and_async_gl_commit, dev);
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
