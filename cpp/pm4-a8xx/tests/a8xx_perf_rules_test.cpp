@@ -2262,12 +2262,36 @@ void test_a830_vsc_binning_correctness(bool expect_vsc) {
     std::printf("PASS: A830 Gen8 HW VSC binning isolation, CACHE_CLEAN+WAIT_MEM_WRITES, and epilogue restore\n");
 }
 
+// A fast compute prefix must still set up the shared shader controls and
+// invalidate caches, even on the first job after a context switch.
+void check_compute_prefix(const std::vector<uint32_t> &words, bool shortened) {
+    unsigned vfd = 0, vpc = 0, sp_mode = 0, cs_inv = 0;
+    for (const auto &[reg, val] : reg_writes(words)) {
+        if (reg >= 0xa012 && reg <= 0xa08e && (reg - 0xa012) % 4 == 0) ++vfd;
+        if (reg == 0x9315) ++vpc; // A8XX_VPC_ATTR_BUF_GMEM_BASE
+        if (reg == 0xab00) ++sp_mode;
+        if (reg == 0xa9c0 && val == 1u) ++cs_inv;
+    }
+    CHECK(vfd == (shortened ? 0u : 32u) && vpc == (shortened ? 0u : 1u),
+          "compute prefix: short=%u, vertex sizes=%u, VPC=%u", shortened, vfd, vpc);
+    CHECK(sp_mode && cs_inv, "compute prefix lost SP mode or CS descriptor invalidation");
+    unsigned waits = 0, invalidates = 0;
+    for (const auto &op : decode_pkt7(words)) {
+        if (op.opcode == CP_EXEC_CS) break;
+        waits += op.opcode == CP_WAIT_FOR_IDLE;
+        invalidates += op.opcode == CP_EVENT_WRITE7 && op.event == CACHE_INVALIDATE7;
+    }
+    CHECK(waits >= 2 && invalidates, "compute prefix lost entry waits or UCHE invalidate");
+}
+
 // Apart from the samples and their tail ordering, even the wait and cache
 // packets between consecutive dispatches must stay byte-for-byte identical.
 void test_profile(const std::vector<uint8_t> &batch) {
     auto cfg = live_cfg(NM_ADRENO829_CHIP_ID);
     std::vector<uint32_t> plain;
     CHECK(emit(cfg.chip_id, true, batch, &plain) == NM_EMIT_OK, "plain A829 batch");
+    const char *shorten = std::getenv("NM_A829_CS_PREAMBLE");
+    check_compute_prefix(plain, shorten && *shorten == '1');
     constexpr uint64_t va = 0x123456780ULL;
     NmPm4SegmentedResult r{};
     auto profile = [&](uint64_t dst) {
@@ -2285,6 +2309,7 @@ void test_profile(const std::vector<uint8_t> &batch) {
         pm4_pkt7_hdr(CP_REG_TO_MEM, 3), counter, uint32_t(va + 8), uint32_t(va >> 32),
         pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0)};
     const auto first = std::search(words.begin(), words.end(), std::begin(start), std::end(start));
+    std::printf("A829 first timestamp after %zu dwords\n", size_t(first - words.begin()));
     CHECK(first != words.end() && first < std::find(words.begin(), words.end(), pm4_pkt7_hdr(CP_EXEC_CS, 4)),
           "AON before work");
     CHECK(words.size() == plain.size() + 11 && words.size() >= 8 &&
@@ -2516,6 +2541,20 @@ void test_gen8_bindless_invalidation() {
         cmds.push_back(cmds.back());
         rels.push_back(NmRelocEntry{2, 1, 0, kBl0Va, 1, 0});
         test_profile(build_batch(cmds, ress, rels, {}));
+        // A late blit disqualifies the *entire* IB, even after two dispatches.
+        NmCommandRecord fill{};
+        fill.opcode = NM_CMD_BLIT_FILL_BUFFER;
+        fill.resource_start = 1;
+        fill.resource_count = 1;
+        fill.inline_args[0] = kBl0Va;
+        fill.inline_args[1] = 64;
+        cmds.push_back(fill);
+        rels.push_back(NmRelocEntry{3, 1, 0, kBl0Va, 2, 0});
+        std::vector<uint32_t> mixed;
+        CHECK(emit(NM_ADRENO829_CHIP_ID, true, build_batch(cmds, ress, rels, {}), &mixed) == NM_EMIT_OK, "mixed CS/blit");
+        check_compute_prefix(mixed, false);
+        cmds.pop_back();
+        rels.pop_back();
         NmCommandRecord indirect{};
         indirect.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
         indirect.resource_start = 1;
@@ -2539,6 +2578,7 @@ void test_gen8_bindless_invalidation() {
         std::vector<uint32_t> ib1(res.words, res.words + res.word_count);
         nm_pm4_a8xx_release_borrowed();
 
+        check_compute_prefix(ib1, false); // A830 stays on the original path
         unsigned cs_inv_ones = 0u, zero_sp_upd = 0u;
         for (const auto &[reg, val] : reg_writes(ib1)) {
             if (reg == kRegSpCsBindlessInv && val == 1u) ++cs_inv_ones;
@@ -2556,6 +2596,10 @@ int main(int argc, char **argv) {
     static const char *const kModes[] = {"on",       "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on", "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
                                          "first-off", "first-2",     "vsc-on"};
+    if (argc == 2 && std::strcmp(argv[1], "cs-preamble") == 0) {
+        test_gen8_bindless_invalidation();
+        return g_fail ? 1 : 0;
+    }
     bool known = false;
     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
     if (argc < 2 || argc > 3 || !known) {

@@ -919,6 +919,37 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 
 } // namespace
 
+// No inference from the last submission: another process can own the ring
+// between two CBs from this device. Unknown commands take the full path.
+static bool compute_preamble_allowed(const NmCommandRecord *commands, uint32_t count) {
+    static const bool enabled = [] {
+        const char *v = std::getenv("NM_A829_CS_PREAMBLE");
+        return v && v[0] == '1';
+    }();
+    if (!enabled) return false;
+    bool dispatch = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        switch (commands[i].opcode) {
+        case NM_CMD_DISPATCH_COMPUTE:
+        case NM_CMD_DISPATCH_COMPUTE_INDIRECT:
+            dispatch = true;
+            break;
+        case NM_CMD_SET_GRAPHICS_CONSTANTS:
+        case NM_CMD_SET_SHADER_UBO:
+            if (commands[i].inline_args[0] != 5u) return false; // CS only
+            break;
+        case NM_CMD_NOP:
+        case NM_CMD_BIND_COMPUTE_PIPELINE:
+        case NM_CMD_SET_COMPUTE_BINDLESS:
+        case NM_CMD_BARRIER:
+            break;
+        default:
+            return false;
+        }
+    }
+    return dispatch;
+}
+
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
                                             int verify_checksum, SegmentedBatch &out) {
@@ -1020,7 +1051,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         }
     } relocs_by_cmd{reloc_base, reloc_offsets_ptr};
 
-    IbWriter writer(limits, std::move(out));
+    IbLimits writer_limits = limits;
+    writer_limits.compute_preamble = nm::kPm4Gen8 && limits.chip_id == NM_ADRENO829_CHIP_ID &&
+                                     compute_preamble_allowed(commands, hdr.command_count);
+    IbWriter writer(writer_limits, std::move(out));
     writer.reserve_words(std::min<size_t>(
         std::max<size_t>(4096u, static_cast<size_t>(hdr.command_count) * 24u), 65536u));
     for (uint32_t fi = 0; fi < hdr.fence_count; ++fi) {

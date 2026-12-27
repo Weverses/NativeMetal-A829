@@ -1613,10 +1613,13 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     if (st != NM_EMIT_OK) return st;
 
     const bool a750 = is_a750();
+    // No render or A2D commands in this batch. Keep all entry invalidates,
+    // waits and shared SP/TPL1 setup; never assume that hardware state survived.
+    const bool compute_only = limits_.compute_preamble && batch_.segments.size() == 1;
     if constexpr (nm::kPm4Gen8) {
         // NM0: Gen8 static state is Turnip's tu6_init_static_regs<A8XX>; the A7XX magic / chicken /
         // non-context registers below are KMD-owned on gen8 (Mesa freedreno_devices.py a8xx comment).
-        st = emit_a8xx_static_regs();
+        st = emit_a8xx_static_regs(compute_only);
         if (st != NM_EMIT_OK) return st;
     } else {  // A7XX static init (unchanged; not re-indented to keep the upstream diff small)
     // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
@@ -1812,8 +1815,12 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     // (Mesa 85fda3b36405 tu_cmd_buffer.cc:2501-2502).
     if constexpr (nm::kPm4Gen8) {
         // Gen8: tu_init_hw<A8XX> emit_rb_ccu_cntl(sysmem) + emit_vpc_attr_buf(sysmem) on BOTH threads.
-        st = emit_a8xx_ccu_vpc(false, true);
-        if (st != NM_EMIT_OK) return st;
+        // CS never uses the render backend's color/depth or vertex attribute
+        // carve-outs. A later graphics/blit IB1 sets them up unconditionally.
+        if (!compute_only) {
+            st = emit_a8xx_ccu_vpc(false, true);
+            if (st != NM_EMIT_OK) return st;
+        }
     } else if (a750) {
         const auto ccu_sys = RB_CCU_CACHE_CNTL(
             NM_PM4_CHIP,
@@ -1842,14 +1849,14 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     return NM_EMIT_OK;
 }
 
-NmEmitStatus IbWriter::emit_a8xx_static_regs() {
+NmEmitStatus IbWriter::emit_a8xx_static_regs(bool compute_only) {
     if constexpr (!nm::kPm4Gen8) {
         return NM_EMIT_OK;
     } else {
         NmEmitStatus st = NM_EMIT_OK;
         // (a) a8xx_base_raw_magic_regs (Mesa 85fda3b freedreno_devices.py: the A830 and A840 entries
         //     both use this list), written as raw PKT4 like tu6_init_static_regs' magic_raw loop.
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; !compute_only && i < 6; ++i) {
             st = emit_reg32(GRAS_BIN_FOVEAT_XY_FDM_OFFSET(NM_PM4_CHIP, i, .dword = 0u));
             if (st != NM_EMIT_OK) return st;
         }
@@ -1912,52 +1919,60 @@ NmEmitStatus IbWriter::emit_a8xx_static_regs() {
             // FS enabled (Turnip writes these with .fs_disable = false for draws and blits, CHIP >= A7XX).
             GRAS_SU_RENDER_CNTL(NM_PM4_CHIP, .dword = 0u),
             SP_RENDER_CNTL(NM_PM4_CHIP, .dword = 0u),
-            // (c) NativeMetal's own deterministic zero-init of draw-state context registers (as its
-            //     A7XX path does), limited to registers a6xx.xml keeps on A8XX.
-            GRAS_QUALITY_BUFFER_INFO(NM_PM4_CHIP, .dword = 0u),
-            GRAS_QUALITY_BUFFER_DIMENSION(NM_PM4_CHIP, .dword = 0u),
-            GRAS_QUALITY_BUFFER_PITCH(NM_PM4_CHIP, .dword = 0u),
-            GRAS_VRS_CONFIG(NM_PM4_CHIP, .dword = 0u),
-            A6XX_RB_VRS_CONFIG(.dword = 0u),
-            SP_VRS_CONFIG(NM_PM4_CHIP, .dword = 0u),
-            GRAS_SU_CONSERVATIVE_RAS_CNTL(NM_PM4_CHIP, .dword = 0u),
-            GRAS_SU_VS_SIV_CNTL(NM_PM4_CHIP, .dword = 0u),
-            GRAS_CL_VS_CLIP_CULL_DISTANCE(NM_PM4_CHIP, .dword = 0u),
-            VPC_SO_CNTL(NM_PM4_CHIP, .dword = 0u),
-            VPC_SO_MAPPING_WPTR(NM_PM4_CHIP, .dword = 0u),
-            VPC_RAST_STREAM_CNTL(NM_PM4_CHIP, .dword = 0u),
-            VPC_PC_CNTL(NM_PM4_CHIP, .dword = 0u),
-            VPC_STEREO_RENDERING_VIEWMASK(NM_PM4_CHIP, .dword = 0u),
-            PC_CNTL(NM_PM4_CHIP, .dword = 0u),
-            PC_DS_PARAM(NM_PM4_CHIP, .dword = 0u),
-            PC_PS_CNTL(NM_PM4_CHIP, .dword = 0u),
-            PC_DGEN_SO_CNTL(NM_PM4_CHIP, .dword = 0u),
-            PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(NM_PM4_CHIP, .dword = 0u),
-            SP_HS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u),
-            SP_DS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u),
-            SP_GS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u),
-            SP_VS_VGS_CNTL(NM_PM4_CHIP, .dword = 0u),
-            SP_PS_VGS_CNTL(NM_PM4_CHIP, .dword = 0u),
-            SP_PS_OUTPUT_CONST_CNTL(NM_PM4_CHIP, .dword = 0u),
-            SP_PS_OUTPUT_CONST_MASK(NM_PM4_CHIP, .dword = 0u),
-            A6XX_RB_PS_OUTPUT_CNTL(.dword = 0u),
-            A6XX_RB_DEPTH_BOUND_MIN(.dword = 0u),
-            A6XX_RB_DEPTH_BOUND_MAX(.dword = 0u),
-            GRAS_SU_POLY_OFFSET_SCALE(NM_PM4_CHIP, .dword = 0u),
-            GRAS_SU_POLY_OFFSET_OFFSET(NM_PM4_CHIP, .dword = 0u),
-            GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(NM_PM4_CHIP, .dword = 0u),
         };
         for (const auto &r : tu_static) {
             st = emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
-        const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<NM_PM4_CHIP>({.qword = 0u});
-        const uint32_t qbuf_zero[2] = {0u, 0u};
-        st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
-        if (st != NM_EMIT_OK) return st;
-        for (uint32_t i = 0; i < 32u; ++i) {
-            st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+        if (!compute_only) {
+            const struct fd_reg_pair draw_defaults[] = {
+                // (c) NativeMetal's own deterministic zero-init of draw-state context registers (as its
+                //     A7XX path does), limited to registers a6xx.xml keeps on A8XX.
+                GRAS_QUALITY_BUFFER_INFO(NM_PM4_CHIP, .dword = 0u),
+                GRAS_QUALITY_BUFFER_DIMENSION(NM_PM4_CHIP, .dword = 0u),
+                GRAS_QUALITY_BUFFER_PITCH(NM_PM4_CHIP, .dword = 0u),
+                GRAS_VRS_CONFIG(NM_PM4_CHIP, .dword = 0u),
+                A6XX_RB_VRS_CONFIG(.dword = 0u),
+                SP_VRS_CONFIG(NM_PM4_CHIP, .dword = 0u),
+                GRAS_SU_CONSERVATIVE_RAS_CNTL(NM_PM4_CHIP, .dword = 0u),
+                GRAS_SU_VS_SIV_CNTL(NM_PM4_CHIP, .dword = 0u),
+                GRAS_CL_VS_CLIP_CULL_DISTANCE(NM_PM4_CHIP, .dword = 0u),
+                VPC_SO_CNTL(NM_PM4_CHIP, .dword = 0u),
+                VPC_SO_MAPPING_WPTR(NM_PM4_CHIP, .dword = 0u),
+                VPC_RAST_STREAM_CNTL(NM_PM4_CHIP, .dword = 0u),
+                VPC_PC_CNTL(NM_PM4_CHIP, .dword = 0u),
+                VPC_STEREO_RENDERING_VIEWMASK(NM_PM4_CHIP, .dword = 0u),
+                PC_CNTL(NM_PM4_CHIP, .dword = 0u),
+                PC_DS_PARAM(NM_PM4_CHIP, .dword = 0u),
+                PC_PS_CNTL(NM_PM4_CHIP, .dword = 0u),
+                PC_DGEN_SO_CNTL(NM_PM4_CHIP, .dword = 0u),
+                PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(NM_PM4_CHIP, .dword = 0u),
+                SP_HS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u),
+                SP_DS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u),
+                SP_GS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u),
+                SP_VS_VGS_CNTL(NM_PM4_CHIP, .dword = 0u),
+                SP_PS_VGS_CNTL(NM_PM4_CHIP, .dword = 0u),
+                SP_PS_OUTPUT_CONST_CNTL(NM_PM4_CHIP, .dword = 0u),
+                SP_PS_OUTPUT_CONST_MASK(NM_PM4_CHIP, .dword = 0u),
+                A6XX_RB_PS_OUTPUT_CNTL(.dword = 0u),
+                A6XX_RB_DEPTH_BOUND_MIN(.dword = 0u),
+                A6XX_RB_DEPTH_BOUND_MAX(.dword = 0u),
+                GRAS_SU_POLY_OFFSET_SCALE(NM_PM4_CHIP, .dword = 0u),
+                GRAS_SU_POLY_OFFSET_OFFSET(NM_PM4_CHIP, .dword = 0u),
+                GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(NM_PM4_CHIP, .dword = 0u),
+            };
+            for (const auto &r : draw_defaults) {
+                st = emit_reg32(r);
+                if (st != NM_EMIT_OK) return st;
+            }
+            const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<NM_PM4_CHIP>({.qword = 0u});
+            const uint32_t qbuf_zero[2] = {0u, 0u};
+            st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
             if (st != NM_EMIT_OK) return st;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+                if (st != NM_EMIT_OK) return st;
+            }
         }
         // iceland NMF3 (NM_A840_BORDER): point TPL1 at the border-colour table (Turnip
         // tu_cmd_buffer.cc emits both BASE registers with the static state). Gen8 only, and
