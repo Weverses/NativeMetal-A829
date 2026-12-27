@@ -608,6 +608,18 @@ int main(int argc, char **argv) {
               nm_a830_pack_buffer_descriptor(0x1'0030'0004ULL, 1001, b) == NM_EMIT_OK && !std::memcmp(a, b, 64),
               "gen8 buffer");
         rd_tex.insert(rd_tex.end(), a, a + 16);
+        // A short final pixel must remain readable. A halfword-offset
+        // binding cannot assume that a rounded dword is inside the view.
+        for (unsigned offset : {0u, 2u}) {
+            const uint64_t va = 0x1'0030'0000ULL + offset;
+            for (uint32_t bytes = 1; bytes <= 9; ++bytes) {
+                const uint32_t units = offset ? (bytes + 1) / 2 : (bytes + 3) / 4 * 2;
+                CHECK(nm_chip_pack_buffer_descriptor(NM_ADRENO829_CHIP_ID, va, bytes, a) == NM_EMIT_OK &&
+                      a[0] == uint32_t(va) && a[2] == units, "SSBO tail +%u, %u bytes", offset, bytes);
+            }
+        }
+        CHECK(nm_chip_pack_buffer_descriptor(NM_ADRENO829_CHIP_ID, 0x1'0030'0001ULL, 1, a) ==
+              NM_EMIT_ERR_INVALID_ALIGNMENT, "SSBO odd VA");
     }
 
     // ---- 4. .rd for cffdump ----
