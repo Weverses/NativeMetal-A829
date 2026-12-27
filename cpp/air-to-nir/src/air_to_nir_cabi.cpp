@@ -635,8 +635,8 @@ const char *nm_air_compiler_revision(void) {
         if (env_one("NM_AIR_PACK_UCHAR4_STORE")) tag += "-packu4";
         if (env_off("NM_AIR_LOOPS")) tag += "-noloops";
         if (env_off("NM_AIR_CS_SALU")) tag += "-nosalu";
-        if (const char *e = std::getenv("NM_AIR_CS_SALU"); e && !std::strcmp(e, "auto")) tag += "-csauto";
-        if (const char *e = std::getenv("NM_AIR_FS_SALU"); e && !std::strcmp(e, "auto")) tag += "-fsauto";
+        if (const char *e = std::getenv("NM_AIR_CS_SALU"); e && !std::strcmp(e, "auto")) tag += "-csauto2";
+        if (const char *e = std::getenv("NM_AIR_FS_SALU"); e && !std::strcmp(e, "auto")) tag += "-fsauto2";
         else if (env_off("NM_AIR_LOOPS3")) tag += "-loops2";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
         if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";
