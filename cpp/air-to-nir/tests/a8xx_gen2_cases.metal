@@ -235,3 +235,9 @@ kernel void packed_color(device const rg11b10f<float3> *src [[buffer(0)]],
     dst[1] = unpack_snorm10a2_to_float(packed[0]);
     bits[0] = pack_half_to_snorm10a2(half4(dst[0]));
 }
+
+fragment float4 texture_lod(texture2d_array<float> a [[texture(0)]], depthcube<float> b [[texture(1)]],
+                            sampler s [[sampler(0)]], float4 pos [[position]]) {
+    return float4(a.calculate_clamped_lod(s, pos.xy), a.calculate_unclamped_lod(s, pos.xy),
+                  b.calculate_clamped_lod(s, pos.xyz), float(is_null_texture(b)));
+}

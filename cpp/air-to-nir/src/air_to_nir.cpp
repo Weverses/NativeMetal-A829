@@ -6950,7 +6950,9 @@ private:
         bool handled_sel = false;
         if (!dispatch_selected_arg(0u, handled_sel)) return false;
         if (handled_sel) return true;
-        const bool uses_sampler_arg = starts_with(name, "air.sample_texture_") ||
+        const bool lod_query = starts_with(name, "air.calculate_clamped_lod_") ||
+                               starts_with(name, "air.calculate_unclamped_lod_");
+        const bool uses_sampler_arg = lod_query || starts_with(name, "air.sample_texture_") ||
                                       starts_with(name, "air.sample_depth_") ||
                                       starts_with(name, "air.sample_compare_") ||
                                       starts_with(name, "air.gather_");
@@ -7360,8 +7362,7 @@ private:
         }
 
         // 4. Sample / Sample-Depth / Sample-Compare / Gather / Gather-Compare -> tex / txb / txl / txd / tg4
-        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
-            starts_with(name, "air.sample_compare_") || starts_with(name, "air.gather_")) {
+        if (uses_sampler_arg) {
             if (args.size() < 3 || !args[1].is_ptr) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
             }
@@ -7389,7 +7390,7 @@ private:
             nir_def *coord = args[ai++].ssa;
             if (coord->bit_size == 16) coord = nir_f2f32(&b_, coord);
             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
-            if (is_array && ai < args.size() && args[ai].ssa) {
+            if (!lod_query && is_array && ai < args.size() && args[ai].ssa) {
                 nir_def *arr = nir_u2f32(&b_, as_u32(args[ai++].ssa));
                 nir_def *lanes[4];
                 for (uint32_t i = 0; i < spatial_c; ++i) {
@@ -7404,7 +7405,9 @@ private:
                 if (cmp_val->bit_size == 16) cmp_val = nir_f2f32(&b_, cmp_val);
             }
 
-            nir_texop op = is_gather ? nir_texop_tg4 : nir_texop_tex;
+            // A LOD query takes a direction/coordinate, never a layer index.
+            const uint32_t coord_size = lod_query ? spatial_c : ccomps;
+            nir_texop op = lod_query ? nir_texop_lod : is_gather ? nir_texop_tg4 : nir_texop_tex;
             nir_def *lod_val = nullptr;
             nir_def *bias_val = nullptr;
             nir_def *ddx_val = nullptr;
@@ -7525,7 +7528,7 @@ private:
                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(stex_ptr)));
                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(smp_ptr)));
                 }
-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, coord_size)));
                 if (cmp_val) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_comparator, cmp_val));
                 if (offset_val) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_offset, offset_val));
                 if (emit_lod) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, emit_lod));
@@ -7542,7 +7545,7 @@ private:
                 tex->is_array = is_array;
                 tex->is_shadow = (cmp_val != nullptr);
                 tex->component = gather_comp;
-                tex->coord_components = static_cast<uint8_t>(ccomps);
+                tex->coord_components = static_cast<uint8_t>(coord_size);
                 tex->dest_type = dest_alu;
                 if (!opts_.bindless) {
                     tex->texture_index = stex_ptr.metal_index;
@@ -7552,6 +7555,7 @@ private:
                 const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
                 nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
                 nir_builder_instr_insert(&b_, &tex->instr);
+                if (lod_query) return nir_channel(&b_, &tex->def, starts_with(name, "air.calculate_unclamped_lod_") ? 1 : 0);
                 return (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
             };
 
@@ -7958,7 +7962,7 @@ private:
         }
 
         // Null texture helpers: air.get_null_texture_* / air.is_null_texture_*
-        if (starts_with(name, "air.get_null_texture_")) {
+        if (starts_with(name, "air.get_null_texture_") || starts_with(name, "air.get_null_depth_")) {
             out.is_ptr = true;
             out.ptr.kind = PtrKind::Texture;
             out.ptr.is_null_tex = true;
@@ -7966,7 +7970,7 @@ private:
             out.ptr.byte_offset = nir_imm_int(&b_, 0);
             return true;
         }
-        if (starts_with(name, "air.is_null_texture_")) {
+        if (starts_with(name, "air.is_null_texture_") || starts_with(name, "air.is_null_depth_")) {
             // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
             // PHIs (T0, T1, null) properly report true when null!
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
@@ -8018,6 +8022,7 @@ private:
         }
         if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") ||
+            starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_") ||
             starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_") ||
             starts_with(name, "air.write_texture_") ||
             starts_with(name, "air.atomic_fetch_") ||
