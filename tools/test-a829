@@ -22,8 +22,8 @@ mkdir -p "${1:-build/test-a829}"; W=$(cd "${1:-build/test-a829}" && pwd)
 MESA="$W/mesa"; MB="$W/mesa-checked"
 export ASAN_OPTIONS=detect_leaks=0
 
-if [ -s "$MB/${MESA_TARGETS[0]}" ] && ! git -C "$MESA" apply --reverse --check "$PWD/patches/0007-ir3-profile.patch" 2>/dev/null; then
-    echo "The cached Mesa predates IR3 profile support. Run tools/test-a829 with a fresh work directory." >&2
+if [ -s "$MB/${MESA_TARGETS[0]}" ] && ! git -C "$MESA" apply --reverse --check "$PWD/patches/0007-ir3-profile.patch" "$PWD/patches/0008-ir3-sched-false-dependencies.patch" 2>/dev/null; then
+    echo "The cached Mesa lacks the current IR3 profiling or scheduler patches. Run tools/test-a829 with a fresh work directory." >&2
     exit 1
 fi
 if [ ! -s "$MB/${MESA_TARGETS[0]}" ]; then

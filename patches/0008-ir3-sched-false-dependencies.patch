@@ -12,7 +12,11 @@ Generated-by: LLM
 ---
 --- a/src/freedreno/ir3/ir3_sched.c	2026-12-27 17:37:48
 +++ b/src/freedreno/ir3/ir3_sched.c	2026-12-27 17:37:48
-@@ -71,6 +71,35 @@
+@@ -9,2 +9,3 @@
+ #include "util/dag.h"
++#include "c11/threads.h"
+ #include "util/u_math.h"
+@@ -71,6 +72,31 @@
   * these into src modifiers..
   */
  
@@ -23,15 +27,12 @@ Generated-by: LLM
 + *         estimated latency, as long as the block added fewer than live scalars
 + */
 +static struct {
-+   bool ready;
 +   int dep, max, hold, live;
 +} tune = {.dep = 1, .max = 8};
 +
 +static void
 +read_tune(void)
 +{
-+   if (tune.ready)
-+      return;
 +   const char *e = getenv("NM_IR3_TUNE");
 +   const char *v;
 +   if (e && (v = strstr(e, "dep=")))
@@ -42,13 +43,12 @@ Generated-by: LLM
 +      tune.hold = atoi(v + 5);
 +   if (e && (v = strstr(e, "live=")))
 +      tune.live = atoi(v + 5);
-+   tune.ready = true;
 +}
 +
  struct ir3_sched_ctx {
     struct ir3 *ir;
     struct ir3_compiler *compiler;
-@@ -97,6 +126,8 @@
+@@ -97,6 +123,8 @@
  
     unsigned ip;
  
@@ -57,7 +57,7 @@ Generated-by: LLM
     int sy_delay;
     int ss_delay;
  
-@@ -169,6 +200,8 @@
+@@ -169,6 +197,8 @@
                                 struct ir3_instruction *instr,
                                 struct ir3_instruction *src, int i);
  
@@ -66,7 +66,7 @@ Generated-by: LLM
  static bool
  is_scheduled(struct ir3_instruction *instr)
  {
-@@ -183,7 +216,14 @@
+@@ -183,7 +213,14 @@
                                    struct ir3_sched_ctx *),
                       struct ir3_sched_ctx *ctx)
  {
@@ -82,7 +82,7 @@ Generated-by: LLM
        /* meta:split/collect aren't real instructions, the thing that
         * we actually care about is *their* srcs
         */
-@@ -399,6 +439,8 @@
+@@ -399,6 +436,8 @@
  
     di(instr, "schedule");
  
@@ -91,7 +91,7 @@ Generated-by: LLM
     list_addtail(&instr->node, &instr->block->instr_list);
     ctx->scheduled = instr;
  
-@@ -722,7 +764,8 @@
+@@ -722,7 +761,8 @@
      * limit this rule to cases where there are remaining texture
      * fetches
      */
@@ -101,7 +101,7 @@ Generated-by: LLM
        if (sched_check_src_cond(instr, is_outstanding_sy, ctx))
           return true;
     }
-@@ -733,7 +776,7 @@
+@@ -733,7 +773,7 @@
      * and prevents unacceptably large increases in register pressure from too
      * many outstanding texture instructions.
      */
@@ -110,7 +110,7 @@ Generated-by: LLM
        return true;
  
     if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
-@@ -1249,6 +1292,7 @@
+@@ -1249,6 +1289,7 @@
  sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
  {
     ctx->block = block;
@@ -118,11 +118,12 @@ Generated-by: LLM
  
     /* addr writes are per-block: */
     ctx->addr0 = NULL;
-@@ -1357,6 +1401,7 @@
+@@ -1357,6 +1398,8 @@
  
     ctx->ir = ir;
     ctx->compiler = ir->compiler;
-+   read_tune();
++   static once_flag tune_once = ONCE_FLAG_INIT;
++   call_once(&tune_once, read_tune);
  
     foreach_block (block, &ir->block_list) {
        foreach_instr (instr, &block->instr_list) {
