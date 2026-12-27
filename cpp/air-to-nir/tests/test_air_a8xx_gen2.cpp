@@ -14,12 +14,15 @@
 
 #include "air_to_nir/mip_write.hpp"
 
+#include <barrier>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 // objc/NativeAdrenoMetalV2 fills these slots (pm4_a740/descriptors_a740.h, NM_A740_SLOT_*). A shader that reads any other one
@@ -112,7 +115,19 @@ int main(int argc, char **argv) {
             req.func_constant_count = static_cast<uint32_t>(fcs.size());
             NmAirCompiledShader s[3]{};
             NmAirStatus st[3];
-            for (int c = 0; c < 3; ++c) st[c] = nm_air_compile(comp[c], &req, &s[c]);
+            auto compile = [&](int c) { st[c] = nm_air_compile(comp[c], &req, &s[c]); };
+            if (own && total == 1) {
+                // Race first-use scheduler initialization on independent compiler
+                // instances. Run with ThreadSanitizer to catch unsynchronized writes.
+                std::barrier start(3);
+                auto concurrent = [&](int c) { start.arrive_and_wait(); compile(c); };
+                std::thread a(concurrent, 0), b(concurrent, 1);
+                concurrent(2);
+                a.join();
+                b.join();
+            } else {
+                for (int c = 0; c < 3; ++c) compile(c);
+            }
             auto fail = [&](const char *why) {
                 if (++failures <= 20) std::fprintf(stderr, "FAIL %s %s: %s (rc %d / %d / %d)\n", argv[ai], d.name, why, st[0], st[1], st[2]);
             };
@@ -146,13 +161,19 @@ int main(int argc, char **argv) {
                         fail("profile did not count memory instructions");
                     nm_air_shader_free(&exact);
                 }
-                if (own && !std::strncmp(d.name, "alias_", 6)) {
+                // With both static proofs disabled, walk must use the range
+                // guard even when the legacy force-ISAM experiment is set.
+                const char *attr = std::getenv("NM_AIR_NO_ALIAS");
+                const char *cfg = std::getenv("NM_AIR_NO_DIR_RO");
+                const bool checkedWalk = !std::strcmp(d.name, "walk") && attr && attr[0] == '0' &&
+                                         cfg && cfg[0] && cfg[0] != '0';
+                if (own && (checkedWalk || !std::strncmp(d.name, "alias_", 6))) {
                     const auto &guard = a.reflection.cs_alias;
                     const bool fixed = !std::strcmp(d.name, "alias_fixed");
                     const bool unknown = !std::strcmp(d.name, "alias_unknown");
                     const bool atomic = !std::strcmp(d.name, "alias_atomic");
-                    const uint32_t reads = unknown ? 0 : (fixed || atomic ? 1 : 3);
-                    const uint32_t writes = unknown ? 0 : (fixed ? 2 : atomic ? 4 : 16);
+                    const uint32_t reads = unknown ? 0 : (fixed || atomic || checkedWalk ? 1 : 3);
+                    const uint32_t writes = unknown ? 0 : (fixed || checkedWalk ? 2 : atomic ? 4 : 16);
                     if (guard.mode != NM_AIR_FLAG_ALIAS_VARIANT || guard.reads != reads || guard.writes != writes ||
                         guard.extent[0] != (fixed ? 8u : 0u) || guard.extent[1] != (fixed ? 4u : 0u))
                         fail("wrong guarded buffer masks or bounds");

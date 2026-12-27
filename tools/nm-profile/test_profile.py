@@ -108,6 +108,23 @@ class Report(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "truncated frame"):
                 r.read_profile(path)
 
+    def test_exact_split_in_submission_order(self):
+        # Sampler links each new batch at the head and drains newest first.
+        data = bytearray(r.HEADER.pack(b"NMPROF2", 19_200_000, 0, 0))
+        pipeline = r.PIPELINE.pack(1, *range(16)) + b"copy"
+        data += r.FRAME.pack(2, len(pipeline)) + pipeline
+        for submit, start in [(20, 400), (10, 100)]:
+            row = r.RECORD.pack(1, 5, submit, start, start + 99, 40_000, 2, 0, 0, 0, r.SAMPLED, 2)
+            for offset in (1, 50):
+                row += r.DISPATCH.pack(1, start + offset, start + offset + 10, 64, 1, 1, 64, 1, 1, 0, 0)
+            data += r.FRAME.pack(1, len(row)) + row
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "trace"
+            path.write_bytes(data)
+            capture = r.read_profile(path)
+            self.assertEqual([b.submit for b in capture.rows], [10, 20])
+            self.assertEqual([s.start for s in capture.dispatches[1]], [101, 150, 401, 450])
+
     def test_reject_lost_or_partial_capture(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "trace"

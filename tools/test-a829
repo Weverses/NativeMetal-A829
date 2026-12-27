@@ -22,8 +22,8 @@ mkdir -p "${1:-build/test-a829}"; W=$(cd "${1:-build/test-a829}" && pwd)
 MESA="$W/mesa"; MB="$W/mesa-checked"
 export ASAN_OPTIONS=detect_leaks=0
 
-if [ -s "$MB/${MESA_TARGETS[0]}" ] && ! git -C "$MESA" apply --reverse --check "$PWD/patches/0007-ir3-profile.patch" 2>/dev/null; then
-    echo "The cached Mesa predates IR3 profile support. Run tools/test-a829 with a fresh work directory." >&2
+if [ -s "$MB/${MESA_TARGETS[0]}" ] && ! git -C "$MESA" apply --reverse --check "$PWD/patches/0007-ir3-profile.patch" "$PWD/patches/0008-ir3-sched-false-dependencies.patch" 2>/dev/null; then
+    echo "The cached Mesa lacks the current IR3 profiling or scheduler patches. Run tools/test-a829 with a fresh work directory." >&2
     exit 1
 fi
 if [ ! -s "$MB/${MESA_TARGETS[0]}" ]; then
@@ -110,7 +110,19 @@ shaders() {
     xcrun clang++ -isysroot "$sdk" -fobjc-arc -std=c++20 -O1 cpp/air-to-nir/tests/source_to_metallib.mm \
         -framework Metal -framework Foundation -o "$o/source_to_metallib"
     "$o/source_to_metallib" cpp/air-to-nir/tests/a8xx_gen2_cases.metal "$o/cases.metallib"
-    "$o/backend" "$o/cache"
+    # Each invocation requires a cold miss followed by a hit. Share the
+    # directory across processes to catch missing code/reflection key fields.
+    (
+        unset NM_AIR_FORCE_SAFE_DELAY NM_AIR_ENABLE_PREDICATION
+        unset NM_AIR_NARROW_RW_BINDINGS NM_AIR_PREAMBLE_GLOBAL_OPT NM_AIR_RO_SSBO_ISAM
+        "$o/backend" "$o/cache"
+        NM_AIR_NARROW_RW_BINDINGS=0 "$o/backend" "$o/cache"
+        NM_AIR_PREAMBLE_GLOBAL_OPT=0 "$o/backend" "$o/cache"
+        NM_AIR_RO_SSBO_ISAM=1 "$o/backend" "$o/cache"
+        NM_AIR_FORCE_SAFE_DELAY=1 "$o/backend" "$o/cache"
+        NM_AIR_ENABLE_PREDICATION=1 "$o/backend" "$o/cache"
+    )
+    NM_AIR_NO_ALIAS=0 NM_AIR_NO_DIR_RO=1 NM_AIR_RO_SSBO_ISAM=1 "$o/gen2" --own "$o/cases.metallib"
     # A process for each library: one that stops the compiler does not hide the others.
     pids=(); "$o/gen2" --own "$o/cases.metallib" > "$o/0.txt" 2>&1 & pids+=($!)
     for f in "${found[@]}"; do "$o/gen2" "$f" > "$o/${#pids[@]}.txt" 2>&1 & pids+=($!); done

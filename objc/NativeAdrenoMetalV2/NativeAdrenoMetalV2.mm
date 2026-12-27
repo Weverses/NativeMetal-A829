@@ -11431,7 +11431,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 @public
     id<MTLResource> _resource;
     MTLResourceUsage _usage;
-    BOOL _writeConsumed;
+    BOOL _consumed;
 }
 @end
 @implementation NMV2DeclaredResourceEntry
@@ -11472,6 +11472,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+    BOOL _heapDeclarationsConsumed;
     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
     __unsafe_unretained NMV2Buffer *_boundBuffers[kNMV2MaxComputeBufferSlots];
@@ -28559,15 +28560,10 @@ static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePi
         if (!record(t->_res) || !record(t->_plane1Res)) return NO;
         nm_v2_pin_ycbcr_backings_for_use_resource(_cmdBuf, t, write, @"compute useResource YCbCr backing failed");
     }
-    entry->_writeConsumed = NO;
+    entry->_consumed = NO;
     return YES;
 }
-- (void)_replayDeclaredResourcesToCurrentBatch {
-    _tier2HeapsBound = NO;
-    if (!_cmdBuf || !_cmdBuf->_batch) return;
-    for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
-        if (![self _recordComputeDeclaration:entry]) return;
-    }
+- (BOOL)_recordDeclaredHeaps {
     for (NMV2Heap *h in _declaredHeaps) {
         if (h && h->_res.token_id != 0) {
             // Metal spec: useHeap: grants read-only residency; writable heap resources require useResource:usage:Write.
@@ -28578,9 +28574,20 @@ static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePi
                 NMV2_LOCK(_cmdBuf) {
                     if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute replay useHeap failed");
                 }
+                return NO;
             }
         }
     }
+    return YES;
+}
+- (void)_replayDeclaredResourcesToCurrentBatch {
+    _tier2HeapsBound = NO;
+    if (!_cmdBuf || !_cmdBuf->_batch) return;
+    for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
+        if (![self _recordComputeDeclaration:entry]) return;
+    }
+    [self _recordDeclaredHeaps];
+    _heapDeclarationsConsumed = NO;
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
@@ -28864,13 +28871,16 @@ static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePi
             }
         }
     }
-    // useResource: persists across dispatches, but the planner consumes a
-    // declaration once. Re-record subsequent indirect writes so that it sees
-    // the dependency even when no direct texture or descriptor has changed.
+    // Declarations last the entire encoder; a planner access lasts one
+    // dispatch. A direct binding may have written an indirect input since
+    // useResource: or useHeap:, even if the argument table didn't change.
+    if (_declaredHeaps) {
+        if (_heapDeclarationsConsumed && ![self _recordDeclaredHeaps]) return;
+        _heapDeclarationsConsumed = YES;
+    }
     for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
-        if (!(entry->_usage & MTLResourceUsageWrite)) continue;
-        if (entry->_writeConsumed && ![self _recordComputeDeclaration:entry]) return;
-        entry->_writeConsumed = YES;
+        if (entry->_consumed && ![self _recordComputeDeclaration:entry]) return;
+        entry->_consumed = YES;
     }
     const BOOL pipelineJustChanged = _computePipelineDirty;
     if (![self _flushComputePipeline]) return;
