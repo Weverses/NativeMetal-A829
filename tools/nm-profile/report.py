@@ -93,6 +93,7 @@ def read_profile(path):
     rows = []
     pipelines = {}
     steps = defaultdict(list)
+    split_steps = defaultdict(list)
     dropped = 0
     with path.open("rb") as f:
         raw = f.read(HEADER.size)
@@ -118,7 +119,13 @@ def read_profile(path):
                     or (b.submit and not b.commit <= b.submit <= b.complete)):
                 raise ValueError(f"invalid CPU times or status for CB {b.cb}")
             if exact and (b.dispatches or len(data) > RECORD.size):
-                steps[b.cb].extend(decode_steps(b, memoryview(data)[RECORD.size:], pipelines))
+                decoded = decode_steps(b, memoryview(data)[RECORD.size:], pipelines)
+                if b.parts > 1:
+                    # The writer retires split batches newest first. Keep untimed
+                    # dispatches in their own batch, even when their ticks are zero.
+                    split_steps[b.cb].append((b.submit, b.start, list(decoded)))
+                else:
+                    steps[b.cb].extend(decoded)
             if b.status == SAMPLED:
                 if not b.submit or not b.start or b.start > b.end:
                     raise ValueError(f"invalid GPU samples for CB {b.cb}: {b.start}..{b.end}")
@@ -133,6 +140,9 @@ def read_profile(path):
         parts = list(group)
         if any(b.parts != len(parts) or b.complete != parts[0].complete for b in parts):
             raise ValueError(f"incomplete split CB {cb}")
+    for cb, segments in split_steps.items():
+        for _, _, part in sorted(segments, key=lambda s: s[:2]):
+            steps[cb].extend(part)
     return Capture(rows, unix_ns - uptime, exact, pipelines, steps)
 
 
