@@ -2024,6 +2024,30 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
     return NM_EMIT_OK;
 }
 
+// Dispatch settings under test, one environment variable each, so that one binary compares them:
+//   NM_CS_WGE128=0     the workgroup engine gets the shader's wave size, as before
+//   NM_CS_WI_TILED=1   work items of a group are handed out in 2D tiles instead of rows
+//   NM_CS_WG_HEIGHT=N  workgroups walk in tiles 4 wide and N high, z first (Mesa: 3, 5, 9 or 17 by the group's height)
+struct CsDispatchKnobs {
+    bool wge128 = false;
+    bool wi_tiled = false;
+    uint32_t wg_height = 0u;
+};
+static const CsDispatchKnobs &cs_dispatch_knobs() {
+    static const CsDispatchKnobs knobs = []() {
+        CsDispatchKnobs k;
+        if constexpr (nm::kPm4Gen8) {
+            const char *a = std::getenv("NM_CS_WGE128"), *b = std::getenv("NM_CS_WI_TILED"), *c = std::getenv("NM_CS_WG_HEIGHT");
+            k.wge128 = !a || a[0] != '0';
+            k.wi_tiled = b && b[0] == '1';
+            const unsigned long h = c ? std::strtoul(c, nullptr, 10) : 0ul;
+            k.wg_height = h >= 1ul && h <= 17ul ? static_cast<uint32_t>(h) : 0u;
+        }
+        return k;
+    }();
+    return knobs;
+}
+
 NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState &state) {
     // Complete A740 compute pipeline state via Mesa A7XX/A6XX generated pack builders,
     // cross-checked against golden silicon capture 07_api_boundary__pid2909__sub11.txt.
@@ -2046,6 +2070,10 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         }
     }
     const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+    // Chips without waves of 128 (every a8xx) still take THREAD128 in the workgroup engine's two registers; the shader's own
+    // wave size stays in SP_CS_CNTL_0. Mesa: tu_shader.cc tu6_emit_cs_config, tu_cmd_buffer.cc tu_cs_wge_cntl, fd6_compute.cc.
+    const CsDispatchKnobs &knobs = cs_dispatch_knobs();
+    const enum a6xx_threadsize ts_wge = knobs.wge128 ? THREAD128 : ts;
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
     if (state.constlen_vec4s > 256) {
         ram_mode = CONSTLEN_512;
@@ -2117,10 +2145,10 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     const auto cs_wge = SP_CS_WGE_CNTL(
         NM_PM4_CHIP,
         .linearlocalidregid = state.linear_local_id_regid,
-        .threadsize = ts,
-        .workgrouprastorderzfirsten = state.wg_rast_z_first,
+        .threadsize = ts_wge,
+        .workgrouprastorderzfirsten = state.wg_rast_z_first || knobs.wg_height != 0u,
         .wgtilewidth = state.wg_tile_width > 0 ? state.wg_tile_width : 4u,
-        .wgtileheight = state.wg_tile_height > 0 ? state.wg_tile_height : 4u,
+        .wgtileheight = knobs.wg_height != 0u ? knobs.wg_height : (state.wg_tile_height > 0 ? state.wg_tile_height : 4u),
     );
     // #237.5 (Mesa tu_shader.cc:2227-2230): SP_CS_WIE_CNTL_0 targets shared GPRs (r48..r55 = 0xC0..0xDF)
     // or disabled sentinel r63.x (0xFC) — NEVER c[] driver-param offsets (e.g. 0x00/0x08), which would
@@ -2142,8 +2170,8 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     const auto cs_wie_1 = SP_CS_WIE_CNTL_1(
         NM_PM4_CHIP,
         .linearlocalidregid = state.linear_local_id_regid,
-        .threadsize = ts,
-        .workitemrastorder = state.workitem_rast_tiled
+        .threadsize = ts_wge,
+        .workitemrastorder = (state.workitem_rast_tiled || knobs.wi_tiled)
             ? WORKITEMRASTORDER_TILED
             : WORKITEMRASTORDER_LINEAR,
     );
