@@ -241,3 +241,11 @@ fragment float4 texture_lod(texture2d_array<float> a [[texture(0)]], depthcube<f
     return float4(a.calculate_clamped_lod(s, pos.xy), a.calculate_unclamped_lod(s, pos.xy),
                   b.calculate_clamped_lod(s, pos.xyz), float(is_null_texture(b)));
 }
+
+kernel void exponent_parts(device const float4 *x [[buffer(0)]], device const half2 *y [[buffer(1)]],
+                           device float4 *f [[buffer(2)]], device int4 *e [[buffer(3)]],
+                           device half2 *h [[buffer(4)]], device int2 *i [[buffer(5)]]) {
+    int4 fe; int2 he;
+    f[0] = frexp(x[0], fe); e[0] = fe; e[1] = ilogb(x[1]); f[1] = nextafter(x[0], x[1]);
+    h[0] = frexp(y[0], he); i[0] = he; i[1] = ilogb(y[1]); h[1] = nextafter(y[0], y[1]);
+}

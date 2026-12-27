@@ -8534,6 +8534,61 @@ private:
             out.ssa = sv;
             return true;
         }
+        if ((starts_with(op, "air.frexp.") || starts_with(op, "air.ilogb.")) && a0()) {
+            // Work on the encoding: floating point normalization can flush
+            // subnormals before we have a chance to extract their exponent.
+            const bool half = contains(op, "f16");
+            const int frac = half ? 10 : 23, bias = half ? 15 : 127;
+            const int sign = half ? 0x8000 : INT32_MIN, inf = half ? 0x7c00 : 0x7f800000;
+            nir_def *x = half && a0()->bit_size == 32 ? nir_f2f16(&b_, a0()) : a0();
+            nir_def *raw = nir_u2u32(&b_, x);
+            nir_def *mag = nir_iand_imm(&b_, raw, ~sign);
+            nir_def *biased = nir_ushr_imm(&b_, mag, frac);
+            nir_def *sub = nir_ieq_imm(&b_, biased, 0);
+            nir_def *shift = nir_isub(&b_, nir_imm_int(&b_, frac), nir_ufind_msb(&b_, mag));
+            nir_def *exp = nir_bcsel(&b_, sub, nir_isub(&b_, nir_imm_int(&b_, 1 - bias), shift),
+                                     nir_iadd_imm(&b_, biased, -bias));
+            nir_def *zero = nir_ieq_imm(&b_, mag, 0);
+            nir_def *special = nir_uge_imm(&b_, mag, inf);
+            if (starts_with(op, "air.ilogb.")) {
+                exp = nir_bcsel(&b_, special, nir_imm_int(&b_, INT32_MAX), exp);
+                out.ssa = nir_bcsel(&b_, zero, nir_imm_int(&b_, INT32_MIN), exp);
+                return true;
+            }
+            if (args.size() < 2 || !args[1].is_ptr)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing exponent pointer");
+            const PointerRef &ptr = args[1].ptr;
+            AirVal e;
+            e.type_id = ptr.pointee_tid ? ptr.pointee_tid : ptr.local_elem_tid;
+            nir_def *unchanged = nir_ior(&b_, zero, special);
+            e.ssa = nir_bcsel(&b_, unchanged, nir_imm_int(&b_, 0), nir_iadd_imm(&b_, exp, 1));
+            if (!lower_store(ptr, e, 4)) return false;
+            nir_def *mant = nir_bcsel(&b_, sub, nir_ishl(&b_, mag, shift), mag);
+            mant = nir_ior_imm(&b_, nir_iand_imm(&b_, mant, (1 << frac) - 1), (bias - 1) << frac);
+            mant = nir_ior(&b_, mant, nir_iand_imm(&b_, raw, sign));
+            nir_def *sig = nir_u2uN(&b_, nir_bcsel(&b_, unchanged, raw, mant), x->bit_size);
+            out.ssa = half && a0()->bit_size == 32 ? nir_f2f32(&b_, sig) : sig;
+            return true;
+        }
+        if (starts_with(op, "air.nextafter.") && a0() && a1()) {
+            // Compare magnitudes as integers, including subnormals. Equal
+            // zeros must return the sign of y, not the sign of x.
+            const bool half = contains(op, "f16"), wide = half && a0()->bit_size == 32;
+            const int sign = half ? 0x8000 : INT32_MIN, inf = half ? 0x7c00 : 0x7f800000;
+            nir_def *x = nir_u2u32(&b_, wide ? nir_f2f16(&b_, a0()) : a0());
+            nir_def *y = nir_u2u32(&b_, wide ? nir_f2f16(&b_, a1()) : a1());
+            nir_def *ax = nir_iand_imm(&b_, x, ~sign), *ay = nir_iand_imm(&b_, y, ~sign);
+            nir_def *same_sign = nir_ieq_imm(&b_, nir_iand_imm(&b_, nir_ixor(&b_, x, y), sign), 0);
+            nir_def *grow = nir_iand(&b_, same_sign, nir_ult(&b_, ax, ay));
+            nir_def *v = nir_bcsel(&b_, grow, nir_iadd_imm(&b_, x, 1), nir_iadd_imm(&b_, x, -1));
+            nir_def *tiny = nir_ior_imm(&b_, nir_iand_imm(&b_, y, sign), 1);
+            v = nir_bcsel(&b_, nir_ieq_imm(&b_, ax, 0), nir_bcsel(&b_, nir_ieq_imm(&b_, ay, 0), y, tiny), v);
+            v = nir_bcsel(&b_, nir_ior(&b_, nir_ieq(&b_, x, y), nir_ult(&b_, nir_imm_int(&b_, inf), ay)), y, v);
+            v = nir_bcsel(&b_, nir_ult(&b_, nir_imm_int(&b_, inf), ax), x, v);
+            if (half) v = nir_u2u16(&b_, v);
+            out.ssa = wide ? nir_f2f32(&b_, v) : v;
+            return true;
+        }
         if (starts_with(op, "air.modf.") && a0()) {
             nir_def *x = a0();
             const uint32_t bs = x->bit_size;
