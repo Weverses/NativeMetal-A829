@@ -335,3 +335,39 @@ kernel void grouped_used(device atomic_uint *bins [[buffer(0)]], device uint *y 
     for (uint i = 0; i < n; ++i) s += atomic_fetch_add_explicit(bins+g, 1u, memory_order_relaxed);
     y[g] = s;
 }
+
+kernel void shuffle_fill(device const float3 *a [[buffer(0)]], device float3 *d [[buffer(1)]],
+                         uint i [[thread_index_in_threadgroup]], uint size [[dispatch_threads_per_threadgroup]]) {
+    d[i] = simd_shuffle_and_fill_up(a[i], a[i + size], 2, 8)
+         + simd_shuffle_and_fill_down(a[i], a[i + size], 1)
+         + quad_shuffle_and_fill_up(a[i], a[i + size], 1, 2) + quad_shuffle_rotate_down(a[i], 1);
+}
+kernel void quad_votes_scan(device const uint *a [[buffer(0)]], device uint *d [[buffer(1)]],
+                            uint i [[thread_index_in_threadgroup]]) {
+    if (a[i]) {
+        uint x = quad_prefix_exclusive_sum(a[i]) + quad_prefix_inclusive_product(a[i]);
+        if (quad_ballot(a[i] > 1).any() && quad_all(a[i] != 9)) d[i] = x + quad_broadcast_first(a[i]);
+    }
+}
+
+kernel void packed_color(device const rg11b10f<float3> *src [[buffer(0)]],
+                         device const uint *packed [[buffer(1)]], device float4 *dst [[buffer(2)]],
+                         device uint *bits [[buffer(3)]]) {
+    dst[0] = float4(float3(src[0]), 1.0f);
+    dst[1] = unpack_snorm10a2_to_float(packed[0]);
+    bits[0] = pack_half_to_snorm10a2(half4(dst[0]));
+}
+
+fragment float4 texture_lod(texture2d_array<float> a [[texture(0)]], depthcube<float> b [[texture(1)]],
+                            sampler s [[sampler(0)]], float4 pos [[position]]) {
+    return float4(a.calculate_clamped_lod(s, pos.xy), a.calculate_unclamped_lod(s, pos.xy),
+                  b.calculate_clamped_lod(s, pos.xyz), float(is_null_texture(b)));
+}
+
+kernel void exponent_parts(device const float4 *x [[buffer(0)]], device const half2 *y [[buffer(1)]],
+                           device float4 *f [[buffer(2)]], device int4 *e [[buffer(3)]],
+                           device half2 *h [[buffer(4)]], device int2 *i [[buffer(5)]]) {
+    int4 fe; int2 he;
+    f[0] = frexp(x[0], fe); e[0] = fe; e[1] = ilogb(x[1]); f[1] = nextafter(x[0], x[1]);
+    h[0] = frexp(y[0], he); i[0] = he; i[1] = ilogb(y[1]); h[1] = nextafter(y[0], y[1]);
+}

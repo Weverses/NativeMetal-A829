@@ -236,7 +236,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ThreadPosInThreadgroup;
         } else if (key == "air.threadgroup_position_in_grid") {
             arg.kind = AirArgKind::ThreadgroupPosInGrid;
-        } else if (key == "air.threads_per_threadgroup") {
+        } else if (key == "air.threads_per_threadgroup" || key == "air.dispatch_threads_per_threadgroup") {
             arg.kind = AirArgKind::ThreadsPerThreadgroup;
         } else if (key == "air.threadgroups_per_grid") {
             arg.kind = AirArgKind::ThreadgroupsPerGrid;
