@@ -640,6 +640,8 @@ const char *nm_air_compiler_revision(void) {
         if (const char *e = std::getenv("NM_AIR_CS_SALU"); !e || !*e || !std::strcmp(e, "auto")) tag += "-csauto2";
         if (const char *e = std::getenv("NM_AIR_FS_SALU"); e && !std::strcmp(e, "auto")) tag += "-fsauto2";
         if (!env_off("NM_AIR_SMALL")) tag += "-small";
+        if (!env_off("NM_AIR_SAMPLES")) tag += "-samples";
+        if (!env_off("NM_AIR_SHUFFLE_GROUP")) tag += "-shflgrp";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
         if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
@@ -2769,22 +2771,65 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
 #endif
-    nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
-        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
-    if (res.status != NM_AIR_OK && !lopts.flat_cfg && res.error_detail.rfind(nm::air::kIr3BudgetExceeded, 0) == 0) {
-        // Structured control flow makes some shaders (MPSRNNLSTMRecursion*) larger than the flat form it replaced.
-        lopts.flat_cfg = true;
-        nm::air::LoweringResult flat = nm::air::compile_air_entry_to_ir3(
-            ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
-        if (flat.status == NM_AIR_OK) res = std::move(flat);
-    }
-    if (res.meta.arrays_in_registers && (res.status != NM_AIR_OK || res.reflection.pvtmem_size_bytes)) {
-        // An array occupies its registers from the first to the last access. Where that makes the shader spill, take the trees.
-        lopts.array_trees = true;
-        nm::air::LoweringResult trees = nm::air::compile_air_entry_to_ir3(
-            ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
-        if (trees.status == NM_AIR_OK && (res.status != NM_AIR_OK ||
-            trees.reflection.pvtmem_size_bytes < res.reflection.pvtmem_size_bytes)) res = std::move(trees);
+    // Retry the complete pipeline, including flat CFG and local-array
+    // selection. A failed speculative attempt must not leak its profile or
+    // descriptor guard into the selected shader.
+    auto compile = [&](nm::air::LoweringOptions &options) {
+        nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
+            ir3_handle, compiler->chip_id, mod, *entry, options, ir3_safe_handle);
+        if (res.status != NM_AIR_OK && !options.flat_cfg && res.error_detail.rfind(nm::air::kIr3BudgetExceeded, 0) == 0) {
+            // Structured control flow makes some shaders (MPSRNNLSTMRecursion*) larger than the flat form it replaced.
+            options.flat_cfg = true;
+            nm::air::LoweringResult flat = nm::air::compile_air_entry_to_ir3(
+                ir3_handle, compiler->chip_id, mod, *entry, options, ir3_safe_handle);
+            if (flat.status == NM_AIR_OK) res = std::move(flat);
+        }
+        if (res.meta.arrays_in_registers && (res.status != NM_AIR_OK || res.reflection.pvtmem_size_bytes)) {
+            // An array occupies its registers from the first to the last access. Where that makes the shader spill, take the trees.
+            NmAirProfile first_profile{};
+            if (options.profile) first_profile = *options.profile;
+            options.array_trees = true;
+            nm::air::LoweringResult trees = nm::air::compile_air_entry_to_ir3(
+                ir3_handle, compiler->chip_id, mod, *entry, options, ir3_safe_handle);
+            if (trees.status == NM_AIR_OK && (res.status != NM_AIR_OK ||
+                trees.reflection.pvtmem_size_bytes < res.reflection.pvtmem_size_bytes)) {
+                res = std::move(trees);
+            } else if (options.profile) {
+                *options.profile = first_profile;
+            }
+        }
+        return res;
+    };
+    using Samples = nm::air::LoweringOptions::Samples;
+    const char *samples = std::getenv("NM_AIR_SAMPLES");
+    if ((!samples || samples[0] != '0') && lopts.bindless && entry->stage == nm::air::AirStage::Compute &&
+        (compiler->chip_id == NM_AIR_CHIP_ADRENO_829 || compiler->chip_id == NM_AIR_CHIP_ADRENO_840))
+        lopts.samples = Samples::Full;
+    auto res = compile(lopts);
+    // Gen2 caps residency at 32 waves; at 16 or more a spill-free
+    // candidate cannot have lost more than half. Otherwise measure both.
+    if (res.meta.samples_batched &&
+        (res.status != NM_AIR_OK || res.reflection.pvtmem_size_bytes || res.reflection.max_waves < 16)) {
+        NmAirProfile original_profile{};
+        auto fallback = lopts;
+        fallback.samples = Samples::Off;
+        if (profile) fallback.profile = &original_profile;
+        auto original = compile(fallback);
+        auto acceptable = [&](const nm::air::LoweringResult &candidate) {
+            return candidate.status == NM_AIR_OK && !candidate.reflection.pvtmem_size_bytes &&
+                   2 * candidate.reflection.max_waves >= original.reflection.max_waves;
+        };
+        if (original.status == NM_AIR_OK && !acceptable(res)) {
+            if (res.meta.samples_batched >= 11) {
+                auto bounded = lopts;
+                bounded.samples = Samples::Bounded;
+                res = compile(bounded);
+            }
+            if (!acceptable(res)) {
+                res = std::move(original);
+                if (profile) *profile = original_profile;
+            }
+        }
     }
 
     if (res.status != NM_AIR_OK) {
