@@ -272,3 +272,14 @@ kernel void inverse_hyperbolic(device const float4 *x [[buffer(0)]], device floa
     y[0] = precise::asinh(x[0]); y[1] = precise::acosh(x[1]); y[2] = precise::atanh(x[2]);
     r[0] = asinh(h[0]); r[1] = acosh(h[1]); r[2] = atanh(h[2]);
 }
+
+kernel void float_atomic_device(device atomic_float *sum [[buffer(0)]], device float *old [[buffer(1)]],
+                                uint i [[thread_position_in_grid]]) {
+    old[i] = atomic_fetch_add_explicit(sum, float(i), memory_order_relaxed);
+}
+kernel void float_atomic_shared(device float *out [[buffer(0)]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_float sum;
+    if (!i) atomic_store_explicit(&sum, 0.0f, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[i] = atomic_fetch_sub_explicit(&sum, 1.0f, memory_order_relaxed);
+}

@@ -10497,6 +10497,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir raw");
 #endif
+    // Gen8 has integer compare-exchange, not native float add. Let Mesa
+    // retry on a bitwise mismatch (including NaN payloads and signed zero).
+    // Run before access analysis and before making any fallback clones.
+    if (compiler->gen >= 8u) {
+        nir_lower_atomics(nir, [](const nir_instr *instr, const void *) {
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_ssbo_atomic &&
+                intr->intrinsic != nir_intrinsic_global_atomic &&
+                intr->intrinsic != nir_intrinsic_shared_atomic) return true;
+            return intr->def.bit_size != 32 || nir_intrinsic_atomic_op(intr) != nir_atomic_op_fadd;
+        });
+    }
     std::string budget_err;
     bool used_shfl_deriv = false;
     const BufferReadPolicy policy{res.meta.buffers_no_alias, opts.alias_mode == 0};
