@@ -305,6 +305,18 @@ kernel void regroup_quad_op(device uint *out [[buffer(0)]], uint p [[thread_posi
     out[p] = g + quad_shuffle_down(p, 1);
 }
 
+kernel void regroup_quad_vec(device float4 *out [[buffer(0)]], uint p [[thread_position_in_grid]]) {
+    out[p] = quad_shuffle_down(float4(p, p+1, p+2, p+3), 1);
+}
+kernel void regroup_quad_mixed(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    out[p] = quad_shuffle_down(p, 1) + lane;
+}
+kernel void regroup_quad_dynamic(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]],
+                                 constant ushort &step [[buffer(1)]]) {
+    out[p] = quad_shuffle_down(p, step);
+}
+
 // The interior of a row is contiguous; the scalar tail must still clamp.
 kernel void grouped_row(const device uint *x [[buffer(0)]], device uint *y [[buffer(1)]],
                         constant uint2 &shape [[buffer(2)]], uint g [[thread_position_in_grid]]) {

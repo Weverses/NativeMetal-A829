@@ -743,14 +743,17 @@ public:
             meta_.bindings.push_back(mb);
         }
 
-        // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
-        if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
         if (entry_.stage == AirStage::Compute && !finalize_compute_grid()) {
             ralloc_free(b_.shader);
             out.status = status_;
             out.error_detail = err_;
             return out;
         }
+
+        // Keep the quad-only proof separate until the scan, then restore
+        // normal subgroup reflection, including linear work-item order.
+        meta_.uses_subgroups |= !pair_quad_ops_.empty();
+        if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
 
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
@@ -779,6 +782,7 @@ private:
     bool in_static_init_ = false;
     bool func_uses_sgm_ = false;
     bool cs_simd32_ = false;
+    std::unordered_set<const nir_instr *> pair_quad_ops_;
     struct LocalPtrSlot {
         nir_variable *base_id_var = nullptr;
         nir_variable *offset_var = nullptr;
@@ -3364,6 +3368,13 @@ private:
             if (id) {
                 nir_def *p = nir_channel(&b_, nir_load_local_invocation_id(&b_), axis);
                 v[axis] = nir_ior(&b_, v[axis], nir_ushr_imm(&b_, p, __builtin_ctz(size[axis])));
+            } else {
+                // With a short last pair, twice the physical count is one
+                // too many. base_group is the exact grid in threads, or
+                // zero for a uniform launch without a tail.
+                nir_def *n = nir_channel(&b_, nir_load_base_workgroup_id(&b_, 32), axis);
+                v[axis] = nir_bcsel(&b_, nir_ine_imm(&b_, n, 0),
+                    nir_ushr_imm(&b_, n, __builtin_ctz(size[axis])), v[axis]);
             }
         } else {
             nir_def *local = nir_load_local_invocation_id(&b_);
@@ -3384,7 +3395,8 @@ private:
         bool safe = !meta_.uses_subgroups && !meta_.uses_simdgroup_matrix && !meta_.uses_shared_mem &&
             !b_.shader->info.shared_size && !imageblock_stride_ && !meta_.has_imageblock_write &&
             opts_.visible_function_tables.empty();
-        bool observes_group = false;
+        const bool quads = !pair_quad_ops_.empty();
+        bool observes_group = quads;
         for (const auto &arg : entry_.inputs) {
             if (arg.kind == AirArgKind::Imageblock || arg.kind == AirArgKind::VisibleFunctionTable)
                 safe = false;
@@ -3397,6 +3409,7 @@ private:
                         safe = false;
                     if (instr->type != nir_instr_type_intrinsic) continue;
                     auto *intr = nir_instr_as_intrinsic(instr);
+                    if (quads && pair_quad_ops_.count(instr)) continue;
                     if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP)) safe = false;
                     switch (intr->intrinsic) {
                     case nir_intrinsic_load_local_invocation_id:
@@ -3454,11 +3467,18 @@ private:
         }
         if (opts_.pair_axis) {
             if (!safe || !observes_group)
-                return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "not an ID-only compute kernel");
+                return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "incompatible workgroup operation for pairing");
+            // Linear local IDs must be i and 32+i, including the final
+            // half-wave. Doubling any faster axis would interleave groups.
+            if (quads) {
+                for (unsigned i = opts_.pair_axis; i < 3; ++i)
+                    if (opts_.local_size_override[i] != 1)
+                        return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "pair would interleave quad lanes");
+            }
             meta_.pairing = opts_.pair_axis;
         } else if (safe && b_.shader->info.workgroup_size_variable) {
             meta_.group_independent = !observes_group;
-            if (observes_group) meta_.pairing = NM_AIR_PAIR_ELIGIBLE;
+            if (observes_group) meta_.pairing = quads ? NM_AIR_PAIR_QUADS : NM_AIR_PAIR_ELIGIBLE;
         }
         return true;
     }
@@ -9571,14 +9591,24 @@ private:
         if ((starts_with(op, "air.quad_shuffle_down.") || starts_with(op, "air.quad_shuffle_up.") ||
              starts_with(op, "air.quad_shuffle_rotate_down.") || starts_with(op, "air.quad_shuffle_rotate_up.")) &&
             a0() && a1()) {
-            meta_.uses_subgroups = true;
+            // Exempt only the two kinds of instructions emitted here.
+            // A second, unrelated SIMD op or system value still vetoes pairing.
+            uint64_t distance = 0;
+            const bool local_quad = entry_.stage == AirStage::Compute &&
+                eval_const_u64(a1(), distance) && distance < 4;
+            if (!local_quad) meta_.uses_subgroups = true;
             const bool is_down = contains(op, "_down.");
             nir_def *inv = nir_load_subgroup_invocation(&b_);
+            if (local_quad) pair_quad_ops_.insert(nir_def_instr(inv));
             nir_def *ql = nir_iand_imm(&b_, inv, 3);
             nir_def *d = as_u32(a1());
             nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);
             nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), target);
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
+                nir_def *v = _nir_build_shuffle(&b_, c, sg_lane);
+                if (local_quad) pair_quad_ops_.insert(nir_def_instr(v));
+                return v;
+            });
             return true;
         }
 

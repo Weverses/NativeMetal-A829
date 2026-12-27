@@ -205,26 +205,35 @@ int main(int argc, char **argv) {
                     const bool independent = !std::strcmp(d.name, "regroup_grid") || !std::strcmp(d.name, "walk");
                     if (bool(a.reflection.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT) != independent)
                         fail("group independence");
+                    const bool quads = !std::strcmp(d.name, "regroup_quad_op") ||
+                                       !std::strcmp(d.name, "regroup_quad_vec");
                     const bool ids = !independent && std::strcmp(d.name, "deep_barrier") &&
                         std::strcmp(d.name, "regroup_simd") && std::strcmp(d.name, "regroup_lane") &&
-                        std::strcmp(d.name, "regroup_quad") && std::strcmp(d.name, "regroup_quad_op") &&
-                        std::strcmp(d.name, "regroup_shared");
-                    if (a.reflection.cs_pairing != (ids ? NM_AIR_PAIR_ELIGIBLE : NM_AIR_PAIR_NONE))
+                        std::strncmp(d.name, "regroup_quad", 12) && std::strcmp(d.name, "regroup_shared");
+                    if (a.reflection.cs_pairing != (quads ? NM_AIR_PAIR_QUADS :
+                                                    ids ? NM_AIR_PAIR_ELIGIBLE : NM_AIR_PAIR_NONE))
                         fail("logical group eligibility");
                     NmAirCacheKey previous{};
                     for (unsigned axis = 1; axis <= 3; ++axis) {
                         auto pair = req;
                         pair.flags |= axis * NM_AIR_FLAG_PAIR_X;
                         pair.local_size_override[0] = 4;
-                        pair.local_size_override[1] = 8;
-                        pair.local_size_override[2] = 2;
+                        // Vector quad: 4x8x1 -> 4x16x1 is safe; doubling X isn't.
+                        // Scalar quad: only Z keeps the 4x8x2 halves contiguous.
+                        const bool flat = !std::strcmp(d.name, "regroup_quad_vec");
+                        pair.local_size_override[1] = flat ? 16 : 8;
+                        pair.local_size_override[2] = flat ? 1 : 2;
                         NmAirCompiledShader spec{};
                         const auto status = nm_air_compile(comp[0], &pair, &spec);
-                        if ((status == NM_AIR_OK) != ids ||
-                            (ids && (spec.reflection.cs_pairing != axis ||
+                        const bool allowed = ids || (quads && axis == (flat ? 2 : 3));
+                        if (quads && allowed && (!(spec.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR) ||
+                                                 !(spec.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS)))
+                            fail("quad pairing lost subgroup reflection");
+                        if ((status == NM_AIR_OK) != allowed ||
+                            (allowed && (spec.reflection.cs_pairing != axis ||
                                      std::memcmp(spec.reflection.local_size, pair.local_size_override, 12))))
                             fail("pair axis or rejection");
-                        if (!std::strcmp(d.name, "regroup_ids") && status == NM_AIR_OK) {
+                        if ((quads || !std::strcmp(d.name, "regroup_ids")) && status == NM_AIR_OK) {
                             NmAirCacheKey key{};
                             NmAirCompiledShader warm{};
                             const std::string dir = std::string(argv[ai]) + ".cache";
