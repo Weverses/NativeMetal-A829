@@ -4038,7 +4038,6 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
         const char *e = std::getenv("NM_AIR_LOOPS3");
         return !e || e[0] != '0';
     }();
-    const bool extend = gen2 && loops3;
     unsigned growth_budget = 320;
     static const bool s_enable_all = []() {
         const char *e = std::getenv("NM_AIR_OPT_UNROLL4");
@@ -4208,6 +4207,11 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
         collect_loops_in_cf_list(&impl->body, loops, true);
         if (loops.empty()) continue;
 
+        // Many sibling loops keep unrelated state live across the whole
+        // function. The per-loop word estimate misses this pressure, and
+        // aligned private-memory sizes can hide a larger spill footprint.
+        // Keep the previous choices on these large generated functions.
+        const bool extend = gen2 && loops3 && loops.size() <= 8;
         // Snapshot before changing CFG: Mesa counts completed backedges.
         // The prefix before a bottom test executes once more than that.
         std::unordered_map<nir_if *, uint32_t> exact_backedges;
