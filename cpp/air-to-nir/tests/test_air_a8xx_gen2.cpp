@@ -126,6 +126,24 @@ int main(int argc, char **argv) {
                 if (a.reflection.flags & (NM_AIR_REFL_QCTDD10982019_PVTMEM2X | NM_AIR_REFL_DOUBLE_THREADSIZE))
                     fail("a8xx_gen1 erratum or THREAD128 on the A829");
                 if (a.reflection.max_waves > 32u) fail("max_waves");
+                if (own && d.stage == NM_AIR_STAGE_COMPUTE) {
+                    NmAirCompileRequest profiled = req;
+                    profiled.flags |= NM_AIR_FLAG_CAPTURE_DISASM;
+                    NmAirCompiledShader exact{};
+                    NmAirProfile facts{};
+                    const auto rc = nm_air_compile_profiled(comp[0], &profiled, &exact, &facts);
+                    if (rc != NM_AIR_OK || exact.ir3_byte_count != a.ir3_byte_count ||
+                        std::memcmp(exact.ir3_bytes, a.ir3_bytes, a.ir3_byte_count))
+                        fail("profiling changed the machine code");
+                    if (!facts.instructions || facts.max_waves != a.reflection.max_waves ||
+                        facts.full_regs != a.reflection.full_reg_footprint || facts.half_regs != a.reflection.half_reg_footprint ||
+                        facts.spill_bytes > a.reflection.pvtmem_size_bytes || facts.constlen != a.reflection.constlen_vec4s ||
+                        !exact.disasm_bytes || !exact.disasm_utf8) fail("profile facts or disassembly");
+                    if (!std::strcmp(d.name, "walk") &&
+                        (!(facts.isam_v + facts.ldib + facts.ldg) || !(facts.stib + facts.stg) || !facts.sy))
+                        fail("profile did not count memory instructions");
+                    nm_air_shader_free(&exact);
+                }
                 if (own && !std::strcmp(d.name, "deep_barrier")) {
                     // A829 allocates waves in pairs. The dynamic pipeline can run
                     // smaller groups, but the full 1024 threads need 16 waves.

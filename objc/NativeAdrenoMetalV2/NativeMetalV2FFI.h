@@ -1108,6 +1108,7 @@ typedef struct NmV2BatchProfile {
     uint64_t offset;
     uint64_t submit_ns;
     uint32_t dispatches, draws, blits, barriers;
+    uint32_t exact_count; /* input: allocated dispatch slots after the batch pair, zero for level 1 */
 } NmV2BatchProfile;
 int32_t nm_v2_batch_commit_profiled(NmV2Device *dev, NmV2CommandBatch *batch,
                                     const NmV2ImportSeed *import_seeds, uint32_t import_seed_count,

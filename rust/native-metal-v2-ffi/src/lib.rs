@@ -266,13 +266,14 @@ unsafe extern "C" {
         oq_config: *const NmPm4OqConfig,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
-    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
+    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed_exact(
         batch_bytes: *const u8,
         batch_len: usize,
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         oq_config: *const NmPm4OqConfig,
         profile_va: u64,
+        dispatches: u32,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
     fn nm_pm4_a8xx_release_borrowed();
@@ -8549,6 +8550,7 @@ pub struct NmV2BatchProfile {
     draws: u32,
     blits: u32,
     barriers: u32,
+    exact_count: u32,
 }
 
 impl NmV2BatchProfile {
@@ -8558,7 +8560,7 @@ impl NmV2BatchProfile {
             || desc.visibility.coherency_mode != CoherencyMode::OwnedCoherent as u32
             || desc.visibility.gpu_access_mask & ACCESS_WRITE == 0
             || self.offset & 7 != 0
-            || self.offset.checked_add(16)? > desc.gpu_addr.size_bytes
+            || self.offset.checked_add(16 + u64::from(self.exact_count) * 32)? > desc.gpu_addr.size_bytes
         {
             return None;
         }
@@ -9185,10 +9187,12 @@ fn batch_commit_impl(
                     // sample counts; WFI + CP_BARRIER after each end and an RB_DONE_TS wait before
                     // the results are read, see sysmem_3d.cpp emit_oq_end / emit_oq_epilogue).
                     if profile_va != 0 {
-                        nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
+                        nm_pm4_a8xx_emit_batch_inprocess_borrowed_exact(
                             frozen.batch_bytes.as_ptr(), frozen.batch_bytes.len(), as_gen, &cfg,
                             oq_cfg.as_ref().map_or(core::ptr::null(), core::ptr::from_ref),
-                            profile_va, &mut seg_res,
+                            profile_va, profile.as_ref().map_or(0, |p| {
+                                if p.dispatches == p.exact_count { p.exact_count } else { 0 }
+                            }), &mut seg_res,
                         )
                     } else if let Some(ref oq) = oq_cfg {
                         nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(

@@ -5958,7 +5958,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t const_dwords = const_vec4s * 4u;
                 const bool cs_instrlen_wa = (writer.compute_state().instrlen > 127u);
                 const uint32_t worst_case =
-                    36u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u);
+                    36u + (limits.profile_dispatches ? 14u : 0u) + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u);
 
                 st = writer.ensure_budget(worst_case, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
                 if (st != NM_EMIT_OK) return st;
@@ -6070,8 +6070,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     break;
                 }
                 const uint32_t exec_cs[4] = {0, gx, gy, gz};
+                if (limits.profile_dispatches) {
+                    st = writer.profile_dispatch(my_cs_idx, false);
+                    if (st != NM_EMIT_OK) return st;
+                }
                 st = writer.emit_pkt7(CP_EXEC_CS, exec_cs, 4);
                 if (st != NM_EMIT_OK) return st;
+                if (limits.profile_dispatches) {
+                    st = writer.profile_dispatch(my_cs_idx, true);
+                    if (st != NM_EMIT_OK) return st;
+                }
                 if (cs_cmd_touches_ubwc(ci)) {
                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
                 }
@@ -6149,7 +6157,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t const_dwords = const_vec4s * 4u;
                 const bool cs_instrlen_wa = (writer.compute_state().instrlen > 127u);
                 const uint32_t worst_case =
-                    48u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) +
+                    48u + (limits.profile_dispatches ? 33u : 0u) + (const_vec4s > 0 ? (4u + const_dwords) : 0u) +
                     (need_scratch_copy ? 32u : 0u) + (cs_instrlen_wa ? 8u : 0u);
 
                 st = writer.ensure_budget(worst_case, n_bos + 3, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
@@ -6309,8 +6317,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(ly - 1u) |
                     A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(lz - 1u),
                 };
+                if (limits.profile_dispatches) {
+                    st = writer.profile_dispatch(my_cs_idx, false, indirect_va);
+                    if (st != NM_EMIT_OK) return st;
+                }
                 st = writer.emit_pkt7(CP_EXEC_CS_INDIRECT, exec_ind, 4);
                 if (st != NM_EMIT_OK) return st;
+                if (limits.profile_dispatches) {
+                    st = writer.profile_dispatch(my_cs_idx, true);
+                    if (st != NM_EMIT_OK) return st;
+                }
                 if (cs_cmd_touches_ubwc(ci)) {
                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
                 }
@@ -8300,7 +8316,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                                   int verify_checksum,
                                   bool borrow_tls,
                                   NmPm4SegmentedResult *out_result,
-                                  uint64_t profile_va = 0) {
+                                  uint64_t profile_va = 0, uint32_t dispatches = 0) {
     if (!out_result) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -8319,6 +8335,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
 #endif
         nm::pm4::IbLimits limits{};
         limits.profile_va = profile_va;
+        limits.profile_dispatches = dispatches;
         if (config) {
             if (config->max_dwords_per_ib > 0) limits.max_dwords_per_ib = config->max_dwords_per_ib;
             if (config->max_bo_refs_per_ib > 0) limits.max_bo_refs_per_ib = config->max_bo_refs_per_ib;
@@ -8496,11 +8513,19 @@ NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     uint64_t profile_va, NmPm4SegmentedResult *out_result) {
+    return nm_pm4_a8xx_emit_batch_inprocess_borrowed_exact(
+        batch_bytes, batch_len, expected_as_generation, config, oq_config, profile_va, 0, out_result);
+}
+
+NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_exact(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    uint64_t profile_va, uint32_t dispatches, NmPm4SegmentedResult *out_result) {
     if (!config || config->chip_id != NM_ADRENO829_CHIP_ID ||
-        !profile_va || (profile_va & 7) || profile_va > UINT64_MAX - 15)
+        !profile_va || (profile_va & 7) || profile_va > UINT64_MAX - 15 - uint64_t(dispatches) * 32)
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, oq_config,
-                                0, true, out_result, profile_va);
+                                0, true, out_result, profile_va, dispatches);
 }
 #endif
 

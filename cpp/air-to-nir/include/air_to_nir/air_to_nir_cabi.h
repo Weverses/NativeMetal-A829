@@ -633,6 +633,15 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader);
 
+/* Level 2 diagnostics for the selected variant only. Separate from NmAirReflection
+ * so the regular compile API and serialized shader cache remain unchanged. */
+typedef struct NmAirProfile {
+    uint32_t instructions, full_regs, half_regs, max_waves, spill_bytes, constlen;
+    uint32_t isam, isam_v, ldib, ldg, ldl, stl, stib, stg, sy, ss;
+} NmAirProfile;
+NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileRequest *req,
+                                    NmAirCompiledShader *out_shader, NmAirProfile *profile);
+
 /* Deep-copy an NmAirCompiledShader (IR3 binary, optional debug/error text, and reflection tables)
  * so coalesced concurrent callers own independent buffers freed via nm_air_shader_free(). */
 NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,

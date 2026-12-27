@@ -1,4 +1,4 @@
-# NativeMetal batch profiler (Adreno 829)
+# NativeMetal GPU profiler (Adreno 829)
 
 Set `NM_PROFILE` on the program using the plug-in. Give it a **new, writable file**
 per process. Let the program exit normally before copying the trace to the Mac.
@@ -13,9 +13,42 @@ The first command runs on the tablet. The second uses only Python's standard
 library. Leave `NM_PROFILE` unset for the normal driver. The profiler doesn't
 change Metal's GPUStartTime or GPUEndTime; read CP timing from the trace.
 
+## Which compute pipelines take the most time?
+
+Use level 2 on a compute workload. The optional disassembly directory should
+be new or empty. The driver creates its last component if needed.
+
+```sh
+NM_PROFILE=/tmp/run.nmp NM_PROFILE_LEVEL=2 NM_PROFILE_DISASM=/tmp/run-isa ./my-compute-program
+python3 tools/nm-profile/report.py run.nmp --phases starts.txt
+```
+
+**Level 2 serializes dispatches.** Use level 1 for normal overlap and
+throughput. Each CP_EXEC_CS or CP_EXEC_CS_INDIRECT gets a counter pair
+with idle waits; the measured interval includes the trailing wait and
+counter ordering, not pipeline binding or argument setup. The CP snapshots
+indirect arguments at execution. Per phase, the top twenty pipelines are
+ranked by total measured ticks, with share of **all timed compute dispatches**,
+mean time per call, and a breakdown by grid (threads) and threadgroup size.
+A pipeline ID such as `p000007` maps to `p000007.ir3`. Different compiled
+specializations can share a name. IDs are local to a run.
+
+Level 2 bypasses the AIR shader cache for compute, even without disassembly.
+Allow cold compilation; do not combine with `NATIVE_METAL_AIR_CACHE_ONLY=1`.
+The selected variant supplies IR3's instruction count (including repeats
+and NOPs), register footprints, maximum resident waves, constant length
+in vec4s, allocator spill bytes per fiber before hardware padding, and
+static instruction counts. `isam` excludes `isam.v`. The opcode and (sy)/(ss)
+counts exclude the preamble; they are not dynamic traffic or stall cycles.
+No hardware performance counter selection is required.
+
+## Phases and interpretation
+
 By default an idle gap **over one second** between the last completion and
-the next commit starts a phase. To use your program's log instead, pass
-`--phases starts.txt`, with increasing Unix seconds and names, e.g.:
+the next commit starts a phase. Pass `--phases run.log` for a program log
+with lines like `[4729.096] Running Warm-up` timestamped in **uptime seconds**
+(`CLOCK_UPTIME_RAW`). Other output in that log is ignored. Alternatively
+pass `--phases starts.txt` with increasing **Unix seconds** and names, e.g.:
 
 ```text
 1798300000.012 Warm-up
@@ -45,8 +78,8 @@ maps UTC to uptime once; avoid sleep or changing the system clock during a run.
 
 ## Trace format
 
-Little endian. The 32-byte header is `<8sQQQ`: `NMPROF1\0`, 19,200,000 Hz,
-uptime ns and Unix ns. Each 72-byte record is `<6Q6I`:
+Little endian. The 32-byte header is `<8sQQQ`: `NMPROF1\0` or `NMPROF2\0`, 19,200,000 Hz,
+uptime ns and Unix ns. Level 1 consists of 72-byte batch records (`<6Q6I`):
 
 ```text
 cb_id commit_ns upload_begin_ns gpu_start_ticks gpu_end_ticks complete_ns
@@ -63,3 +96,16 @@ rather than blocking submission. A forced exit can lose buffered records.
 For individual batches, `report.read_trace(pathlib.Path(...))` returns
 `(rows, unix_minus_uptime_ns)`; each row is a named tuple with CP times
 converted to ns, **still on their own clock**.
+
+
+Level 2 uses `<II` frames (kind and payload bytes). Kind 2 is a pipeline:
+`<Q16I` (ID, instructions, full registers, half registers, max waves, spill
+bytes, constlen, isam, isam.v, ldib, ldg, ldl, stl, stib, stg, sy, ss)
+followed by the UTF-8 name. Kind 1 is a batch record followed by its
+ordered dispatches. Each `<3Q8I` holds ID, start and end ticks, three grid
+dimensions, three group dimensions, indirect flag and a reserved word.
+Indirect grids are stored as group counts; the report converts to threads.
+
+`report.read_profile(path)` returns the batch rows, epoch offset, exact-mode
+flag, pipeline dictionary and dispatch lists keyed by command-buffer ID.
+Dispatch times are raw ticks. Zero pairs mean missing samples.

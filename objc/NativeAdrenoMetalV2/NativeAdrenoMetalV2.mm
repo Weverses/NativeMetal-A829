@@ -10198,6 +10198,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     uint8_t _fcHash[32];
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiledShader _airCompiled;
+    std::shared_ptr<NmAirProfile> _profileFacts;
     BOOL _hasAirCompiled;
     // Non-nil when `_airCompiled` is borrowed from this (immutable, cached) function, which owns and
     // frees it; see nm_v2_clone_compiled_function().
@@ -10380,6 +10381,7 @@ struct NMV2ArgBufTable {
     NSMutableDictionary<NSNumber *, id> *_tpgSpecCache;
     NMV2Lock _lock;
     BOOL _isTpgSpecialized;
+    uint64_t _profileId;
 }
 @property(readonly, nullable) NSString *label;
 - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
@@ -11125,6 +11127,7 @@ enum : uint32_t {
 @public
     uint32_t _kind;
     NmV2CommandBatch *_batch; // owned when _kind == kNMV2SegGpuBatch
+    std::unique_ptr<nm::profile::Dispatches> _profileSteps;
     NSMutableArray<NMV2PendingEventOp *> *_signals; // signaled upon completion of this GPU segment
     NMV2Event *_waitEvent; // used when _kind == kNMV2SegWaitEvent
     uint64_t _waitValue;
@@ -11261,6 +11264,7 @@ struct NMV2RenderSlotTable {
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
     uint64_t _profileCommitNs;
     nm::profile::Slot *_profileBatches;
+    std::unique_ptr<nm::profile::Dispatches> _profileSteps;
     uint64_t _cbSeqId;  // Monotonic per-process CB id (never reused across malloc frees)
     std::atomic<uint32_t> _activeEncoderTotalAtomic;
     uint32_t _activeRenderEncCount;
@@ -17545,6 +17549,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         req.stitched_functions = bundle.stitchedGraphs.empty() ? nullptr : bundle.stitchedGraphs.data();
         req.stitched_function_count = (uint32_t)bundle.stitchedGraphs.size();
 
+        // Level 2 needs facts from this exact variant, not an older cached
+        // binary. The normal shader cache format and level 1 remain unchanged.
+        std::shared_ptr<NmAirProfile> profileFacts;
+        if (st->_profiler && st->_profiler->writer->exact && fn->_functionType == MTLFunctionTypeKernel) {
+            profileFacts = std::make_shared<NmAirProfile>();
+            if (st->_profiler->writer->disassemble()) req.flags |= NM_AIR_FLAG_CAPTURE_DISASM;
+        }
         NmAirCompiledShader compiled{};
         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
 #if NM_V2_HAS_AIR_CACHE
@@ -17553,7 +17564,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         BOOL seedPackAllowMmap = NO;
         const char *seedPack = nm_v2_bundle_air_seed_pack_path(&seedPackAllowMmap);
         const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
-        const bool captureDebug =
+        const bool captureDebug = profileFacts ||
             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
         static std::atomic<uint32_t> sAirCacheMemHits{0};
         static std::atomic<uint32_t> sAirCacheWritableHits{0};
@@ -17727,7 +17738,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 } else {
                     std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
                     if (comp) {
-                        ast = nm_air_compile(comp.get(), &req, &compiled);
+                        ast = nm_air_compile_profiled(comp.get(), &req, &compiled, profileFacts.get());
                         [st _releaseAirCompiler:std::move(comp)];
                     } else {
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -17776,7 +17787,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         } else {
             std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
             if (comp) {
-                ast = nm_air_compile(comp.get(), &req, &compiled);
+                ast = nm_air_compile_profiled(comp.get(), &req, &compiled, profileFacts.get());
                 [st _releaseAirCompiler:std::move(comp)];
             } else {
                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -17834,6 +17845,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             fn->_hasAirCompiled = NO;
         }
         fn->_airCompiled = compiled;
+        fn->_profileFacts = std::move(profileFacts);
         memcpy(fn->_fcHash, localFcHash, 32);
 
         memcpy(fn->_bitCodeHash, r.binary_sha256, 32);
@@ -19462,6 +19474,7 @@ static void nm_v2_copy_compiled_shader_state(NMV2Function *dst, NMV2Function *sr
 #if NM_V2_HAS_AIR_COMPILER
     if (src->_hasAirCompiled) {
         dst->_airCompiled = src->_airCompiled;
+        dst->_profileFacts = src->_profileFacts;
         dst->_airCompiledOwner = src->_airCompiledOwner ?: src;
         dst->_hasAirCompiled = YES;
     }
@@ -21860,6 +21873,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
     seg->_kind = kNMV2SegGpuBatch;
     NMV2_LOCK(self) {
         seg->_batch = _batch;
+        seg->_profileSteps = std::move(_profileSteps);
         if (_pendingEventSignals.count > 0) {
             seg->_signals = [_pendingEventSignals mutableCopy];
             [_pendingEventSignals removeAllObjects];
@@ -23298,7 +23312,8 @@ static BOOL nm_v2_cb_desc_table(
                     const uint64_t segStart = nm_v2_diag_trace_enabled() ? nm_v2_uptime_ns() : 0;
                     const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
                                                                   batch:seg->_batch
-                                                                profile:(_profileCommitNs ? st->_profiler->begin(_profileBatches) : nullptr)
+                                                                profile:(_profileCommitNs ? st->_profiler->begin(
+                                                                    _profileBatches, std::move(seg->_profileSteps)) : nullptr)
                                                                outFence:&segFence
                                                              outFaulted:&segPreFault];
                     if (segStart) nm_v2_trace_fence(_cbSeqId, "submit-segment", segFence, segStart, crc);
@@ -23612,7 +23627,8 @@ static BOOL nm_v2_cb_desc_table(
         const uint64_t tailStart = nm_v2_diag_trace_enabled() ? nm_v2_uptime_ns() : 0;
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
-                                           profile:(_profileCommitNs ? st->_profiler->begin(_profileBatches) : nullptr)
+                                           profile:(_profileCommitNs ? st->_profiler->begin(
+                                               _profileBatches, std::move(_profileSteps)) : nullptr)
                                           outFence:&submittedFence
                                         outFaulted:&tailPreFault];
         if (tailStart) nm_v2_trace_fence(_cbSeqId, "submit", submittedFence, tailStart, commitRc);
@@ -29433,6 +29449,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     }
     _cmdBuf->_diagDispatchCount += 1u;
+    if (_pipeline->_profileId) {
+        // Only successful encodes, while the actual TPG specialization is still bound.
+        auto &steps = _cmdBuf->_profileSteps;
+        if (!steps) steps = std::make_unique<nm::profile::Dispatches>();
+        const auto t = threadsPerThreadgroup, g = threadgroupsPerGrid;
+        const auto grid = nonUniformThreads.width ? nonUniformThreads :
+            MTLSizeMake(g.width * t.width, g.height * t.height, g.depth * t.depth);
+        steps->push_back({_pipeline->_profileId, 0, 0,
+                          {uint32_t(grid.width), uint32_t(grid.height), uint32_t(grid.depth)},
+                          {uint32_t(t.width), uint32_t(t.height), uint32_t(t.depth)},
+                          indirectBuf ? 1u : 0u, 0});
+    }
     if (_pipeline) {
         const uint64_t gWork = (uint64_t)threadgroupsPerGrid.width * (uint64_t)threadgroupsPerGrid.height;
         const uint64_t prevWork = (uint64_t)_cmdBuf->_diagMaxCsGridX * (uint64_t)_cmdBuf->_diagMaxCsGridY;
@@ -39389,6 +39417,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
+    if (st->_profiler && st->_profiler->writer->exact) {
+        NmAirProfile facts{};
+        const char *isa = nullptr;
+        size_t length = 0;
+#if NM_V2_HAS_AIR_COMPILER
+        if (fn->_profileFacts) {
+            facts = *fn->_profileFacts;
+            isa = fn->_airCompiled.disasm_utf8;
+            length = fn->_airCompiled.disasm_bytes;
+        }
+#endif
+        pso->_profileId = st->_profiler->writer->pipeline(cacheDigest, fn->_name.UTF8String, facts, isa, length);
+    }
     __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
     NMV2_LOCK(st) {
         const NSUInteger maxEntries = nm_v2_pipeline_cache_max_entries();

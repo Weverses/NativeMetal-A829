@@ -327,6 +327,36 @@ NmEmitStatus IbWriter::emit_timestamp(uint64_t va) {
     return emit_pkt7(CP_REG_TO_MEM, pkt, 3);
 }
 
+// Serialize only in exact mode. Dedicated CP scratch writes do not change
+// the application's cache domains. Keep the normal dispatch and its barriers.
+NmEmitStatus IbWriter::profile_dispatch(uint32_t index, bool end, uint64_t indirect_va) {
+    if (index >= limits_.profile_dispatches) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    const uint64_t va = limits_.profile_va + 16 + uint64_t(index) * 32;
+    struct ScopedBarrier {
+        bool &flag;
+        explicit ScopedBarrier(bool &f) : flag(f) { flag = true; }
+        ~ScopedBarrier() { flag = false; }
+    } guard(in_barrier_emit_);
+    NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t one = 1;
+    st = emit_pkt7(CP_BARRIER, &one, 1);
+    if (st != NM_EMIT_OK) return st;
+    if (indirect_va) {
+        // GPU-generated arguments can change again before CPU retirement.
+        // Copy exactly the three group counts CP_EXEC_CS_INDIRECT will read.
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint64_t dst = va + 16 + 4 * i, src = indirect_va + 4 * i;
+            const uint32_t copy[] = {0, uint32_t(dst), uint32_t(dst >> 32), uint32_t(src), uint32_t(src >> 32)};
+            st = emit_pkt7(CP_MEM_TO_MEM, copy, 5);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return emit_timestamp(va + (end ? 8 : 0));
+}
+
 NmEmitStatus IbWriter::close_current_segment(bool final_segment) {
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_OK;

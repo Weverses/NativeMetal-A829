@@ -44,6 +44,11 @@ NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     uint64_t profile_va, NmPm4SegmentedResult *out_result);
+/* Exact: lease the batch pair plus 32 bytes per dispatch, in execution order. */
+NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_exact(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    uint64_t profile_va, uint32_t dispatches, NmPm4SegmentedResult *out_result);
 void nm_pm4_a8xx_release_borrowed(void);
 void nm_pm4_a8xx_result_free(NmPm4SegmentedResult *result);
 int nm_pm4_a8xx_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
