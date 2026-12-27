@@ -1,0 +1,128 @@
+Subject: [PATCH] ir3/sched: an ordering dependency is not a use of the value
+
+add_barrier_deps() chains loads of the same barrier class with false
+dependencies. should_defer() took such a dependency for a source that has to
+be waited for with (sy), so a load never followed another one before that had
+returned: a loop with twelve loads of a buffer waited for memory seven times
+in every iteration instead of once. Ignore false dependencies there.
+
+Based on MIT-licensed Mesa 1b7dfc3d with patches 0003-0007.
+
+Generated-by: LLM
+---
+--- a/src/freedreno/ir3/ir3_sched.c	2026-12-27 17:37:48
++++ b/src/freedreno/ir3/ir3_sched.c	2026-12-27 17:37:48
+@@ -71,6 +71,35 @@
+  * these into src modifiers..
+  */
+ 
++/* NativeMetal trial switches, NM_IR3_TUNE="dep=0,max=16,hold=1,live=48".
++ *   dep   an ordering dependency is not a use of the value (default 1)
++ *   max   outstanding fetches after which further ones wait (default 8)
++ *   hold  keep waiting users back while fetches remain, also after the
++ *         estimated latency, as long as the block added fewer than live scalars
++ */
++static struct {
++   bool ready;
++   int dep, max, hold, live;
++} tune = {.dep = 1, .max = 8};
++
++static void
++read_tune(void)
++{
++   if (tune.ready)
++      return;
++   const char *e = getenv("NM_IR3_TUNE");
++   const char *v;
++   if (e && (v = strstr(e, "dep=")))
++      tune.dep = atoi(v + 4);
++   if (e && (v = strstr(e, "max=")))
++      tune.max = atoi(v + 4);
++   if (e && (v = strstr(e, "hold=")))
++      tune.hold = atoi(v + 5);
++   if (e && (v = strstr(e, "live=")))
++      tune.live = atoi(v + 5);
++   tune.ready = true;
++}
++
+ struct ir3_sched_ctx {
+    struct ir3 *ir;
+    struct ir3_compiler *compiler;
+@@ -97,6 +126,8 @@
+ 
+    unsigned ip;
+ 
++   int live; /* scalars that this block made live so far, net */
++
+    int sy_delay;
+    int ss_delay;
+ 
+@@ -169,6 +200,8 @@
+                                struct ir3_instruction *instr,
+                                struct ir3_instruction *src, int i);
+ 
++static int live_effect(struct ir3_instruction *instr);
++
+ static bool
+ is_scheduled(struct ir3_instruction *instr)
+ {
+@@ -183,7 +216,14 @@
+                                   struct ir3_sched_ctx *),
+                      struct ir3_sched_ctx *ctx)
+ {
+-   foreach_ssa_src (src, instr) {
++   foreach_ssa_src_n (src, n, instr) {
++      /* An ordering dependency reads no value, so nothing waits for it. Loads
++       * of the same barrier class are chained like this. Counted as uses, they
++       * would make every load wait for the one before it.
++       */
++      if (__is_false_dep(instr, n) && tune.dep)
++         continue;
++
+       /* meta:split/collect aren't real instructions, the thing that
+        * we actually care about is *their* srcs
+        */
+@@ -399,6 +439,8 @@
+ 
+    di(instr, "schedule");
+ 
++   ctx->live += live_effect(instr);
++
+    list_addtail(&instr->node, &instr->block->instr_list);
+    ctx->scheduled = instr;
+ 
+@@ -722,7 +764,8 @@
+     * limit this rule to cases where there are remaining texture
+     * fetches
+     */
+-   if (ctx->sy_delay && ctx->remaining_tex) {
++   if ((ctx->sy_delay || (tune.hold && ctx->live < tune.live)) &&
++       ctx->remaining_tex) {
+       if (sched_check_src_cond(instr, is_outstanding_sy, ctx))
+          return true;
+    }
+@@ -733,7 +776,7 @@
+     * and prevents unacceptably large increases in register pressure from too
+     * many outstanding texture instructions.
+     */
+-   if (ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && is_sy_producer(instr))
++   if (ctx->sy_index - ctx->first_outstanding_sy_index >= tune.max && is_sy_producer(instr))
+       return true;
+ 
+    if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
+@@ -1249,6 +1292,7 @@
+ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+ {
+    ctx->block = block;
++   ctx->live = 0;
+ 
+    /* addr writes are per-block: */
+    ctx->addr0 = NULL;
+@@ -1357,6 +1401,7 @@
+ 
+    ctx->ir = ir;
+    ctx->compiler = ir->compiler;
++   read_tune();
+ 
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {

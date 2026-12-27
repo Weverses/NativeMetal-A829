@@ -642,6 +642,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
         if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
         if (env_off("NM_AIR_NO_ALIAS")) tag += "-nonoalias";
+        if (const char *tune = std::getenv("NM_IR3_TUNE")) tag += std::string("-tune") + tune;
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
         if (no_f16div) tag += "-nof16div";

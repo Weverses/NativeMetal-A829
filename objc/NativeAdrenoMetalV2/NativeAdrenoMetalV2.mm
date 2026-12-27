@@ -9416,6 +9416,19 @@ static inline uint32_t nm_v2_device_chip_id(id device) {
     return st ? st->_devInfo.chip_id : 0u;
 }
 
+// MPS picks its compute kernels by asking the device for GPU families. This is the question of that one library: `caller`
+// is an address inside of MPSCore. NM_MPS_APPLE5=0 leaves MPS on the generic kernels.
+static BOOL nm_v2_asked_by_mps_core(const void *caller) {
+    static const BOOL off = []() {
+        const char *e = getenv("NM_MPS_APPLE5");
+        return e && e[0] == '0';
+    }();
+    Dl_info info{};
+    if (off || !dladdr(caller, &info) || !info.dli_fname) return NO;
+    const char *name = strrchr(info.dli_fname, '/');
+    return name && strcmp(name, "/MPSCore") == 0;
+}
+
 // iceland NMUP7 (0052): the purge switch for a resource, by its device's chip.
 static inline BOOL nm_v2_volatile_backing_purge_enabled_dev(id device) {
     const int e = nm_v2_volatile_backing_purge_env();
@@ -34890,6 +34903,13 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
             }();
             return sEnableMetal3;
         }
+        case MTLGPUFamilyApple5:
+            // MPSCore's own table of kernels only. Its generic ones, meant for other vendors' GPUs, copy tiles of the
+            // operands through threadgroup memory; the ones for Apple5 and Apple6 read the buffers straight into
+            // registers. They are ordinary compute kernels, need nothing this driver lacks and take 0.25 to 0.5 times
+            // as long in convolutions. Every other caller gets the honest answer below: no imageblocks, no tile shaders.
+            return nm_v2_device_chip_id(self) == NM_ADRENO829_CHIP_ID &&
+                   nm_v2_asked_by_mps_core(__builtin_extract_return_addr(__builtin_return_address(0)));
         default:
             // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.
             return NO;
