@@ -254,6 +254,26 @@ int main(int argc, char **argv) {
                         }
                         nm_air_shader_free(&spec);
                     }
+                    if (!std::strcmp(d.name, "regroup_quad_vec")) {
+                        // The standalone entry path does not run the pairing scan.
+                        NmAirLinkedFunction fn{};
+                        fn.symbol_name = d.name;
+                        fn.metallib_bytes = lib.data();
+                        fn.metallib_size = lib.size();
+                        NmAirStitchArg inputs[] = {{1u, 0u}, {1u, 1u}};
+                        NmAirStitchNode node{d.name, inputs, 2};
+                        NmAirStitchGraph graph{"standalone_quad", &node, 1, 0, &fn, 1};
+                        NmAirCompileRequest entry{};
+                        entry.function_name = graph.symbol_name;
+                        entry.flags = NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_ALLOW_FP16;
+                        entry.stitched_functions = &graph;
+                        entry.stitched_function_count = 1;
+                        NmAirCompiledShader stitched{};
+                        if (nm_air_compile(comp[0], &entry, &stitched) != NM_AIR_OK ||
+                            !(stitched.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) || stitched.reflection.cs_pairing)
+                            fail("standalone quad reflection");
+                        nm_air_shader_free(&stitched);
+                    }
                     if (independent) {
                         auto fixed = req;
                         fixed.local_size_override[0] = 64;

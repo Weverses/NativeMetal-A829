@@ -9594,7 +9594,9 @@ private:
             // Exempt only the two kinds of instructions emitted here.
             // A second, unrelated SIMD op or system value still vetoes pairing.
             uint64_t distance = 0;
-            const bool local_quad = entry_.stage == AirStage::Compute &&
+            // Standalone stitch graphs bypass the pairing scan and must
+            // record subgroup use immediately, as before.
+            const bool local_quad = entry_.stage == AirStage::Compute && opts_.standalone_stitch_symbol.empty() &&
                 eval_const_u64(a1(), distance) && distance < 4;
             if (!local_quad) meta_.uses_subgroups = true;
             const bool is_down = contains(op, "_down.");
