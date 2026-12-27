@@ -67,6 +67,7 @@ emitter() {
     # The performance rules read their switches once per process: one run for each documented mode.
     mode() { local m=$1; shift; env "$@" "$o/perf_rules" "$m" > "$o/$m.txt" 2>&1 || { tail -5 "$o/$m.txt"; echo "FAIL $m"; return 1; }; echo "PASS rules $m"; }
     mode on            A=1
+    mode cs-preamble   NM_A829_CS_PREAMBLE=1
     mode off           NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 NATIVE_METAL_DISABLE_LRZ=1 \
                        NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 \
                        NATIVE_METAL_DISABLE_FAST_SYNC=1 NATIVE_METAL_A840_SYSMEM_FIRST=0

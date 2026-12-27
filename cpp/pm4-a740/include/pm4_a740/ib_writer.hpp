@@ -40,6 +40,7 @@ struct IbLimits {
     uint32_t border_table_bytes = 0u;
     uint32_t profile_dispatches = 0; // level 2: 32 bytes per dispatch after the batch pair
     uint64_t profile_va = 0; // two leased, coherent u64s for the entire batch, never IB2
+    bool compute_preamble = false; // first IB1 only; proven from the entire validated command list
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -352,7 +353,7 @@ public:
     NmEmitStatus emit_a8xx_ccu_vpc(bool gmem, bool already_both_threads = false);
     // NM0 Gen8 static registers (Mesa 85fda3b tu6_init_static_regs<A8XX>: a8xx_base_raw_magic_regs, no
     // KMD-owned non-context regs). Called from ensure_a740_3d_static_init on the A8XX instance only.
-    NmEmitStatus emit_a8xx_static_regs();
+    NmEmitStatus emit_a8xx_static_regs(bool compute_only);
     // NM0 Gen8 per-bin size registers (Mesa 85fda3b tu6_emit_bin_size, CHIP >= A8XX block): TPL1 / A2D /
     // SP bin size and the RB MRT / depth / stencil GMEM dimensions (0 x 0 in sysmem). No-op on A7XX.
     NmEmitStatus emit_a8xx_bin_size(uint32_t bin_w, uint32_t bin_h);
