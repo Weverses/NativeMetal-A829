@@ -8048,10 +8048,13 @@ private:
 
         // Pack / Unpack helpers (both air.unpack.unorm4x8.* and air.unpack.unorm.4x8.* spellings)
         if ((starts_with(name, "air.unpack.unorm.rg11b10f.") ||
+             starts_with(name, "air.unpack.unorm.rgb9e5.") ||
              starts_with(name, "air.unpack.snorm.rgb10a2.")) && !args.empty() && args[0].ssa) {
             nir_def *bits = as_u32(args[0].ssa);
-            nir_def *rgb = contains(name, ".rg11b10f.") ? nir_format_unpack_11f11f10f(&b_, bits)
-                            : nir_format_unpack_rgba(&b_, bits, PIPE_FORMAT_R10G10B10A2_SNORM);
+            nir_def *rgb;
+            if (contains(name, ".rg11b10f.")) rgb = nir_format_unpack_11f11f10f(&b_, bits);
+            else if (contains(name, ".rgb9e5.")) rgb = nir_format_unpack_r9g9b9e5(&b_, bits);
+            else rgb = nir_format_unpack_rgba(&b_, bits, PIPE_FORMAT_R10G10B10A2_SNORM);
             out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, rgb) : rgb;
             return true;
         }

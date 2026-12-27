@@ -261,3 +261,8 @@ kernel void spread_bits(device const uint2 *x [[buffer(0)]], device ulong *d [[b
     d[0] = interleave(x[0]); flat[0] = deinterleave(d[1]);
 }
 #endif
+
+kernel void shared_exponent_color(device const rgb9e5<float3> *src [[buffer(0)]],
+                                  device float3 *dst [[buffer(1)]]) {
+    dst[0] = float3(src[0]);
+}
