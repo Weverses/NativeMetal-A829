@@ -213,3 +213,17 @@ kernel void thread_atomic_float(device const float *a [[buffer(0)]], device floa
     d[1] = atomic_exchange_explicit(&value, a[2], memory_order_relaxed);
     d[2] = atomic_load_explicit(&value, memory_order_relaxed);
 }
+
+kernel void shuffle_fill(device const float3 *a [[buffer(0)]], device float3 *d [[buffer(1)]],
+                         uint i [[thread_index_in_threadgroup]], uint size [[dispatch_threads_per_threadgroup]]) {
+    d[i] = simd_shuffle_and_fill_up(a[i], a[i + size], 2, 8)
+         + simd_shuffle_and_fill_down(a[i], a[i + size], 1)
+         + quad_shuffle_and_fill_up(a[i], a[i + size], 1, 2) + quad_shuffle_rotate_down(a[i], 1);
+}
+kernel void quad_votes_scan(device const uint *a [[buffer(0)]], device uint *d [[buffer(1)]],
+                            uint i [[thread_index_in_threadgroup]]) {
+    if (a[i]) {
+        uint x = quad_prefix_exclusive_sum(a[i]) + quad_prefix_inclusive_product(a[i]);
+        if (quad_ballot(a[i] > 1).any() && quad_all(a[i] != 9)) d[i] = x + quad_broadcast_first(a[i]);
+    }
+}
