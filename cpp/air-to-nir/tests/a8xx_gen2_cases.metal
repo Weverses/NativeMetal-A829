@@ -156,3 +156,23 @@ kernel void mul_hi_all(device const uint4 *a [[buffer(0)]], device const uint4 *
     s[i] = mulhi(int4(a[i]), int4(b[i]));
     h[i] = mulhi(ushort4(a[i]), ushort4(b[i])) + ushort4(mulhi(short4(a[i]), short4(b[i])));
 }
+
+// No lane may dereference an absent table member. In particular, an AND
+// with a lane predicate does not turn the null test into a bounds-only test.
+struct OptionalInput { device const uint *p [[id(0)]]; uint n [[id(1)]]; uint enabled [[id(2)]]; };
+kernel void guarded_pointer(constant OptionalInput &t [[buffer(0)]],
+                            texture2d<uint, access::write> dst [[texture(0)]], uint i [[thread_position_in_grid]]) {
+    if ((i < t.n) & (t.p != nullptr)) dst.write(uint4(*t.p), uint2(i, 0));
+}
+kernel void guarded_nested(constant OptionalInput &t [[buffer(0)]],
+                           texture2d<uint, access::write> dst [[texture(0)]], uint i [[thread_position_in_grid]]) {
+    if ((i < t.n) & (t.p != nullptr)) {
+        if (t.enabled) dst.write(uint4(*t.p), uint2(i, 0));
+    }
+}
+kernel void guarded_loop(constant OptionalInput &t [[buffer(0)]],
+                         texture2d<uint, access::write> dst [[texture(0)]], uint i [[thread_position_in_grid]]) {
+    uint v = 0;
+    for (uint k = i; k < t.n; ++k) v = (v + *t.p) ^ k;
+    dst.write(uint4(v), uint2(i, 0));
+}
