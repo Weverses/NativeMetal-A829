@@ -161,6 +161,28 @@ int main(int argc, char **argv) {
                         fail("profile did not count memory instructions");
                     nm_air_shader_free(&exact);
                 }
+                if (own && (!std::strncmp(d.name, "regroup_", 8) || !std::strcmp(d.name, "grid_high_bit") ||
+                            !std::strcmp(d.name, "deep_barrier") || !std::strcmp(d.name, "walk"))) {
+                    const bool independent = !std::strcmp(d.name, "regroup_grid") || !std::strcmp(d.name, "walk");
+                    if (bool(a.reflection.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT) != independent)
+                        fail("group independence");
+                    if (independent) {
+                        auto fixed = req;
+                        fixed.local_size_override[0] = 64;
+                        fixed.local_size_override[1] = fixed.local_size_override[2] = 1;
+                        NmAirCompiledShader spec{};
+                        if (nm_air_compile(comp[0], &fixed, &spec) != NM_AIR_OK ||
+                            (spec.reflection.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT))
+                            fail("fixed local size cannot be regrouped");
+                        nm_air_shader_free(&spec);
+                    }
+                }
+                if (own && !std::strncmp(d.name, "array_", 6)) {
+                    // Relative register addressing up to 64 words; larger arrays keep the tree of selects.
+                    const bool relative = a.disasm_utf8 && std::strstr(a.disasm_utf8, "<a0.x");
+                    if (relative != (std::strcmp(d.name, "array_large") != 0)) fail("local array addressing");
+                    if (a.reflection.pvtmem_size_bytes) fail("a local array went to private memory");
+                }
                 // With both static proofs disabled, walk must use the range
                 // guard even when the legacy force-ISAM experiment is set.
                 const char *attr = std::getenv("NM_AIR_NO_ALIAS");
@@ -195,6 +217,8 @@ int main(int argc, char **argv) {
                         !std::memcmp(fastKey.bytes, safeKey.bytes, sizeof(fastKey.bytes)) ||
                         nm_air_cache_store(dir.c_str(), &fastKey, &a) < 0 ||
                         nm_air_cache_load(dir.c_str(), chips[0], &fastKey, &warm) != NM_AIR_CACHE_HIT ||
+                        !(a.reflection.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT) ||
+                        warm.reflection.flags != a.reflection.flags ||
                         std::memcmp(&warm.reflection.cs_alias, &guard, sizeof(guard)))
                         fail("alias cache key / disk record");
                     nm_air_shader_free(&warm);

@@ -180,3 +180,28 @@ kernel void array_large(device const uint *a [[buffer(0)]], device uint *out [[b
     for (uint k = 0; k < 40; k++) { s = h[s % 100] + k; h[(s >> 3) % 100] ^= s; }
     out[i] = s;
 }
+
+// The grid and its exact (possibly partial) extent survive a change of local size.
+kernel void regroup_grid(device uint *out [[buffer(0)]], uint3 p [[thread_position_in_grid]],
+                         uint3 n [[threads_per_grid]]) {
+    out[(p.z*n.y+p.y)*n.x+p.x] = p.x + n.z;
+}
+#define OBSERVE(name, value) \
+kernel void regroup_##name(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]], uint v [[value]]) { out[p] = v; }
+OBSERVE(local, thread_position_in_threadgroup)
+OBSERVE(index, thread_index_in_threadgroup)
+OBSERVE(group, threadgroup_position_in_grid)
+OBSERVE(size, threads_per_threadgroup)
+OBSERVE(count, threadgroups_per_grid)
+OBSERVE(lane, thread_index_in_simdgroup)
+OBSERVE(quad, thread_index_in_quadgroup)
+#undef OBSERVE
+kernel void regroup_simd(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]]) {
+    out[p] = simd_sum(p);
+}
+kernel void regroup_shared(device uint *out [[buffer(0)]], threadgroup uint *t [[threadgroup(0)]],
+                           uint p [[thread_position_in_grid]]) {
+    t[p & 31] = p;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[p] = t[(p + 1) & 31];
+}

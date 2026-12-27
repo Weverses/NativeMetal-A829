@@ -2215,6 +2215,80 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
     printf("PASS: BC1-BC7 textures, 4080x240 BC7 atlas uploads, views, mips and block blits\n");
 }
 
+static void test_regroup_direct_grid(id<MTLDevice> dev) {
+    if (!nmv2_mock_is_a829()) return;
+    auto fn = make_synthetic_ir3_function(dev, @"regroup_grid", MTLFunctionTypeKernel);
+    const BOOL independent = YES;
+    set_ivar_bytes(fn, "_csGroupIndependent", &independent, sizeof(independent));
+    auto pso = [dev newComputePipelineStateWithFunction:fn error:nullptr];
+    auto queue = [dev newCommandQueue];
+    assert(pso && queue);
+    const char *toggle = getenv("NM_CS_REGROUP");
+    const bool on = !toggle || *toggle != '0';
+    auto check = [&](MTLSize grid, MTLSize requested, MTLSize chosen, bool uniform, bool indirect = false) {
+        auto cb = [queue commandBuffer];
+        auto e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        if (indirect) {
+            uint32_t args[] = {0, 7, 3, 1};
+            auto b = [dev newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
+            [e dispatchThreadgroupsWithIndirectBuffer:b indirectBufferOffset:4 threadsPerThreadgroup:requested];
+        } else if (uniform) {
+            [e dispatchThreadgroups:MTLSizeMake(grid.width/requested.width, grid.height/requested.height,
+                                               grid.depth/requested.depth) threadsPerThreadgroup:requested];
+        } else {
+            [e dispatchThreads:grid threadsPerThreadgroup:requested];
+        }
+        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        std::vector<uint32_t> words(8192);
+        uint32_t wc = 0, nd[8] = {}, groups[3] = {}, seen = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, words.data(), words.size(), &wc));
+        const auto base = SP_CS_NDRANGE_0(A7XX, .dword=0u).reg;
+        const auto last = SP_CS_NDRANGE_7(A7XX, .dword=0u).reg;
+        for (uint32_t i=0; i<wc;) {
+            const uint32_t h = words[i++], type = h >> 28, n = h & (type == 4 ? 0x7fu : 0x7fffu);
+            assert((type == 4 || type == 7) && i+n <= wc);
+            if (type == 4) {
+                for (uint32_t k=0; k<n; ++k) {
+                    const uint32_t reg = ((h >> 8) & 0x3ffffu) + k;
+                    const uint32_t j = reg == last ? 7u : reg-base;
+                    if (j < 8) { nd[j] = words[i+k]; seen |= 1u << j; }
+                }
+            } else if (((h>>16)&0x7f) == CP_EXEC_CS) {
+                assert(n==4 && !indirect);
+                memcpy(groups, words.data()+i+1, sizeof(groups));
+            }
+            i += n;
+        }
+        const MTLSize t = on && !indirect ? chosen : requested;
+        assert((seen & 1u) && nd[0] == SP_CS_NDRANGE_0(A7XX, .kerneldim=3,
+            .localsizex=uint32_t(t.width-1), .localsizey=uint32_t(t.height-1), .localsizez=uint32_t(t.depth-1)).value);
+        if (indirect) return;
+        assert(seen == 255 && nd[1]==grid.width && nd[3]==grid.height && nd[5]==grid.depth);
+        assert(nd[2]==0 && nd[4]==0 && nd[6]==0);
+        const uint32_t local[] = {uint32_t(t.width), uint32_t(t.height), uint32_t(t.depth)};
+        for (unsigned axis=0; axis<3; ++axis) {
+            const uint32_t tail = ((nd[7] >> (2 + 10*axis)) & 1023u) + 1;
+            assert(tail <= local[axis] && groups[axis]);
+            std::vector<unsigned> hits(nd[1+axis*2]);
+            for (unsigned g=0; g<groups[axis]; ++g)
+                for (unsigned l=0; l<(g+1==groups[axis] ? tail : local[axis]); ++l)
+                    ++hits.at(g*local[axis]+l);
+            // Cartesian product of three independently exact covers.
+            for (auto h : hits) assert(h==1);
+        }
+    };
+    check({65537,1,1}, {1,1,1}, {256,1,1}, false);
+    check({4128,1,1}, {32,1,1}, {128,1,1}, true);
+    check({32,72,1}, {32,8,1}, {8,8,1}, true);
+    check({137,71,1}, {4,8,1}, {16,16,1}, false);
+    check({129,33,5}, {1,8,4}, {8,8,4}, false);
+    check({3,1,1}, {1024,1,1}, {64,1,1}, false);
+    check({0,0,0}, {32,1,1}, {}, false, true);
+    printf("PASS: direct grid regroup %s, PM4 local/last sizes, offsets, exact coverage and indirect exclusion\n", on?"on":"off");
+}
+
 static void test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy(id<MTLDevice> dev) {
     id<MTLFunction> fnDefault = make_synthetic_ir3_function(dev, @"test_nonuniform_cs", MTLFunctionTypeKernel);
     NSError *err = nil;
@@ -6576,6 +6650,7 @@ int main() {
         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
+        NMV2_RUN_TEST(test_regroup_direct_grid, dev);
         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);

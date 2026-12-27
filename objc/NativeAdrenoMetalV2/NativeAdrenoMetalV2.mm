@@ -10155,6 +10155,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     uint32_t _csNumWorkgroupsConstid;
     uint32_t _csMaxWaves;
     BOOL _csHasBarrier;
+    BOOL _csGroupIndependent;
     // Graphics VS/FS linkage metadata (initialized to 0xFC/255 in -init so r0.x==0 is valid, #199.2).
     uint32_t _vpcStride;
     uint32_t _posLoc;
@@ -10364,6 +10365,7 @@ struct NMV2ArgBufTable {
     uint32_t _wgoffsetConstid;
     uint32_t _maxWaves;
     BOOL _hasBarrier;
+    BOOL _canRegroup;
     int32_t _constsUboIdx;
     uint32_t _constantDataOffset;
     uint32_t _constantDataSize;
@@ -17922,6 +17924,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_csNumWorkgroupsConstid = r.cs_num_workgroups_constid;
         fn->_csMaxWaves = r.max_waves;
         fn->_csHasBarrier = ((r.flags & NM_AIR_REFL_CS_HAS_BARRIER) != 0u);
+        fn->_csGroupIndependent = (r.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT) != 0u;
 
         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
         fn->_vfdInstanceRegid = r.vs_instance_id_regid;
@@ -19456,6 +19459,7 @@ static void nm_v2_copy_compiled_shader_state(NMV2Function *dst, NMV2Function *sr
     dst->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
     dst->_csMaxWaves = src->_csMaxWaves;
     dst->_csHasBarrier = src->_csHasBarrier;
+    dst->_csGroupIndependent = src->_csGroupIndependent;
     dst->_vpcStride = src->_vpcStride;
     dst->_posLoc = src->_posLoc;
     dst->_psizeLoc = src->_psizeLoc;
@@ -28085,6 +28089,52 @@ static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePi
 }
 #endif
 
+// A829: 16 groups fit per SP. Two or more waves per group on a large
+// grid; for short jobs keep at least 32 groups whenever the grid permits.
+// Preserve the caller's shape as a starting point, not as a grid bound.
+static void nm_v2_regroup(MTLSize &groups, MTLSize &exact, MTLSize &local, NSUInteger limit) {
+    if (!local.width || !local.height || !local.depth ||
+        local.width > 1024 || local.height > 1024 || local.depth > 64 ||
+        local.width * local.height * local.depth > limit || limit < 64) return;
+    MTLSize grid = exact;
+    if (!grid.width) {
+        if (groups.width > UINT32_MAX / local.width || groups.height > UINT32_MAX / local.height ||
+            groups.depth > UINT32_MAX / local.depth) return;
+        grid = MTLSizeMake(groups.width * local.width, groups.height * local.height, groups.depth * local.depth);
+    }
+    if (!grid.width || !grid.height || !grid.depth ||
+        grid.width > UINT32_MAX || grid.height > UINT32_MAX || grid.depth > UINT32_MAX) return;
+
+    // Saturate before multiplying: a grid dimension itself may occupy all 32 bits.
+    const NSUInteger count = MIN(grid.width, 8192u) * MIN(grid.height, 8192u) * MIN(grid.depth, 8192u);
+    const NSUInteger target = count >= 8192 && limit >= 256 ? 256 :
+                              count >= 4096 && limit >= 128 ? 128 : 64;
+    auto floorPow2 = [](NSUInteger n) -> NSUInteger { return 1u << (31 - __builtin_clz((uint32_t)n)); };
+    NSUInteger x = floorPow2(MIN(local.width, grid.width));
+    NSUInteger y = floorPow2(MIN(local.height, grid.height));
+    NSUInteger z = floorPow2(MIN(local.depth, grid.depth));
+    while (x * y * z > target) {
+        if (z >= x && z >= y) z /= 2;
+        else if (y >= x) y /= 2;
+        else x /= 2;
+    }
+    while (x * y * z < target) {
+        const bool growX = 2 * x <= grid.width, growY = 2 * y <= grid.height;
+        // A 2D tile approaches 16x16, breaking ties in favour of neighbouring x reads.
+        if (growX && (!growY || x <= y)) x *= 2;
+        else if (growY) y *= 2;
+        else if (2 * z <= MIN(grid.depth, 64u)) z *= 2;
+        else if (grid.height > y && grid.width <= x) y *= 2;
+        else x *= 2; // The whole grid may be smaller than one wave.
+    }
+    if (x == local.width && y == local.height && z == local.depth) return;
+    local = MTLSizeMake(x, y, z);
+    groups = MTLSizeMake(1 + (grid.width - 1) / x, 1 + (grid.height - 1) / y, 1 + (grid.depth - 1) / z);
+    // Even a previously uniform dispatch can have a partial last group now.
+    // Feed the same exact extent to the driver parameters and NDRANGE_7.
+    exact = grid;
+}
+
 @implementation NMV2ComputeCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -28732,6 +28782,10 @@ static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePi
         return;
     }
     NMV2ComputePipelineState *origPipe = _pipeline;
+    if (!indirectBuf && origPipe->_canRegroup) {
+        nm_v2_regroup(threadgroupsPerGrid, nonUniformThreads, threadsPerThreadgroup,
+                      origPipe.maxTotalThreadsPerThreadgroup);
+    }
     NMV2ComputePipelineState *activePipe = origPipe;
     if (!origPipe->_isTpgSpecialized && origPipe->_pvtmemSizePerItem != 0u &&
         origPipe->_hasAirCompiled && origPipe->_function) {
@@ -39424,7 +39478,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_sharedSizeBytes, fn->_shaderFlags,
             fn->_pvtmemSizeBytes, fn->_pvtmemPerWave ? 1u : 0u,
             fn->_csLocalIdRegid, fn->_csWgidConstid, fn->_csWgsizeConstid,
-            fn->_csNumWorkgroupsConstid, fn->_csMaxWaves, fn->_csHasBarrier ? 1u : 0u,
+            fn->_csNumWorkgroupsConstid, fn->_csMaxWaves,
+            (fn->_csHasBarrier ? 1u : 0u) | (fn->_csGroupIndependent ? 2u : 0u),
             fn->_immConstOffsetVec4,
             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
             (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u),
@@ -39558,6 +39613,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_wgoffsetConstid = fn->_csNumWorkgroupsConstid;
     pso->_maxWaves = fn->_csMaxWaves;
     pso->_hasBarrier = fn->_csHasBarrier;
+    static const bool regroup = [] {
+        const char *e = getenv("NM_CS_REGROUP");
+        return !e || e[0] != '0';
+    }();
+    pso->_canRegroup = regroup && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID &&
+        fn->_csGroupIndependent && !hasLocalOverride;
     pso->_constsUboIdx = fn->_constsUboIdx;
     pso->_constantDataOffset = fn->_constantDataOffset;
     pso->_constantDataSize = fn->_constantDataSize;
