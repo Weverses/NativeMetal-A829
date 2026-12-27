@@ -646,7 +646,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_one("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
         if (env_one("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
         if (env_off("NM_AIR_NO_ALIAS")) tag += "-nonoalias";
-        if (const char *tree = std::getenv("NM_AIR_ARRAY_TREE_MAX")) tag += std::string("-tree") + tree;
+        if (env_off("NM_AIR_ARRAY_REGISTERS")) tag += "-noarrreg";
         // The cache owns both code and reflection. Even narrowing just the
         // access mask changes which hazards the planner sees after a warm hit.
         if (env_on("NM_AIR_FORCE_SAFE_DELAY")) tag += "-safedelay";
@@ -2752,6 +2752,14 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
         nm::air::LoweringResult flat = nm::air::compile_air_entry_to_ir3(
             ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
         if (flat.status == NM_AIR_OK) res = std::move(flat);
+    }
+    if (res.meta.arrays_in_registers && (res.status != NM_AIR_OK || res.reflection.pvtmem_size_bytes)) {
+        // An array occupies its registers from the first to the last access. Where that makes the shader spill, take the trees.
+        lopts.array_trees = true;
+        nm::air::LoweringResult trees = nm::air::compile_air_entry_to_ir3(
+            ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+        if (trees.status == NM_AIR_OK && (res.status != NM_AIR_OK ||
+            trees.reflection.pvtmem_size_bytes < res.reflection.pvtmem_size_bytes)) res = std::move(trees);
     }
 
     if (res.status != NM_AIR_OK) {

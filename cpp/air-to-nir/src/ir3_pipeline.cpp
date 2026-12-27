@@ -5880,9 +5880,102 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
     return changed;
 }
 
+// Local arrays that are indexed at run time. Relative addressing (`r<a0.x + K>`) reaches an element in two or three
+// instructions, whatever the length of the array. A tree of compares and selects costs about one instruction per element,
+// for every access: 20 to 45 for each push and pop of a traversal stack with 32 entries.
+//
+// Trees remain for arrays of up to four elements; for elements that are not 32 bits wide, because half arrays overlap full
+// registers (MERGEDREGS) and upstream has met wrong code there; for arrays of arrays and structures; and beyond a budget of
+// 64 words, so that the shader keeps registers for everything else. Arrays above 128 elements stay in private memory.
+// An index out of range is clamped: a tree ends at its last element too, a register beyond the array belongs to somebody else.
+struct LocalArrayUse {
+    unsigned words = 0;      // 0: not suited for relative addressing
+    unsigned tree_len = 0;   // the longest indexed dimension of one access
+};
+
+bool lower_local_arrays(nir_shader *nir, bool registers, bool &out_in_registers) {
+    constexpr unsigned kTreeMax = 128, kTreeSmall = 4, kRegisterWords = 64;
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    if (!registers || !impl) return nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, kTreeMax);
+
+    std::vector<std::pair<nir_variable *, LocalArrayUse>> uses;
+    std::vector<nir_deref_instr *> indexed;
+    bool unknown = false;
+    nir_foreach_block (block, impl) {
+        nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_deref) continue;
+            nir_deref_instr *leaf = nir_instr_as_deref(instr);
+            if (!nir_deref_mode_is(leaf, nir_var_function_temp)) continue;
+            unsigned len = 1, dims = 0;
+            nir_deref_instr *d = leaf;
+            for (; d && d->deref_type != nir_deref_type_var; d = nir_deref_instr_parent(d)) {
+                if (d->deref_type == nir_deref_type_cast) break;
+                if (d->deref_type != nir_deref_type_array) continue;
+                ++dims;
+                if (!nir_src_is_const(d->arr.index)) len *= glsl_get_length(nir_deref_instr_parent(d)->type);
+            }
+            if (!d || d->deref_type != nir_deref_type_var) { unknown = true; continue; }
+            if (len == 1) continue;
+            auto it = std::find_if(uses.begin(), uses.end(), [&](const auto &u) { return u.first == d->var; });
+            if (it == uses.end()) {
+                LocalArrayUse use;
+                const glsl_type *type = d->var->type;
+                if (glsl_type_is_array(type)) {
+                    const glsl_type *elem = glsl_get_array_element(type);
+                    const unsigned n = glsl_get_length(type);
+                    if (glsl_type_is_vector_or_scalar(elem) && !glsl_type_is_boolean(elem) && glsl_get_bit_size(elem) == 32 &&
+                        n > kTreeSmall && n * glsl_get_vector_elements(elem) <= kRegisterWords)
+                        use.words = n * glsl_get_vector_elements(elem);
+                }
+                it = uses.insert(uses.end(), {d->var, use});
+            }
+            it->second.tree_len = std::max(it->second.tree_len, len);
+            if (leaf->deref_type == nir_deref_type_array && !nir_src_is_const(leaf->arr.index)) {
+                if (dims != 1 || leaf->arr.index.ssa->bit_size != 32) it->second.words = 0;
+                else indexed.push_back(leaf);
+            }
+        }
+    }
+    if (unknown || uses.empty()) return nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, kTreeMax);
+
+    // The small arrays first: they gain as much per access and leave more room.
+    std::stable_sort(uses.begin(), uses.end(), [](const auto &a, const auto &b) { return a.second.words < b.second.words; });
+    struct set *trees = _mesa_pointer_set_create(nullptr);
+    std::unordered_set<nir_variable *> kept;
+    unsigned words = 0;
+    for (auto &[var, use] : uses) {
+        if (use.words && words + use.words <= kRegisterWords) {
+            words += use.words;
+            kept.insert(var);
+        } else if (use.tree_len <= kTreeMax) {
+            _mesa_set_add(trees, var);
+        }
+    }
+    if (!kept.empty()) {
+        struct hash_table *ranges = _mesa_pointer_hash_table_create(nullptr);
+        nir_builder b = nir_builder_create(impl);
+        for (nir_deref_instr *d : indexed) {
+            nir_variable *var = nir_deref_instr_get_variable(d);
+            if (!kept.count(var)) continue;
+            const unsigned n = glsl_get_length(var->type);
+            nir_def *index = d->arr.index.ssa;
+            if (nir_unsigned_upper_bound(nir, ranges, nir_get_scalar(index, 0)) < n) continue;
+            b.cursor = nir_before_instr(&d->instr);
+            nir_src_rewrite(&d->arr.index, nir_umin_imm(&b, index, n - 1u));
+        }
+        _mesa_hash_table_destroy(ranges, nullptr);
+        nir_progress(true, impl, nir_metadata_control_flow);
+        out_in_registers = true;
+    }
+    const bool progress = trees->entries != 0 && nir_lower_indirect_var_derefs_to_if_else_trees(nir, trees);
+    _mesa_set_destroy(trees, nullptr);
+    return progress;
+}
+
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write, uint32_t chip_id,
-                             bool *out_used_shfl_deriv, BufferReadPolicy policy) {
+                             bool *out_used_shfl_deriv, BufferReadPolicy policy,
+                             bool array_trees, bool &out_arrays_in_registers) {
     nir_lower_continue_constructs(nir);
     promote_readonly_ssbo_can_reorder(nir, policy);
     mark_readonly_global_loads(nir, policy);
@@ -6112,14 +6205,13 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         if (!progress) break;
     }
 
-    // Lower runtime-indexed local arrays up to 128 elements to if-else trees (eliminates
-    // MERGEDREGS half-reg `r<a0.x + K>` hazards and avoids private-memory spilling on FP32 arrays).
     if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
-        static const unsigned s_tree_max = []() -> unsigned {
-            const char *e = std::getenv("NM_AIR_ARRAY_TREE_MAX");
-            return e && e[0] ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 128u;
+        static const bool s_array_registers = []() {
+            const char *e = std::getenv("NM_AIR_ARRAY_REGISTERS");
+            return !e || e[0] != '0';
         }();
-        if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, s_tree_max)) {
+        const bool gen2 = chip_id == NM_AIR_CHIP_ADRENO_829 || chip_id == NM_AIR_CHIP_ADRENO_840;
+        if (lower_local_arrays(nir, s_array_registers && gen2 && !array_trees, out_arrays_in_registers)) {
             nir_opt_deref(nir);
             nir_opt_copy_prop_vars(nir);
             nir_opt_dead_write_vars(nir);
@@ -11315,7 +11407,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     bool used_shfl_deriv = false;
     const BufferReadPolicy policy{res.meta.buffers_no_alias, opts.alias_mode == 0};
     if (!run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
-                                 chip_id, &used_shfl_deriv, policy)) {
+                                 chip_id, &used_shfl_deriv, policy, opts.array_trees, res.meta.arrays_in_registers)) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);

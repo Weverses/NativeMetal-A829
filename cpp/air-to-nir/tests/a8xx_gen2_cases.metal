@@ -156,3 +156,27 @@ kernel void mul_hi_all(device const uint4 *a [[buffer(0)]], device const uint4 *
     s[i] = mulhi(int4(a[i]), int4(b[i]));
     h[i] = mulhi(ushort4(a[i]), ushort4(b[i])) + ushort4(mulhi(short4(a[i]), short4(b[i])));
 }
+
+// Local arrays indexed at run time: a stack, a table of vectors, one too large for registers, one with half elements.
+kernel void array_stack(device const uint *a [[buffer(0)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    uint stack[32], sp = 0, sum = 0;
+    for (uint k = 0; k < 200; k++) {
+        const uint v = a[i * 200 + k];
+        if (v & 1) stack[sp++ & 31] = v; else if (sp) sum = sum * 31 + stack[--sp & 31];
+    }
+    out[i] = sum + stack[a[i]]; // the last index is not bounded
+}
+kernel void array_table(device const uint *a [[buffer(0)]], device float4 *out [[buffer(1)]], device const float4 *t [[buffer(2)]],
+                        uint i [[thread_position_in_grid]]) {
+    float4 p[8], s = 0;
+    for (uint k = 0; k < 8; k++) p[k] = t[i * 8 + k];
+    for (uint k = 0; k < 9; k++) s = s * 0.5f + p[a[i * 9 + k] & 7];
+    out[i] = s;
+}
+kernel void array_large(device const uint *a [[buffer(0)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    uint h[100];
+    for (uint k = 0; k < 100; k++) h[k] = a[k];
+    uint s = i;
+    for (uint k = 0; k < 40; k++) { s = h[s % 100] + k; h[(s >> 3) % 100] ^= s; }
+    out[i] = s;
+}
