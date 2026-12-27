@@ -3650,9 +3650,25 @@ bool cf_list_has_only_simple_alu_or_const(nir_block *blk) {
     return true;
 }
 
+// Count work that grows with each copy. Register pressure is estimated in
+// scalar words here; the existing post-RA retry also checks actual waves/spill.
+struct CountedLoopCost {
+    unsigned instructions = 0, loads = 0, words = 0, carried = 0, branches = 0;
+    bool cacheable = true, split_latch = false;
+
+    unsigned factor() const {
+        if (!cacheable || !loads || loads > 4 || instructions > 44 || branches > 2) return 0;
+        for (unsigned k : {4u, 2u}) {
+            if (instructions * k <= 96 && loads * k <= 8 && carried + words * k <= 24)
+                return k;
+        }
+        return 0;
+    }
+};
+
 bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                               bool &out_break_in_then, bool &out_bottom_tested,
-                              bool ro_only, unsigned max_inner_ifs, unsigned max_loads) {
+                              bool ro_only, unsigned max_inner_ifs, unsigned max_loads, CountedLoopCost &cost) {
     out_exit_if = nullptr;
     out_break_in_then = false;
     out_bottom_tested = false;
@@ -3703,9 +3719,27 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
             nir_foreach_instr (ins, b) {
                 if (ins->type == nir_instr_type_jump) return false;
                 if (ins->type == nir_instr_type_call) return false;
-                if (ins->type == nir_instr_type_tex) ++load_cnt;
+                if (ins->type == nir_instr_type_phi && b == nir_loop_first_block(loop)) {
+                    const auto &def = nir_instr_as_phi(ins)->def;
+                    cost.carried += def.num_components * (def.bit_size > 32 ? 2 : 1);
+                }
+                if (ins->type == nir_instr_type_tex) {
+                    const auto *tex = nir_instr_as_tex(ins);
+                    cost.cacheable &= tex->op == nir_texop_txf || tex->op == nir_texop_tex || tex->op == nir_texop_txl;
+                    cost.words += tex->def.num_components;
+                    ++load_cnt;
+                }
                 if (ins->type == nir_instr_type_intrinsic) {
-                    const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
+                    auto *intr = nir_instr_as_intrinsic(ins);
+                    const nir_intrinsic_op op = intr->intrinsic;
+                    if (op == nir_intrinsic_load_ssbo) {
+                        const auto access = nir_intrinsic_access(intr);
+                        cost.cacheable &= (access & ACCESS_CAN_REORDER) && !(access & (ACCESS_COHERENT | ACCESS_VOLATILE));
+                        cost.words += intr->def.num_components * (intr->def.bit_size > 32 ? 2 : 1);
+                    } else if (op != nir_intrinsic_bindless_resource_ir3 && op != nir_intrinsic_load_ubo) {
+                        // In particular, no speculative pointer loads or subgroup operations.
+                        cost.cacheable = false;
+                    }
                     if (op == nir_intrinsic_barrier ||
                         op == nir_intrinsic_demote ||
                         op == nir_intrinsic_demote_if ||
@@ -3752,7 +3786,10 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
     };
 
     if (!inspect(&loop->body, true)) return false;
-    const unsigned max_instr = ro_only ? 36u : 48u;
+    cost.instructions = instr_cnt;
+    cost.loads = load_cnt;
+    cost.branches = inner_if_cnt;
+    const unsigned max_instr = ro_only ? 44u : 48u;
     if (top_exits.size() != 1 || load_cnt == 0u || load_cnt > max_loads ||
         instr_cnt < 3u || instr_cnt > max_instr) return false;
     out_exit_if = top_exits[0];
@@ -3769,13 +3806,29 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
     }
 
     nir_cf_node *prev_if = nir_cf_node_prev(&out_exit_if->cf_node);
-    if (!prev_if || prev_if != &nir_loop_first_block(loop)->cf_node) return false;
-    if (!cf_list_has_only_simple_alu_or_const(nir_cf_node_as_block(prev_if))) return false;
+    if (!prev_if || prev_if->type != nir_cf_node_block) return false;
+    if (prev_if != &nir_loop_first_block(loop)->cf_node ||
+        !cf_list_has_only_simple_alu_or_const(nir_cf_node_as_block(prev_if))) {
+        // LLVM sometimes leaves only the increment after the break. The
+        // compared phi is then the pre-increment value, not a loop guard.
+        if (!next_after_if || next_after_if->type != nir_cf_node_block ||
+            !nir_cf_node_is_last(next_after_if) ||
+            !cf_list_has_only_simple_alu_or_const(nir_cf_node_as_block(next_after_if))) return false;
+        cost.split_latch = true;
+        out_bottom_tested = true;
+        return true;
+    }
     out_bottom_tested = false;
     return true;
 }
 
-bool opt_partial_unroll_4x(nir_shader *nir) {
+bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
+    static const bool enable_counted = [] {
+        const char *e = std::getenv("NM_AIR_LOOPS");
+        return !e || e[0] != '0';
+    }();
+    const bool gen2 = enable_counted && (chip_id == NM_AIR_CHIP_ADRENO_829 || chip_id == NM_AIR_CHIP_ADRENO_840);
+    unsigned growth_budget = 320;
     static const bool s_enable_all = []() {
         const char *e = std::getenv("NM_AIR_OPT_UNROLL4");
         return e && e[0] == '1';
@@ -3965,8 +4018,11 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             nir_if *exit_if = nullptr;
             bool break_in_then = false;
             bool bottom_tested = false;
-            if (!check_unroll_loop_safety(loop, exit_if, break_in_then, bottom_tested,
-                                          ro_only, max_inner_ifs, max_loads)) continue;
+            if (nir_loop_has_continue_construct(loop)) continue;
+            CountedLoopCost cost;
+            if (!check_unroll_loop_safety(loop, exit_if, break_in_then, bottom_tested, ro_only,
+                                          gen2 ? std::max(2u, max_inner_ifs) : max_inner_ifs,
+                                          gen2 ? std::max(4u, max_loads) : max_loads, cost)) continue;
 
             nir_def *cond_def = exit_if->condition.ssa;
             bool has_inot = false;
@@ -3980,7 +4036,6 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             }
             if (!cins || cins->type != nir_instr_type_alu) continue;
             nir_alu_instr *cmp_alu = nir_instr_as_alu(cins);
-            if (cmp_alu->src[0].swizzle[0] != 0 || cmp_alu->src[1].swizzle[0] != 0) continue;
             const nir_op cmp_op = cmp_alu->op;
             if (cmp_op != nir_op_ieq && cmp_op != nir_op_ine &&
                 cmp_op != nir_op_ult && cmp_op != nir_op_uge &&
@@ -3989,9 +4044,22 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 cmp_alu->src[1].src.ssa->bit_size != 32) continue;
 
             const bool break_when_true = (break_in_then != has_inot);
-            nir_def *lhs = cmp_alu->src[0].src.ssa;
-            nir_def *rhs = cmp_alu->src[1].src.ssa;
-            if (!def_strictly_dominates_block(rhs, pre_blk)) continue;
+            const bool counted = gen2 && ((cmp_op == nir_op_ieq && break_when_true) ||
+                                          (cmp_op == nir_op_ine && !break_when_true));
+            if (!counted && (cost.split_latch || cost.branches > max_inner_ifs || cost.loads > max_loads ||
+                             (ro_only && cost.instructions > 36u))) continue;
+            // LLVM can commute the operands, or materialize a literal bound
+            // inside the latch. Read only the component the comparison used.
+            auto invariant = [&](const nir_alu_src &src) {
+                return def_strictly_dominates_block(src.src.ssa, pre_blk) ||
+                       (counted && nir_src_is_const(src.src));
+            };
+            unsigned iv_side = counted && invariant(cmp_alu->src[0]) ? 1u : 0u;
+            auto &limit = cmp_alu->src[1u - iv_side];
+            if (!invariant(limit) || cmp_alu->src[iv_side].swizzle[0] != 0 ||
+                (!counted && limit.swizzle[0] != 0)) continue;
+            nir_def *lhs = cmp_alu->src[iv_side].src.ssa;
+            nir_def *rhs = limit.src.ssa;
 
             nir_phi_instr *matched_phi = nullptr;
             nir_def *init_def = nullptr;
@@ -4018,7 +4086,7 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 else if (balu->src[1].src.ssa == &phi->def) sdef = balu->src[0].src.ssa;
                 if (!sdef || nir_def_instr(sdef)->type != nir_instr_type_load_const) continue;
                 uint32_t sv = nir_instr_as_load_const(nir_def_instr(sdef))->value[0].u32;
-                if (sv == 0 || sv > 1024 || (sv & (sv - 1u)) != 0u) continue;
+                if (sv == 0 || (!counted && sv > 1024) || (sv & (sv - 1u)) != 0u) continue;
 
                 bool is_pre_inc = false;
                 if (bottom_tested) {
@@ -4041,10 +4109,12 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 break;
             }
             if (!matched_phi) continue;
-            if (gate_ro_noif && !loop_eligible_for_ro_noif_unroll(loop, matched_phi)) continue;
-
             uint32_t unroll_k = 4u;
-            if (gate_ro_noif) {
+            if (counted) {
+                unroll_k = cost.factor();
+                if (!unroll_k || cost.instructions * unroll_k > growth_budget) continue;
+            } else if (gate_ro_noif) {
+                if (!loop_eligible_for_ro_noif_unroll(loop, matched_phi)) continue;
                 static const uint32_t s_wide_factor = []() -> uint32_t {
                     const char *e = std::getenv("NM_AIR_UNROLL_RO_WIDE_FACTOR");
                     if (e && e[0] == '4') return 4u;
@@ -4084,8 +4154,8 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 }
             }
 
-            // Build dynamic trip count in pre_blk with 64-bit overflow guard when step_val > 1
-            // and reject ieq/ine on bottom-tested post-increment loops (wraparound hazard).
+            // Compute the number of whole groups before the original loop.
+            // That loop still evaluates the original condition on the tail.
             b.cursor = nir_after_block_before_jump(pre_blk);
             auto ceil_div_pow2_step = [&](nir_def *span32) -> nir_def * {
                 if (step_shift == 0u) return span32;
@@ -4093,7 +4163,26 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 return nir_u2u32(&b, nir_ushr_imm(&b, num64, step_shift));
             };
             nir_def *trips = nullptr;
-            if (bottom_tested && !cmp_pre_inc) {
+            if (counted) {
+                if (nir_src_is_const(limit.src))
+                    rhs = nir_imm_int(&b, nir_instr_as_load_const(nir_def_instr(rhs))->value[limit.swizzle[0]].u32);
+                else
+                    rhs = nir_channel(&b, rhs, limit.swizzle[0]);
+                nir_def *span = nir_isub(&b, rhs, init_def);
+                nir_def *valid = nir_uge(&b, rhs, init_def);
+                nir_def *count = span;
+                if (step_shift) {
+                    valid = nir_iand(&b, valid, nir_ieq_imm(&b, nir_iand_imm(&b, span, step_val - 1u), 0));
+                    count = nir_ushr_imm(&b, span, step_shift);
+                }
+                if (cmp_pre_inc) count = nir_iadd_imm(&b, count, 1);
+                // A zero count can denote 2^32 iterations. A non-dividing
+                // distance may never reach the bound. In either case, one
+                // tail iteration as a sentinel enters the untouched loop
+                // with the original phis and lets its own exit decide.
+                valid = nir_iand(&b, valid, nir_ine_imm(&b, count, 0));
+                trips = nir_bcsel(&b, valid, count, nir_imm_int(&b, 1));
+            } else if (bottom_tested && !cmp_pre_inc) {
                 if ((cmp_op == nir_op_ult && !break_when_true) ||
                     (cmp_op == nir_op_uge && break_when_true)) {
                     nir_def *more = nir_ult(&b, init_def, rhs);
@@ -4165,7 +4254,15 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 nir_instr_remove(&ephi->instr);
             }
 
-            nir_lower_phis_to_regs_block(header_blk, true);
+            if (counted) {
+                growth_budget -= cost.instructions * unroll_k;
+                foreach_list_typed (nir_cf_node, node, node, &loop->body) {
+                    if (node->type == nir_cf_node_block)
+                        nir_lower_phis_to_regs_block(nir_cf_node_as_block(node), true);
+                }
+            } else {
+                nir_lower_phis_to_regs_block(header_blk, true);
+            }
             nir_instr *last_j = nir_block_last_instr(nir_loop_last_block(loop));
             if (last_j && last_j->type == nir_instr_type_jump) {
                 nir_instr_remove(last_j);
@@ -11324,7 +11421,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
         }
-        if (opt_partial_unroll_4x(nir)) {
+        if (opt_partial_unroll_4x(nir, chip_id)) {
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
             nir_opt_peephole_select_options unroll_peep{};
