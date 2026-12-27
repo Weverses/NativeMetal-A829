@@ -508,13 +508,25 @@ static Quality compare(const Plan &p, NSArray<MPSGraphTensorData *> *gpu, NSArra
 // `opd-npu bench DSP_DIRECTORY plans NAME`: the plan, its converted weights,
 // the inputs of this call and Metal's answer. That is the program's data, so
 // only whoever starts the program can ask for it. Nothing is overwritten.
-static void exportGraph(const Bindings &b, const Plan &p, NSArray<MPSGraphTensorData *> *answers, uint64_t graph) {
-    static const char *directory = getenv("NM_NPU_EXPORT");
-    if (!directory || !*directory || b.matrix) return;
-    auto base = [NSString stringWithFormat:@"%s/graph%llu",directory,graph];
+// The .spans file comes last and only if all others were written.
+static void exportGraph(const Bindings &b, const Plan &p, NSArray<MPSGraphTensorData *> *answers,
+                        uint64_t graph, size_t specialization) {
+    static NSString *directory = [] () -> NSString * {
+        const char *path = getenv("NM_NPU_EXPORT");
+        if (!path || !*path) return nil;
+        return [NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)];
+    }();
+    if (!directory || b.matrix) return;
+    auto name = [NSString stringWithFormat:@"p%d-graph%llu-%zu",getpid(),graph,specialization];
+    auto base = [directory stringByAppendingPathComponent:name];
+    bool complete = true;
     auto save = [&](NSString *suffix, const void *bytes, size_t n) {
         auto data = [NSData dataWithBytesNoCopy:(void *)bytes length:n freeWhenDone:NO];
-        [data writeToFile:[base stringByAppendingString:suffix] options:NSDataWritingWithoutOverwriting error:nil];
+        NSError *error = nil;
+        if (complete && ![data writeToFile:[base stringByAppendingString:suffix] options:NSDataWritingWithoutOverwriting error:&error]) {
+            fprintf(stderr,"NM_NPU_EXPORT %s: %s\n",name.UTF8String,error.localizedDescription.UTF8String);
+            complete = false;
+        }
     };
     auto table = [NSMutableString string];
     save(@".plan",p.wire.data(),p.wire.size());
@@ -594,7 +606,7 @@ static id runBound(id owner, const Bindings &b, Original original, uint64_t star
                 return reference;
             }
             d.operators = r.plan.ops;
-            exportGraph(b,r.plan,outputs,d.graph);
+            exportGraph(b,r.plan,outputs,d.graph,cache->entries.size());
             r.profile.weight_bytes = uint32_t(r.plan.weights.size());
             r.profile.scratch_bytes = r.plan.scratch;
             r.profile.arena_bytes = r.plan.arena;
@@ -693,8 +705,10 @@ static bool sameState(id a, id b, const char *except) {
             if (!strcmp(ivar_getName(list[i]),except)) continue;
             if (!type || !*type || *type == 'b') return false;
             if (*type == '@' || *type == '#') {
+                // Compare values only within the class of the framework's own
+                // default. Anything else could run the program's isEqual:.
                 id x = object_getIvar(a,list[i]), y = object_getIvar(b,list[i]);
-                if (x != y && ![x isEqual:y]) return false;
+                if (x != y && (!x || !y || object_getClass(x) != object_getClass(y) || ![x isEqual:y])) return false;
                 continue;
             }
             NSUInteger size = 0;
@@ -751,12 +765,11 @@ static bool synchronous(const Call &c) {
 }
 // Once per graph: how the program calls it and where its tensors live.
 // It explains a graph that stays on Metal before any plan exists.
-static void describeCall(const Call &c) {
+static void describeCall(const Call &c, bool served) {
     static char seen;
-    if (!stats || !(c.kind == Kind::Graph || c.kind == Kind::Executable) ||
-        objc_getAssociatedObject(c.receiver,&seen)) return;
+    if (!stats || objc_getAssociatedObject(c.receiver,&seen)) return;
     objc_setAssociatedObject(c.receiver,&seen,@YES,OBJC_ASSOCIATION_RETAIN);
-    if (!synchronous(c)) {
+    if (!served) {
         fprintf(stderr,"NM_NPU_CALL graph=%llu api=%s descriptor=%s\n",routes(c.receiver)->graph,
                 sel_getName(c.selector),c.descriptor ? "other" : "none");
         return;
@@ -806,23 +819,21 @@ static id route(const Call &c, Original original) {
         report(d,reason);
         return original();
     };
-    describeCall(c);
     if (c.kind == Kind::Matrix || c.kind == Kind::NDMatrix) {
         if (deferMatrix(c)) return nil;
         flush(c.queue);
         return fallback("matrix-layout-or-order");
     }
-    if (!synchronous(c) || [c.operations count])
+    const bool served = synchronous(c) && ![c.operations count];
+    describeCall(c,served);
+    if (!served)
         return fallback("async-encode-or-descriptor");
     if (object_getClass(c.receiver) != objc_getClass(c.kind == Kind::Graph ? "MPSGraph" : "MPSGraphExecutable") ||
         !([(MPSGraph *)c.receiver options] & MPSGraphOptionsSynchronizeResults)) return fallback("receiver-or-sync");
     id<MTLCommandQueue> q = c.queue;
     if (!q || object_getClass(q) != queueClass || q.device != selectedDevice) return fallback("device");
     auto start = now();
-    if (!idle()) {
-        if (!settle(q)) return fallback("outstanding-command-buffer");
-        start = now(); // the earlier work isn't part of either candidate's time
-    }
+    if (!idle()) return fallback("outstanding-command-buffer");
     Bindings b;
     if (!b.prepare(c)) return fallback("untracked-or-layout");
     return runBound(c.receiver,b,original,start,fallback);

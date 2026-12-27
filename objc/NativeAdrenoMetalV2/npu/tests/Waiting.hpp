@@ -81,6 +81,13 @@ static int waiting() {
             [e signalEvent:raised atExecutionEvent:MPSGraphExecutionStageCompleted value:++expected]; }},
         {"no-synchronization",control(@"disableSynchronizeResults",@YES)},
         {"execution-report",control(@"generateRuntimeExecutionReport",@YES)},
+        {"power-event",^(MPSGraphExecutionDescriptor *e, MPSGraphCompilationDescriptor *) {
+            SEL sel = sel_registerName("waitForANEPrePowerUpEvent:value:");
+            using Fn = void (*)(id,SEL,id,uint64_t);
+            Fn wait = [e respondsToSelector:sel] ? reinterpret_cast<Fn>([e methodForSelector:sel]) : nullptr;
+            if (wait) wait(e,sel,passed,1);
+            else e.waitUntilCompleted = NO; }},
+        {"compute-devices",option(@"allowedComputeDevices",@1)},
         {"compilation-handler",^(MPSGraphExecutionDescriptor *, MPSGraphCompilationDescriptor *c) {
             c.compilationCompletionHandler = ^(MPSGraphExecutable *, NSError *) {}; }},
         {"callables",^(MPSGraphExecutionDescriptor *, MPSGraphCompilationDescriptor *c) { c.callables = @{@"f":callable}; }},
@@ -132,8 +139,8 @@ static int waiting() {
         ++checked;
     }
     // Earlier work on the same queue writes the input, but only after a delay.
-    // The graph has to see it, whichever unit computes the answer.
-    unsigned ordered = 0;
+    // The graph has to see it. Its completion handler clears the input again:
+    // that work is committed after the graph and must not overtake it.
     for (int i = 0; i < 6; ++i) @autoreleasepool {
         auto from = freshFeeds(shape,40+i), expected = gpuReference(g,q,from,@[y]);
         auto into = [device newBufferWithLength:count(sh)*4 options:MTLResourceStorageModeShared];
@@ -147,6 +154,15 @@ static int waiting() {
         auto blit = [cb blitCommandEncoder];
         [blit copyFromBuffer:source sourceOffset:0 toBuffer:into destinationOffset:0 size:into.length];
         [blit endEncoding];
+        auto later = dispatch_semaphore_create(0);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+            auto clear = q.commandBuffer;
+            auto fill = [clear blitCommandEncoder];
+            [fill fillBuffer:into range:NSMakeRange(0,into.length) value:0];
+            [fill endEncoding];
+            [clear commit];
+            dispatch_semaphore_signal(later);
+        }];
         [cb commit];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
             event.signaledValue = 1; });
@@ -155,12 +171,14 @@ static int waiting() {
                        [g runWithMTLCommandQueue:q feeds:live targetTensors:@[y] targetOperations:nil];
         auto d = decision();
         bool good = oracle.answers(expected,r,@[y],d.used) && cb.status == MTLCommandBufferStatusCompleted &&
-                    strcmp(d.reason,"outstanding-command-buffer");
+                    (gpuOnly || !strcmp(d.reason,"outstanding-command-buffer"));
+        good &= !dispatch_semaphore_wait(later,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC));
+        auto last = q.commandBuffer;
+        [last commit]; [last waitUntilCompleted];
         if (!good) printf("FAIL waiting: earlier work on the queue sample=%d used=%u reason=%s\n",i,d.used,d.reason);
         ok &= good;
-        ordered += d.used;
+        ++checked;
     }
-    ok &= gpuOnly || slower || ordered;
     auto deadline = dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC);
     bool handlers = true;
     for (int i = 0; i < 2; ++i)
@@ -168,7 +186,7 @@ static int waiting() {
     for (int i = 0; i < 500 && raised.signaledValue < expected; ++i) usleep(10000);
     bool events = expected == 2 && raised.signaledValue == expected;
     ok &= handlers && events;
-    printf("%s waiting descriptor served=%u+%u%s, %u of 6 behind earlier work, %d other runs on Metal, handlers=%d events=%d npu_checked=%u worst_l2=%.8g\n",
-           ok?"PASS":"FAIL",served[0],served[1],slower?" (slower)":"",ordered,checked,handlers,events,oracle.checked,oracle.worst.l2);
+    printf("%s waiting descriptor served=%u+%u%s, %d other runs on Metal, handlers=%d events=%d npu_checked=%u worst_l2=%.8g\n",
+           ok?"PASS":"FAIL",served[0],served[1],slower?" (slower)":"",checked,handlers,events,oracle.checked,oracle.worst.l2);
     return !ok;
 }
