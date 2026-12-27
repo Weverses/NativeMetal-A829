@@ -3727,6 +3727,46 @@ static void test_guarded_buffer_dispatch(id<MTLDevice> dev) {
         }
     }
     assert(dispatches == 2);
+    // A cached read consumes B's RAW hazard without writing B back to RAM.
+    // A subsequent indirect dispatch reads B via the CP, not via UCHE.
+    auto c = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    auto d = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    cb = [q commandBuffer];
+    e = [cb computeCommandEncoder];
+    [e setComputePipelineState:dynamic];
+    [e setBuffer:a offset:0 atIndex:0];
+    [e setBuffer:b offset:0 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [e setBuffer:b offset:0 atIndex:0];
+    [e setBuffer:c offset:0 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [e setBuffer:a offset:0 atIndex:0];
+    [e setBuffer:d offset:0 atIndex:1];
+    [e dispatchThreadgroupsWithIndirectBuffer:b indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [e endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    assert(nm_v2_host_test_emit_last_batch_pm4(dev, words.data(), words.size(), &count));
+    dispatches = 0;
+    bool clean = false, idle = false, visible = false;
+    for (uint32_t i = 0; i < count;) {
+        const uint32_t h = words[i++], type = h >> 28;
+        const uint32_t len = type == 4 ? h & 0x7f : h & 0x7fff;
+        assert((type == 4 || type == 7) && i + len <= count);
+        const uint32_t op = type == 7 ? (h >> 16) & 0x7f : UINT32_MAX;
+        if (op == CP_EXEC_CS) ++dispatches;
+        if (dispatches && op == CP_EVENT_WRITE7 && len && (words[i] & CP_EVENT_WRITE7_0_EVENT__MASK) == CACHE_CLEAN)
+            clean = true;
+        if (clean && op == CP_WAIT_FOR_IDLE) idle = true;
+        if (idle && op == CP_WAIT_FOR_ME) visible = true;
+        if (op == CP_EXEC_CS_INDIRECT) {
+            assert(dispatches == 2 && visible);
+            ++dispatches;
+        }
+        i += len;
+    }
+    assert(dispatches == 3);
+    printf("PASS: cached read followed by indirect read cleans UCHE before CP fetch\n");
     printf("PASS: guarded slot ranges, rebinds and compute write -> cached read WFI/CCHE invalidate\n");
 }
 
