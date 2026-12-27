@@ -664,8 +664,6 @@ const char *nm_air_compiler_revision(void) {
         if (env_on("NM_AIR_LEGACY_V34")) tag += "-legacy34";
         if (env_on("NM_AIR_NO_BOOL_FLOAT_SUM")) tag += "-noboolsum";
         if (env_on("NM_AIR_NO_LOG2_RATIO_FOLD")) tag += "-nologratio";
-        if (env_on("NM_AIR_NO_UNIFORM_DYN_SPEC")) tag += "-nouniformspec";
-        if (env_on("NM_AIR_NO_UNIFORM_IF_HOIST")) tag += "-nouniformhoist";
         if (env_one("NM_AIR_OPT_UNROLL4")) tag += "-unroll4";
         if (env_one("NM_AIR_OPT_UNROLL4_RO")) tag += "-unroll4ro";
         if (env_one("NM_AIR_UNROLL4_ALLOW_STRIDED")) tag += "-strided";

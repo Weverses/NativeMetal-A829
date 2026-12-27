@@ -232,3 +232,60 @@ kernel void counted_stride(const device float *a [[buffer(0)]], device float *b 
         if (i != g) s += a[i];
     b[g] = s;
 }
+
+// No lane may dereference an absent table member. In particular, an AND
+// with a lane predicate does not turn the null test into a bounds-only test.
+struct OptionalInput { device const uint *p [[id(0)]]; uint n [[id(1)]]; uint enabled [[id(2)]]; };
+kernel void guarded_pointer(constant OptionalInput &t [[buffer(0)]],
+                            texture2d<uint, access::write> dst [[texture(0)]], uint i [[thread_position_in_grid]]) {
+    if ((i < t.n) & (t.p != nullptr)) dst.write(uint4(*t.p), uint2(i, 0));
+}
+kernel void guarded_nested(constant OptionalInput &t [[buffer(0)]],
+                           texture2d<uint, access::write> dst [[texture(0)]], uint i [[thread_position_in_grid]]) {
+    if ((i < t.n) & (t.p != nullptr)) {
+        if (t.enabled) dst.write(uint4(*t.p), uint2(i, 0));
+    }
+}
+kernel void guarded_loop(constant OptionalInput &t [[buffer(0)]],
+                         texture2d<uint, access::write> dst [[texture(0)]], uint i [[thread_position_in_grid]]) {
+    uint v = 0;
+    for (uint k = i; k < t.n; ++k) v = (v + *t.p) ^ k;
+    dst.write(uint4(v), uint2(i, 0));
+}
+
+kernel void integer_sat(device const int4 *a [[buffer(0)]], device int4 *d [[buffer(1)]]) {
+    d[0] = addsat(a[0], a[1]); d[1] = subsat(a[0], a[1]); d[2] = madsat(a[0], a[1], a[2]);
+    d[3] = min3(a[0], a[1], a[2]) + max3(a[0], a[1], a[2]);
+    d[4] = hadd(a[0], a[1]); d[5] = rhadd(a[0], a[1]); d[6] = madhi(a[0], a[1], a[2]);
+}
+kernel void integer_wide(device const ulong2 *a [[buffer(0)]], device ulong2 *d [[buffer(1)]]) {
+    d[0] = mulhi(a[0], a[1]); d[1] = madsat(a[0], a[1], a[2]);
+    d[2] = addsat(a[0], a[1]); d[3] = subsat(a[0], a[1]);
+}
+
+kernel void bfloat_convert(device const ulong4 *a [[buffer(0)]], device const float4 *x [[buffer(1)]],
+                           device bfloat4 *d [[buffer(2)]], device int4 *i [[buffer(3)]]) {
+    d[0] = bfloat4(a[0]); d[1] = bfloat4(long4(a[1])); d[2] = bfloat4(x[0]);
+    i[0] = int4(d[0] + d[2]);
+}
+kernel void bfloat_multiply_add(device const bfloat *a [[buffer(0)]], device bfloat *d [[buffer(1)]]) {
+    d[0] = a[0] * a[1] + a[2];
+}
+
+kernel void thread_atomic_ops(device const int *a [[buffer(0)]], device int *d [[buffer(1)]]) {
+    thread atomic_int value;
+    atomic_store_explicit(&value, a[0], memory_order_relaxed);
+    d[0] = atomic_fetch_add_explicit(&value, a[1], memory_order_relaxed);
+    d[1] = atomic_fetch_min_explicit(&value, a[2], memory_order_relaxed);
+    int expected = a[3];
+    d[2] = atomic_compare_exchange_weak_explicit(&value, &expected, a[4], memory_order_relaxed, memory_order_relaxed);
+    d[3] = expected;
+    d[4] = atomic_load_explicit(&value, memory_order_relaxed);
+}
+kernel void thread_atomic_float(device const float *a [[buffer(0)]], device float *d [[buffer(1)]]) {
+    thread atomic_float value;
+    atomic_store_explicit(&value, a[0], memory_order_relaxed);
+    d[0] = atomic_fetch_sub_explicit(&value, a[1], memory_order_relaxed);
+    d[1] = atomic_exchange_explicit(&value, a[2], memory_order_relaxed);
+    d[2] = atomic_load_explicit(&value, memory_order_relaxed);
+}

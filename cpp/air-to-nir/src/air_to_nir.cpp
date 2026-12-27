@@ -2789,6 +2789,31 @@ private:
         return nir_u2u16(&b_, nir_bcsel(&b_, is_nan, nan16, res16));
     }
 
+    // Keep the top eight bits, one round bit and a sticky bit. Converting
+    // directly via rounded f32 can turn a near tie into a tie for wide ints.
+    nir_def *integer_to_bf16(nir_def *v, bool sign) {
+        if (v->bit_size == 1) {
+            nir_def *f = nir_b2f32(&b_, v);
+            return f32_to_bf16(sign ? nir_fneg(&b_, f) : f);
+        }
+        if (v->bit_size <= 16)
+            return f32_to_bf16(sign ? nir_i2f32(&b_, v) : nir_u2f32(&b_, v));
+        nir_def *mag = sign ? nir_iabs(&b_, v) : v;
+        nir_def *msb = nir_ufind_msb(&b_, nir_u2u32(&b_, mag));
+        if (v->bit_size == 64) {
+            nir_def *hi = nir_u2u32(&b_, nir_ushr_imm(&b_, mag, 32));
+            msb = nir_bcsel(&b_, nir_ine_imm(&b_, hi, 0),
+                            nir_iadd_imm(&b_, nir_ufind_msb(&b_, hi), 32), msb);
+        }
+        nir_def *shift = nir_imax(&b_, nir_iadd_imm(&b_, msb, -9), nir_imm_int(&b_, 0));
+        nir_def *top = nir_ushr(&b_, mag, shift);
+        nir_def *lost = nir_ine(&b_, nir_ishl(&b_, top, shift), mag);
+        nir_def *jam = nir_ior(&b_, nir_u2u32(&b_, top), nir_b2i32(&b_, lost));
+        nir_def *f = nir_iadd(&b_, nir_u2f32(&b_, jam), nir_ishl_imm(&b_, shift, 23));
+        if (sign) f = nir_bcsel(&b_, nir_ilt_imm(&b_, v, 0), nir_fneg(&b_, f), f);
+        return f32_to_bf16(f);
+    }
+
     uint32_t nir_bit_size_for_scalar(const AirType &t) const {
         switch (t.kind) {
             case TypeKind::BFloat16: return 16u;
@@ -6450,18 +6475,14 @@ private:
             case 4: // FPToSI
                 out.ssa = nir_f2iN(&b_, src_is_bf16 ? bf16_to_f32(s) : s, dbs);
                 return true;
-            case 5: { // UIToFP
-                nir_def *fpv = (sbs == 1) ? nir_b2fN(&b_, s, dst_is_bf16 ? 32u : dbs)
-                                          : nir_u2fN(&b_, s, dst_is_bf16 ? 32u : dbs);
-                out.ssa = dst_is_bf16 ? f32_to_bf16(fpv) : fpv;
+            case 5: // UIToFP
+                out.ssa = dst_is_bf16 ? integer_to_bf16(s, false) :
+                          (sbs == 1) ? nir_b2fN(&b_, s, dbs) : nir_u2fN(&b_, s, dbs);
                 return true;
-            }
-            case 6: { // SIToFP
-                nir_def *fpv = (sbs == 1) ? nir_fneg(&b_, nir_b2fN(&b_, s, dst_is_bf16 ? 32u : dbs))
-                                          : nir_i2fN(&b_, s, dst_is_bf16 ? 32u : dbs);
-                out.ssa = dst_is_bf16 ? f32_to_bf16(fpv) : fpv;
+            case 6: // SIToFP
+                out.ssa = dst_is_bf16 ? integer_to_bf16(s, true) :
+                          (sbs == 1) ? nir_fneg(&b_, nir_b2fN(&b_, s, dbs)) : nir_i2fN(&b_, s, dbs);
                 return true;
-            }
             case 7: { // FPTrunc
                 if (dst_is_bf16) out.ssa = src_is_bf16 ? s : f32_to_bf16(s);
                 else if (src_is_bf16) { nir_def *f32 = bf16_to_f32(s); out.ssa = (dbs == 32u) ? f32 : nir_f2fN(&b_, f32, dbs); }
@@ -6539,8 +6560,12 @@ private:
             return bw;
         };
         const uint32_t dbs = parse_bits(dty);
-        nir_def *x = src;
+        nir_def *x = contains(parts[5], "bf16") ? bf16_to_f32(src) : src;
 
+        if (dcls == "f" && contains(dty, "bf16")) {
+            if (rmode != RoundMode::None && rmode != RoundMode::Rte) return nullptr;
+            return scls == "f" ? f32_to_bf16(x) : integer_to_bf16(x, scls == "s");
+        }
         if (dcls == "f") {
             if (scls == "f") {
                 return (x->bit_size == dbs) ? x : nir_f2fN(&b_, x, dbs);
@@ -7633,7 +7658,17 @@ private:
                 any_bf16 = is_bf16_type(args[i].type_id);
             }
             if (any_bf16) {
+                if (starts_with(name, "llvm.fmuladd.") && is_bf16_type(inst.type_id) &&
+                    args.size() == 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
+                    // fmuladd permits two rounded operations; do not apply
+                    // this expansion to llvm.fma, which requires fusion.
+                    nir_def *prod = nir_fmul(&b_, bf16_to_f32(args[0].ssa), bf16_to_f32(args[1].ssa));
+                    nir_def *rounded = bf16_to_f32(f32_to_bf16(prod));
+                    out.ssa = f32_to_bf16(nir_fadd(&b_, rounded, bf16_to_f32(args[2].ssa)));
+                    return true;
+                }
                 const bool bf16_aware =
+                    starts_with(name, "air.convert.") ||
                     starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
                     starts_with(name, "llvm.assume") || starts_with(name, "llvm.experimental.noalias") ||
                     starts_with(name, "air.alias") ||
@@ -8208,13 +8243,18 @@ private:
             return true;
         }
 
-        // Atomics: air.atomic.global.<op>.* / air.atomic.local.<op>.*
-        if (starts_with(name, "air.atomic.global.") || starts_with(name, "air.atomic.local.")) {
+        // A thread-address-space object cannot be observed by another lane.
+        // Lower only these objects to ordinary per-invocation loads and stores.
+        if (starts_with(name, "air.atomic.global.") || starts_with(name, "air.atomic.local.") ||
+            starts_with(name, "air.atomic.private.")) {
             const bool is_local = starts_with(name, "air.atomic.local.");
+            const bool is_private = starts_with(name, "air.atomic.private.");
             if (args.empty() || !args[0].is_ptr) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
             }
             const PointerRef &ptr = args[0].ptr;
+            if (is_private && ptr.kind != PtrKind::LocalAlloca)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " requires thread storage");
             if (contains(name, ".load.")) {
                 return lower_load(ptr, inst.type_id, 4, out);
             }
@@ -8222,9 +8262,18 @@ private:
                 return lower_store(ptr, args[1], 4);
             }
             if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
+                auto compare_exchange = [&](nir_def *expected, nir_def *&old) {
+                    if (!is_private) return lower_atomic_cmpxchg(ptr, expected, args[2].ssa, is_local, old);
+                    AirVal value;
+                    if (!lower_load(ptr, args[2].type_id, 4, value) || !value.ssa) return false;
+                    old = value.ssa;
+                    // Atomic compare-exchange compares representation, including signed zero.
+                    value.ssa = nir_bcsel(&b_, nir_ieq(&b_, old, expected), args[2].ssa, old);
+                    return lower_store(ptr, value, 4);
+                };
                 if (args[1].ssa) {
                     nir_def *old = nullptr;
-                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
+                    if (!compare_exchange(args[1].ssa, old)) return false;
                     out.ssa = old;
                     return true;
                 }
@@ -8243,7 +8292,7 @@ private:
                                     name + " failed to load expected pointer");
                     }
                     nir_def *old = nullptr;
-                    if (!lower_atomic_cmpxchg(ptr, exp_val.ssa, args[2].ssa, is_local, old)) return false;
+                    if (!compare_exchange(exp_val.ssa, old)) return false;
                     AirVal old_val;
                     old_val.type_id = val_tid;
                     old_val.ssa = old;
@@ -8271,7 +8320,14 @@ private:
                 else return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported atomic intrinsic: " + name);
                 const nir_atomic_op aop = map_atomic_op(op_str, is_s, is_fp);
                 nir_def *old = nullptr;
-                if (!lower_atomic_rmw(ptr, aop, val, is_local, old)) return false;
+                if (is_private) {
+                    AirVal value;
+                    if (!lower_load(ptr, args[1].type_id, 4, value) || !value.ssa) return false;
+                    old = value.ssa;
+                    value.ssa = aop == nir_atomic_op_xchg ? val :
+                                nir_build_alu2(&b_, nir_atomic_op_to_alu(aop), old, val);
+                    if (!lower_store(ptr, value, 4)) return false;
+                } else if (!lower_atomic_rmw(ptr, aop, val, is_local, old)) return false;
                 out.ssa = old;
                 return true;
             }
@@ -8694,28 +8750,91 @@ private:
             out.ssa = nir_isub(&b_, nir_umax(&b_, a0(), a1()), nir_umin(&b_, a0(), a1()));
             return true;
         }
-        // The upper half of a product. MPSMatrixRandomPhilox and other counter-based generators need it.
-        if ((starts_with(op, "air.mul_hi.u.") || starts_with(op, "air.mul_hi.s.")) && a0() && a1() && a0()->bit_size <= 32u) {
-            const bool is_signed = starts_with(op, "air.mul_hi.s.");
+        if ((starts_with(op, "air.min3.") || starts_with(op, "air.max3.")) && a0() && a1() && a2()) {
+            const bool sign = contains(op, ".s."), minimum = starts_with(op, "air.min3.");
+            auto combine = [&](nir_def *x, nir_def *y) {
+                if (minimum) return sign ? nir_imin(&b_, x, y) : nir_umin(&b_, x, y);
+                return sign ? nir_imax(&b_, x, y) : nir_umax(&b_, x, y);
+            };
+            out.ssa = combine(combine(a0(), a1()), a2());
+            return true;
+        }
+        if ((starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) && a0() && a1()) {
+            // Split out the common bits before shifting so x+y never wraps.
+            const bool round = starts_with(op, "air.rhadd.");
+            nir_def *diff = nir_ixor(&b_, a0(), a1());
+            nir_def *half = contains(op, ".s.") ? nir_ishr_imm(&b_, diff, 1) : nir_ushr_imm(&b_, diff, 1);
+            nir_def *sum = nir_iadd(&b_, nir_iand(&b_, a0(), a1()), half);
+            out.ssa = round ? nir_iadd(&b_, sum, nir_iand_imm(&b_, diff, 1)) : sum;
+            return true;
+        }
+        if ((starts_with(op, "air.add_sat.") || starts_with(op, "air.sub_sat.") ||
+             starts_with(op, "llvm.sadd.sat.") || starts_with(op, "llvm.uadd.sat.") ||
+             starts_with(op, "llvm.ssub.sat.") || starts_with(op, "llvm.usub.sat.")) && a0() && a1()) {
+            const bool sub = contains(op, "sub");
+            const bool sign = contains(op, ".s.") || starts_with(op, "llvm.s");
             nir_def *x = a0(), *y = a1();
             const unsigned bits = x->bit_size;
-            if (bits < 32u) {
-                nir_def *product = is_signed ? nir_imul(&b_, nir_i2i32(&b_, x), nir_i2i32(&b_, y))
-                                             : nir_imul(&b_, nir_u2u32(&b_, x), nir_u2u32(&b_, y));
-                out.ssa = nir_u2uN(&b_, nir_ushr_imm(&b_, product, bits), bits);
+            if (bits == 16 || bits == 32) {
+                if (sub) out.ssa = sign ? nir_isub_sat(&b_, x, y) : nir_usub_sat(&b_, x, y);
+                else out.ssa = sign ? nir_iadd_sat(&b_, x, y) : nir_uadd_sat(&b_, x, y);
                 return true;
             }
-            // Four 16x16 products; neither middle sum can overflow. The low word itself is not needed.
-            nir_def *xh = nir_ushr_imm(&b_, x, 16), *yh = nir_ushr_imm(&b_, y, 16);
-            nir_def *mid = nir_iadd(&b_, nir_umul_16x16(&b_, xh, y), nir_ushr_imm(&b_, nir_umul_16x16(&b_, x, y), 16));
-            nir_def *mid2 = nir_iadd(&b_, nir_umul_16x16(&b_, x, yh), nir_iand_imm(&b_, mid, 0xffff));
-            nir_def *hi = nir_iadd(&b_, nir_umul_16x16(&b_, xh, yh),
-                                   nir_iadd(&b_, nir_ushr_imm(&b_, mid, 16), nir_ushr_imm(&b_, mid2, 16)));
-            if (is_signed) {
-                hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, x, 31), y));
-                hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, y, 31), x));
+            nir_def *v = sub ? nir_isub(&b_, x, y) : nir_iadd(&b_, x, y);
+            if (!sign) {
+                out.ssa = nir_bcsel(&b_, sub ? nir_ult(&b_, x, y) : nir_ult(&b_, v, x),
+                                    nir_imm_intN_t(&b_, sub ? 0 : UINT64_MAX, bits), v);
+            } else {
+                nir_def *mask = nir_ixor(&b_, x, y);
+                if (!sub) mask = nir_inot(&b_, mask);
+                nir_def *overflow = nir_ilt_imm(&b_, nir_iand(&b_, mask, nir_ixor(&b_, x, v)), 0);
+                nir_def *limit = nir_ixor(&b_, nir_ishr_imm(&b_, x, bits - 1),
+                                          nir_imm_intN_t(&b_, (1ULL << (bits - 1)) - 1, bits));
+                out.ssa = nir_bcsel(&b_, overflow, limit, v);
             }
-            out.ssa = hi;
+            return true;
+        }
+        if ((starts_with(op, "air.mul_hi.") || starts_with(op, "air.mad_hi.") ||
+             starts_with(op, "air.mad_sat.")) && a0() && a1() && (starts_with(op, "air.mul_hi.") || a2())) {
+            const bool sign = contains(op, ".s.");
+            nir_def *x = a0(), *y = a1(), *z = a2();
+            const unsigned bits = x->bit_size;
+            nir_def *hi = nullptr;
+            if (bits < 32) {
+                nir_def *product = sign ? nir_imul(&b_, nir_i2i32(&b_, x), nir_i2i32(&b_, y))
+                                        : nir_imul(&b_, nir_u2u32(&b_, x), nir_u2u32(&b_, y));
+                hi = nir_u2uN(&b_, nir_ushr_imm(&b_, product, bits), bits);
+            } else if (bits == 32) {
+                // Four 16x16 products; neither middle sum can overflow.
+                nir_def *xh = nir_ushr_imm(&b_, x, 16), *yh = nir_ushr_imm(&b_, y, 16);
+                nir_def *mid = nir_iadd(&b_, nir_umul_16x16(&b_, xh, y), nir_ushr_imm(&b_, nir_umul_16x16(&b_, x, y), 16));
+                nir_def *mid2 = nir_iadd(&b_, nir_umul_16x16(&b_, x, yh), nir_iand_imm(&b_, mid, 0xffff));
+                hi = nir_iadd(&b_, nir_umul_16x16(&b_, xh, yh),
+                              nir_iadd(&b_, nir_ushr_imm(&b_, mid, 16), nir_ushr_imm(&b_, mid2, 16)));
+                if (sign) {
+                    hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, x, 31), y));
+                    hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, y, 31), x));
+                }
+            } else {
+                hi = sign ? nir_imul_high(&b_, x, y) : nir_umul_high(&b_, x, y);
+            }
+            if (starts_with(op, "air.mul_hi.")) out.ssa = hi;
+            else if (starts_with(op, "air.mad_hi.")) out.ssa = nir_iadd(&b_, hi, z);
+            else {
+                // Saturate the complete double-width sum, not its product.
+                nir_def *lo = nir_imul(&b_, x, y);
+                nir_def *sum = nir_iadd(&b_, lo, z);
+                hi = nir_iadd(&b_, hi, nir_b2iN(&b_, nir_ult(&b_, sum, lo), bits));
+                if (sign) {
+                    hi = nir_iadd(&b_, hi, nir_ishr_imm(&b_, z, bits - 1));
+                    nir_def *fits = nir_ieq(&b_, hi, nir_ishr_imm(&b_, sum, bits - 1));
+                    nir_def *limit = nir_ixor(&b_, nir_ishr_imm(&b_, hi, bits - 1),
+                                              nir_imm_intN_t(&b_, (1ULL << (bits - 1)) - 1, bits));
+                    out.ssa = nir_bcsel(&b_, fits, sum, limit);
+                } else {
+                    out.ssa = nir_bcsel(&b_, nir_ieq_imm(&b_, hi, 0), sum, nir_imm_intN_t(&b_, UINT64_MAX, bits));
+                }
+            }
             return true;
         }
         if ((starts_with(op, "air.clz.") || starts_with(op, "llvm.ctlz.")) && a0()) {

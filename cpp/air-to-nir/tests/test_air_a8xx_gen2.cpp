@@ -143,6 +143,17 @@ int main(int argc, char **argv) {
                 if (a.reflection.flags & (NM_AIR_REFL_QCTDD10982019_PVTMEM2X | NM_AIR_REFL_DOUBLE_THREADSIZE))
                     fail("a8xx_gen1 erratum or THREAD128 on the A829");
                 if (a.reflection.max_waves > 32u) fail("max_waves");
+                if (own && !std::strncmp(d.name, "guarded_", 8)) {
+                    // A uniform pointer behind a divergent test cannot be
+                    // dereferenced in the once-per-wave preamble or before
+                    // the branch. A uniform descriptor load is still fine.
+                    const std::string isa = a.disasm_utf8 ? a.disasm_utf8 : "";
+                    const auto end = isa.find("shpe");
+                    const auto branch = isa.find("br", end == std::string::npos ? 0 : end);
+                    const auto load = isa.find("ldg.");
+                    if (load == std::string::npos || branch >= load)
+                        fail("raw pointer dereference before its guard");
+                }
                 if (own && d.stage == NM_AIR_STAGE_COMPUTE) {
                     NmAirCompileRequest profiled = req;
                     profiled.flags |= NM_AIR_FLAG_CAPTURE_DISASM;
