@@ -635,6 +635,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
         if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
         if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
+        if (env_off("NM_AIR_NO_ALIAS")) tag += "-nonoalias";
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
         if (no_f16div) tag += "-nof16div";

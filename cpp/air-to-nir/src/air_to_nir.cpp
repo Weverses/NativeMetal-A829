@@ -574,6 +574,17 @@ public:
 
         meta_.uses_bindless = opts_.bindless;
 
+        meta_.buffers_no_alias = false;
+        if (entry_.stage == AirStage::Compute) {
+            bool any = false, all = true;
+            for (const AirArgMeta &a : entry_.inputs) {
+                if (a.kind != AirArgKind::Buffer && a.kind != AirArgKind::ArgumentBuffer) continue;
+                any = true;
+                all = all && a.arg_index < 64u && ((entry_fn->no_alias_args >> a.arg_index) & 1ULL) != 0ULL;
+            }
+            meta_.buffers_no_alias = any && all;
+        }
+
         // Check across the callgraph reachable from entry_fn whether any reachable function
         // writes/atomics to device memory (addrspace(1)), so read-only buffer loads in pure-read
         // shaders can safely set ACCESS_CAN_REORDER and use Adreno 750's 32 KiB TP L1 cache (isam.v).

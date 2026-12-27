@@ -354,6 +354,8 @@ private:
     BitReader br_;
     AirModule &mod_;
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
+    std::unordered_map<uint64_t, uint64_t> attr_group_no_alias_;   // attribute group -> arguments
+    std::vector<uint64_t> attr_list_no_alias_;                    // attribute list - 1 -> arguments
     std::vector<PendingOldMdValue> pending_old_md_values_;
     uint32_t mod_version_ = 0;
     size_t next_fn_body_idx_ = 0;
@@ -1760,6 +1762,64 @@ private:
             err);
     }
 
+    // Of all attributes only one matters here: Apple's front end gives every buffer argument of a function the string
+    // attribute "air-buffer-no-alias", because buffers passed to one function must not overlap (Metal Shading Language).
+    // Record: [group, parameter + 1, attributes...]. An attribute kind of unknown length ends the record: what was not
+    // seen counts as absent.
+    bool parse_paramattr_group_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        return walk_block(
+            BLK_PARAMATTR_GROUP, abbrev_w, end_pos,
+            [](uint32_t, unsigned, size_t, std::string &) { return true; },
+            [&](const Record &rec, std::string &) {
+                constexpr uint64_t kEntry = 3u;
+                const auto &v = rec.vals;
+                if (rec.code != kEntry || v.size() < 3u || v[1] == 0u || v[1] > 64u) return true;
+                for (size_t i = 2; i < v.size();) {
+                    const uint64_t kind = v[i++];
+                    if (kind == 0u || kind == 5u) {          // enum; type attribute without a type
+                        i += 1u;
+                    } else if (kind == 1u || kind == 6u) {   // enum with a number; type attribute
+                        i += 2u;
+                    } else if (kind == 3u || kind == 4u) {   // string; string with a value; both end with a zero
+                        std::string key;
+                        while (i < v.size() && v[i] != 0u) key.push_back(static_cast<char>(v[i++] & 0xFFu));
+                        ++i;
+                        if (kind == 4u) {
+                            while (i < v.size() && v[i] != 0u) ++i;
+                            ++i;
+                        }
+                        if (key == "air-buffer-no-alias") {
+                            attr_group_no_alias_[v[0]] |= 1ULL << (v[1] - 1u);
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+                return true;
+            },
+            err);
+    }
+
+    // Record: the groups of one attribute list. Functions name a list by its number, from 1.
+    bool parse_paramattr_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        return walk_block(
+            BLK_PARAMATTR, abbrev_w, end_pos,
+            [](uint32_t, unsigned, size_t, std::string &) { return true; },
+            [&](const Record &rec, std::string &) {
+                uint64_t args = 0u;
+                if (rec.code == 2u) {
+                    for (const uint64_t g : rec.vals) {
+                        const auto it = attr_group_no_alias_.find(g);
+                        if (it != attr_group_no_alias_.end()) args |= it->second;
+                    }
+                }
+                attr_list_no_alias_.push_back(args);
+                return true;
+            },
+            err);
+    }
+
     bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
         return walk_block(
             BLK_MODULE, abbrev_w, end_pos,
@@ -1769,6 +1829,10 @@ private:
                         return parse_blockinfo_block(saw, sub_end, e);
                     case BLK_TYPE_NEW:
                         return parse_type_block(saw, sub_end, e);
+                    case BLK_PARAMATTR_GROUP:
+                        return parse_paramattr_group_block(saw, sub_end, e);
+                    case BLK_PARAMATTR:
+                        return parse_paramattr_block(saw, sub_end, e);
                     case BLK_CONSTANTS:
                         return parse_constants_block(saw, sub_end, nullptr, e);
                     case BLK_VALUE_SYMTAB:
@@ -1778,7 +1842,7 @@ private:
                     case BLK_FUNCTION:
                         return parse_function_block(saw, sub_end, e);
                     default:
-                        // PARAMATTR, PARAMATTR_GROUP, METADATA_ATTACHMENT, USELIST
+                        // METADATA_ATTACHMENT, USELIST
                         return true;
                 }
             },
@@ -1860,7 +1924,7 @@ private:
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // cc
                         const bool is_proto = (idx < rec.vals.size()) && (rec.vals[idx++] != 0);
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // linkage
-                        (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // paramattr
+                        const uint64_t attr_list = idx < rec.vals.size() ? rec.vals[idx++] : 0; // paramattr, 0 = none
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // align
                         const uint32_t sec_idx = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 0;
 
@@ -1879,6 +1943,9 @@ private:
                         fn.func_type_id = fn_tid;
                         fn.ptr_type_id = ptr_tid;
                         fn.is_declaration = is_proto;
+                        if (attr_list > 0 && attr_list <= attr_list_no_alias_.size()) {
+                            fn.no_alias_args = attr_list_no_alias_[static_cast<size_t>(attr_list - 1u)];
+                        }
                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
                             fn.section = mod_.sections[sec_idx - 1];
                         }
