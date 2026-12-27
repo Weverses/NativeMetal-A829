@@ -114,7 +114,7 @@ uint32_t last_bit_u32(uint32_t mask) {
 constexpr uint32_t kHarvestSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE | NM_AIR_FLAG_PAIR_MASK;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
@@ -2147,6 +2147,14 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
 
     nm::air::LoweringOptions lopts;
     lopts.profile = profile;
+    lopts.pair_axis = (req->flags & NM_AIR_FLAG_PAIR_MASK) / NM_AIR_FLAG_PAIR_X;
+    if (lopts.pair_axis) {
+        const auto *ls = req->local_size_override;
+        if (compiler->chip_id != NM_AIR_CHIP_ADRENO_829 || !ls[0] || !ls[1] || !ls[2] ||
+            ls[0] > 64 || ls[1] > 64 || ls[2] > 64 || ls[0]*ls[1]*ls[2] != 64 ||
+            (ls[lopts.pair_axis - 1] & 1u))
+            return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
@@ -2698,6 +2706,11 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
         return true;
     };
 
+    if (lopts.pair_axis && (entry->stage != nm::air::AirStage::Compute ||
+        !lopts.standalone_stitch_symbol.empty() || entry->reqd_workgroup_size[0] ||
+        entry->reqd_workgroup_size[1] || entry->reqd_workgroup_size[2]))
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+
     if (req->metallib_bytes && req->metallib_size > 0 && !mod.functions.empty()) {
         NmAirStatus sst = NM_AIR_OK;
         std::string smsg;
@@ -2768,6 +2781,10 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
         return res.status;
     }
 
+    if (lopts.pair_axis && res.reflection.cs_pairing != lopts.pair_axis) {
+        out_shader->error_detail_utf8 = dup_string("shader cannot execute two logical groups per wave");
+        return NM_AIR_ERR_NIR_LOWERING_FAILED;
+    }
     out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
     if (!out_shader->ir3_bytes) {
         out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");

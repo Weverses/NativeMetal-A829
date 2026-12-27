@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(14) /* Guarded compute variants and their byte ranges. */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(15) /* Compute pairing proof and specialization. */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

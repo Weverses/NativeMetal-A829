@@ -51,6 +51,7 @@ struct LoweringOptions {
     bool tier2_argbuf = false;
     bool binning_pass = false;
     uint32_t alias_mode = 0;
+    uint32_t pair_axis = NM_AIR_PAIR_NONE;
     bool capture_nir = false;
     bool capture_disasm = false;
     NmAirProfile *profile = nullptr;
@@ -131,6 +132,7 @@ struct LoweredReflectionMeta {
     bool uses_shared_mem = false;
     bool arrays_in_registers = false; // a local array is indexed by relative register addressing
     bool group_independent = false;
+    uint32_t pairing = NM_AIR_PAIR_NONE;
     bool has_imageblock_write = false;
     bool uses_simdgroup_matrix = false;
     // Every buffer argument is marked as not overlapping any other: a buffer the kernel only reads cannot change while it runs.

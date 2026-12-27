@@ -18,7 +18,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
 #define NM_AIR_CHIP_ADRENO_829      UINT32_C(0x44030a20) /* a8xx_gen2, two slices; Mesa 0x44030a20 */
-#define NM_AIR_CABI_VERSION         UINT32_C(8) /* Guarded compute variants and their byte ranges. */
+#define NM_AIR_CABI_VERSION         UINT32_C(9) /* Logical 32-thread group pairing. */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -68,6 +68,17 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_BINNING_PASS     = 1u << 11, /* Compile position-only VSC binning VS variant (ir3 v->binning); upstream's bit 10 is SAFE_CONSTLEN here */
     NM_AIR_FLAG_ALIAS_VARIANT    = 1u << 12, /* Caller checks reflection.cs_alias before every dispatch. */
     NM_AIR_FLAG_ALIAS_SAFE       = 1u << 13, /* Conservative counterpart; no binding assumptions. */
+    /* Two logical 32-thread groups in a fixed 64-thread local_size_override.
+     * The caller halves the group count on this axis. Full direct grids only. */
+    NM_AIR_FLAG_PAIR_X           = 1u << 14,
+    NM_AIR_FLAG_PAIR_Y           = 2u << 14,
+    NM_AIR_FLAG_PAIR_Z           = 3u << 14,
+    NM_AIR_FLAG_PAIR_MASK        = 3u << 14,
+};
+
+enum NmAirCsPairing {
+    NM_AIR_PAIR_NONE = 0, NM_AIR_PAIR_X = 1, NM_AIR_PAIR_Y = 2, NM_AIR_PAIR_Z = 3,
+    NM_AIR_PAIR_ELIGIBLE = 4, /* unspecialized shader, no cross-invocation operations */
 };
 
 /* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */
@@ -473,6 +484,7 @@ typedef struct NmAirReflection {
     uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     NmAirCsAlias cs_alias;
+    uint32_t cs_pairing; /* NmAirCsPairing */
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {

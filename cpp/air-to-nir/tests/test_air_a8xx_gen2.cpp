@@ -186,6 +186,46 @@ int main(int argc, char **argv) {
                     const bool independent = !std::strcmp(d.name, "regroup_grid") || !std::strcmp(d.name, "walk");
                     if (bool(a.reflection.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT) != independent)
                         fail("group independence");
+                    const bool ids = !independent && std::strcmp(d.name, "deep_barrier") &&
+                        std::strcmp(d.name, "regroup_simd") && std::strcmp(d.name, "regroup_lane") &&
+                        std::strcmp(d.name, "regroup_quad") && std::strcmp(d.name, "regroup_quad_op") &&
+                        std::strcmp(d.name, "regroup_shared");
+                    if (a.reflection.cs_pairing != (ids ? NM_AIR_PAIR_ELIGIBLE : NM_AIR_PAIR_NONE))
+                        fail("logical group eligibility");
+                    NmAirCacheKey previous{};
+                    for (unsigned axis = 1; axis <= 3; ++axis) {
+                        auto pair = req;
+                        pair.flags |= axis * NM_AIR_FLAG_PAIR_X;
+                        pair.local_size_override[0] = 4;
+                        pair.local_size_override[1] = 8;
+                        pair.local_size_override[2] = 2;
+                        NmAirCompiledShader spec{};
+                        const auto status = nm_air_compile(comp[0], &pair, &spec);
+                        if ((status == NM_AIR_OK) != ids ||
+                            (ids && (spec.reflection.cs_pairing != axis ||
+                                     std::memcmp(spec.reflection.local_size, pair.local_size_override, 12))))
+                            fail("pair axis or rejection");
+                        if (!std::strcmp(d.name, "regroup_ids") && status == NM_AIR_OK) {
+                            NmAirCacheKey key{};
+                            NmAirCompiledShader warm{};
+                            const std::string dir = std::string(argv[ai]) + ".cache";
+                            if (nm_air_cache_compute_key(chips[0], &pair, &key) != NM_AIR_OK ||
+                                !std::memcmp(&key, &previous, sizeof(key)) ||
+                                nm_air_cache_store(dir.c_str(), &key, &spec) < 0 ||
+                                nm_air_cache_load(dir.c_str(), chips[0], &key, &warm) != NM_AIR_CACHE_HIT ||
+                                warm.reflection.cs_pairing != axis)
+                                fail("paired cache identity and disk round trip");
+                            previous = key;
+                            nm_air_shader_free(&warm);
+                            pair.flags = (pair.flags & ~NM_AIR_FLAG_ALIAS_VARIANT) | NM_AIR_FLAG_ALIAS_SAFE;
+                            NmAirCompiledShader safe{};
+                            if (nm_air_compile(comp[0], &pair, &safe) != NM_AIR_OK ||
+                                safe.reflection.cs_pairing != axis || safe.reflection.cs_alias.reads)
+                                fail("paired conservative alias fallback");
+                            nm_air_shader_free(&safe);
+                        }
+                        nm_air_shader_free(&spec);
+                    }
                     if (independent) {
                         auto fixed = req;
                         fixed.local_size_override[0] = 64;

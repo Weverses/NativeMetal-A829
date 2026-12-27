@@ -742,7 +742,12 @@ public:
 
         // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
         if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
-        if (entry_.stage == AirStage::Compute) finalize_compute_grid();
+        if (entry_.stage == AirStage::Compute && !finalize_compute_grid()) {
+            ralloc_free(b_.shader);
+            out.status = status_;
+            out.error_detail = err_;
+            return out;
+        }
 
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
@@ -3335,45 +3340,92 @@ private:
         return nir_vec(&b_, lanes, target_comps);
     }
 
+    // The paired axis is twice the logical size T. On that axis the
+    // physical local ID is h*T+l, so the logical group ID is 2*g+h.
+    // T is a power of two because the logical group contains 32 threads.
+    // Only the original system reads are rewritten; grid-wide position and
+    // size are expanded separately using the unmodified physical values.
+    nir_def *paired_group_value(nir_intrinsic_op op) {
+        const unsigned axis = opts_.pair_axis - 1;
+        uint32_t size[3];
+        for (unsigned i = 0; i < 3; ++i)
+            size[i] = opts_.local_size_override[i] >> (i == axis);
+        nir_def *v[3];
+        if (op == nir_intrinsic_load_workgroup_size) {
+            for (unsigned i = 0; i < 3; ++i) v[i] = nir_imm_int(&b_, size[i]);
+        } else if (op == nir_intrinsic_load_workgroup_id || op == nir_intrinsic_load_num_workgroups) {
+            const bool id = op == nir_intrinsic_load_workgroup_id;
+            nir_def *groups = id ? nir_load_workgroup_id(&b_) : nir_load_num_workgroups(&b_);
+            for (unsigned i = 0; i < 3; ++i) v[i] = nir_channel(&b_, groups, i);
+            v[axis] = nir_ishl_imm(&b_, v[axis], 1);
+            if (id) {
+                nir_def *p = nir_channel(&b_, nir_load_local_invocation_id(&b_), axis);
+                v[axis] = nir_ior(&b_, v[axis], nir_ushr_imm(&b_, p, __builtin_ctz(size[axis])));
+            }
+        } else {
+            nir_def *local = nir_load_local_invocation_id(&b_);
+            for (unsigned i = 0; i < 3; ++i) v[i] = nir_channel(&b_, local, i);
+            v[axis] = nir_iand_imm(&b_, v[axis], size[axis] - 1);
+            if (op == nir_intrinsic_load_local_invocation_index) {
+                nir_def *row = nir_iadd(&b_, v[1], nir_imul_imm(&b_, v[2], size[1]));
+                return nir_iadd(&b_, v[0], nir_imul_imm(&b_, row, size[0]));
+            }
+        }
+        return nir_vec(&b_, v, 3);
+    }
+
     // All linked bodies are now in the NIR. Keep the two Metal grid values
     // distinct until this point: after expanding them a workgroup ID or
     // local ID in the shader would be indistinguishable from our own.
-    void finalize_compute_grid() {
-        bool independent = b_.shader->info.workgroup_size_variable &&
-            !meta_.uses_subgroups && !meta_.uses_simdgroup_matrix && !meta_.uses_shared_mem &&
+    bool finalize_compute_grid() {
+        bool safe = !meta_.uses_subgroups && !meta_.uses_simdgroup_matrix && !meta_.uses_shared_mem &&
             !b_.shader->info.shared_size && !imageblock_stride_ && !meta_.has_imageblock_write &&
             opts_.visible_function_tables.empty();
+        bool observes_group = false;
         for (const auto &arg : entry_.inputs) {
             if (arg.kind == AirArgKind::Imageblock || arg.kind == AirArgKind::VisibleFunctionTable)
-                independent = false;
+                safe = false;
         }
         nir_foreach_function_impl (impl, b_.shader) {
             bool changed = false;
             nir_foreach_block (block, impl) {
                 nir_foreach_instr_safe (instr, block) {
                     if (instr->type == nir_instr_type_call || instr->type == nir_instr_type_cmat_call)
-                        independent = false;
+                        safe = false;
                     if (instr->type != nir_instr_type_intrinsic) continue;
                     auto *intr = nir_instr_as_intrinsic(instr);
-                    if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP)) independent = false;
+                    if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP)) safe = false;
                     switch (intr->intrinsic) {
                     case nir_intrinsic_load_local_invocation_id:
                     case nir_intrinsic_load_local_invocation_index:
                     case nir_intrinsic_load_workgroup_id:
-                    case nir_intrinsic_load_workgroup_index:
                     case nir_intrinsic_load_workgroup_size:
-                    case nir_intrinsic_load_base_workgroup_id:
                     case nir_intrinsic_load_num_workgroups:
+                        observes_group = true;
+                        if (opts_.pair_axis) {
+                            b_.cursor = nir_before_instr(instr);
+                            nir_def_replace(&intr->def, paired_group_value(intr->intrinsic));
+                            changed = true;
+                        }
+                        break;
+                    case nir_intrinsic_load_workgroup_index:
+                    case nir_intrinsic_load_base_workgroup_id:
                     case nir_intrinsic_load_subgroup_id:
                     case nir_intrinsic_load_subgroup_invocation:
                     case nir_intrinsic_load_subgroup_size:
                     case nir_intrinsic_load_num_subgroups:
+                    case nir_intrinsic_ddx:
+                    case nir_intrinsic_ddy:
+                    case nir_intrinsic_ddx_fine:
+                    case nir_intrinsic_ddy_fine:
+                    case nir_intrinsic_ddx_coarse:
+                    case nir_intrinsic_ddy_coarse:
                     case nir_intrinsic_load_shared:
                     case nir_intrinsic_store_shared:
                     case nir_intrinsic_shared_atomic:
                     case nir_intrinsic_shared_atomic_swap:
                     case nir_intrinsic_barrier:
-                        independent = false;
+                        safe = false;
                         break;
                     case nir_intrinsic_load_global_invocation_id: {
                         b_.cursor = nir_before_instr(instr);
@@ -3397,7 +3449,15 @@ private:
             }
             nir_progress(changed, impl, nir_metadata_control_flow);
         }
-        meta_.group_independent = independent;
+        if (opts_.pair_axis) {
+            if (!safe || !observes_group)
+                return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "not an ID-only compute kernel");
+            meta_.pairing = opts_.pair_axis;
+        } else if (safe && b_.shader->info.workgroup_size_variable) {
+            meta_.group_independent = !observes_group;
+            if (observes_group) meta_.pairing = NM_AIR_PAIR_ELIGIBLE;
+        }
+        return true;
     }
 
     nir_def *scale_workgroups(nir_def *groups) {
