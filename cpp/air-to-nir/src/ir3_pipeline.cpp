@@ -2849,6 +2849,46 @@ bool cf_list_has_only_simple_alu_or_const(nir_block *blk) {
     return true;
 }
 
+bool small_compute(nir_shader *nir, uint32_t chip_id) {
+    static const bool enabled = [] {
+        const char *e = std::getenv("NM_AIR_SMALL");
+        return !e || e[0] != '0';
+    }();
+    return enabled && nir->info.stage == MESA_SHADER_COMPUTE &&
+           (chip_id == NM_AIR_CHIP_ADRENO_829 || chip_id == NM_AIR_CHIP_ADRENO_840);
+}
+
+// Compute the byte delta when advancing the loop IV by one. Restrict the
+// large-body exception to unit-stride shared streams; a transposed tile
+// would only add register pressure. NIR proves alias/order before joining.
+bool consecutive_shared(nir_block *header, nir_block *pre, nir_def *iv, unsigned loads) {
+    auto delta = [&](auto &&self, nir_def *d, unsigned depth) -> int {
+        if (d == iv) return 1;
+        if (nir_def_is_const(d) || def_strictly_dominates_block(d, pre)) return 0;
+        auto *alu = nir_def_as_alu_or_null(d);
+        if (!depth || !alu || d->num_components != 1) return -1;
+        int x = self(self, alu->src[0].src.ssa, depth - 1);
+        if (x < 0) return -1;
+        if (alu->op == nir_op_ishl && nir_src_is_const(alu->src[1].src)) {
+            unsigned shift = nir_src_as_uint(alu->src[1].src);
+            return shift <= 2 && x <= 4 ? x << shift : -1;
+        }
+        if (alu->op != nir_op_iadd) return -1;
+        int y = self(self, alu->src[1].src.ssa, depth - 1);
+        return y < 0 ? -1 : x + y;
+    };
+    unsigned streams = 0;
+    nir_foreach_instr (ins, header) {
+        if (ins->type != nir_instr_type_intrinsic) continue;
+        auto *i = nir_instr_as_intrinsic(ins);
+        if (i->intrinsic == nir_intrinsic_load_shared && i->def.num_components == 1 &&
+            i->def.bit_size == 32 && nir_intrinsic_align(i) >= 4 &&
+            delta(delta, i->src[0].ssa, 8) == 4) ++streams;
+    }
+    // One broadcast/strided operand can feed all of the contiguous rows.
+    return streams >= 3 && streams + 1 >= loads;
+}
+
 // Count work that grows with each copy. Register pressure is estimated in
 // scalar words here; the existing post-RA retry also checks actual waves/spill.
 struct CountedLoopCost {
@@ -3077,10 +3117,43 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
     return true;
 }
 
+// One lane's exceptional index should not serialize an otherwise straight
+// line update. Keep the original merge phis (later turned into bcsel), not
+// multiplication by a zero mask: the skipped value may be NaN or -0.
+bool likely_index_update(nir_if *nif, nir_block *arm, nir_def *iv, nir_block *pre) {
+    if (!iv) return false;
+    auto *cmp = nir_def_as_alu_or_null(nif->condition.ssa);
+    if (!cmp || (cmp->op != nir_op_ine && cmp->op != nir_op_ieq)) return false;
+    bool then_arm = cmp->op == nir_op_ine;
+    if (arm != (then_arm ? nir_if_first_then_block(nif) : nir_if_first_else_block(nif))) return false;
+    auto *other = then_arm ? &nif->else_list : &nif->then_list;
+    if (exec_list_length(other) != 1 ||
+        !exec_list_is_empty(&(then_arm ? nir_if_first_else_block(nif) : nir_if_first_then_block(nif))->instr_list))
+        return false;
+    unsigned side = cmp->src[0].src.ssa == iv ? 0 : 1;
+    if (cmp->src[side].src.ssa != iv || !def_strictly_dominates_block(cmp->src[1-side].src.ssa, pre))
+        return false;
+    unsigned cost = 0;
+    nir_foreach_instr (ins, arm) {
+        if (ins->type == nir_instr_type_load_const) continue;
+        if (ins->type == nir_instr_type_alu) {
+            cost += nir_instr_as_alu(ins)->def.num_components;
+        } else if (ins->type == nir_instr_type_intrinsic) {
+            auto *i = nir_instr_as_intrinsic(ins);
+            if (i->intrinsic != nir_intrinsic_load_ssbo ||
+                !(nir_intrinsic_access(i) & ACCESS_CAN_REORDER)) return false;
+            cost += 4;
+        } else {
+            return false;
+        }
+    }
+    return cost <= 32;
+}
+
 // A short conditional load normally blocks peephole_select. Expose only
 // statically identified, bounds-checked descriptors. Hoist the load and its
 // address, not the dependent arithmetic; the original select decides its use.
-void expose_counted_loads(nir_loop *loop, nir_if *exit_if) {
+void expose_counted_loads(nir_loop *loop, nir_if *exit_if, nir_def *iv, nir_block *pre) {
     foreach_list_typed (nir_cf_node, node, node, &loop->body) {
         if (node->type != nir_cf_node_if || node == &exit_if->cf_node) continue;
         auto *nif = nir_cf_node_as_if(node);
@@ -3094,6 +3167,9 @@ void expose_counted_loads(nir_loop *loop, nir_if *exit_if) {
                     (ins->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_load_ssbo))
                     last_load = ins;
             }
+            // This specific hot-arm proof supersedes the earlier generic
+            // loop-cache heuristic, which marked sparse updates don't-flatten.
+            if (likely_index_update(nif, blk, iv, pre)) nif->control = nir_selection_control_flatten;
             if (!last_load) continue;
             nir_foreach_instr_safe (ins, blk) {
                 nir_instr_set_speculated(ins);
@@ -3218,7 +3294,7 @@ void pair_checked_iterations(nir_loop *loop, nir_block *after) {
     nir_cf_reinsert(&original, nir_after_block(nir_loop_last_block(loop)));
 }
 
-bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
+bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id, bool &wide_shared) {
     static const bool enable_counted = [] {
         const char *e = std::getenv("NM_AIR_LOOPS");
         return !e || e[0] != '0';
@@ -3439,7 +3515,7 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
             CountedLoopCost cost;
             if (!check_unroll_loop_safety(loop, exit_if, break_in_then, bottom_tested, ro_only,
                                           gen2 ? std::max(2u, max_inner_ifs) : max_inner_ifs,
-                                          gen2 ? std::max(extend ? 6u : 4u, max_loads) : max_loads,
+                                          gen2 ? std::max(extend ? (small_compute(nir, chip_id) ? 9u : 6u) : 4u, max_loads) : max_loads,
                                           extend, cost)) continue;
 
             nir_def *cond_def = exit_if->condition.ssa;
@@ -3572,9 +3648,15 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                 }
                 continue;
             }
+            bool tile = false;
             uint32_t unroll_k = 4u;
             if (counted) {
                 unroll_k = cost.factor(fixed_trips != 0);
+                tile = small_compute(nir, chip_id) && matched_phi && step_val == 1 && bottom_tested &&
+                    cost.cacheable && cost.shared == cost.loads && cost.loads >= 3 && cost.loads <= 9 &&
+                    !cost.writes && !cost.branches && !cost.early_exit && cost.instructions <= 52 &&
+                    cost.carried <= 12 && consecutive_shared(header_blk, pre_blk, &matched_phi->def, cost.loads);
+                if (tile && (!fixed_trips || fixed_trips >= 4)) unroll_k = 4;
                 if (fixed_trips && unroll_k > fixed_trips) unroll_k = fixed_trips >= 2 ? 2 : 0;
                 if (!unroll_k || cost.instructions * unroll_k > growth_budget) continue;
             } else if (gate_ro_noif) {
@@ -3725,7 +3807,9 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                 }
             }
 
-            if (counted && cost.branches && cost.bounded) expose_counted_loads(loop, exit_if);
+            if (counted && cost.branches && cost.bounded)
+                expose_counted_loads(loop, exit_if, small_compute(nir, chip_id) && matched_phi ?
+                                     &matched_phi->def : nullptr, pre_blk);
             nir_convert_loop_to_lcssa(loop);
             nir_block *hdr_last_blk = nir_cf_node_as_block(nir_cf_node_prev(&exit_if->cf_node));
             nir_block *brk_blk = break_in_then ? nir_if_first_then_block(exit_if) : nir_if_first_else_block(exit_if);
@@ -3774,6 +3858,7 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
             }
 
             if (counted) {
+                wide_shared |= tile && unroll_k == 4;
                 growth_budget -= cost.instructions * unroll_k;
                 foreach_list_typed (nir_cf_node, node, node, &loop->body) {
                     if (node->type == nir_cf_node_block)
@@ -3890,7 +3975,7 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
 // Strict provable-24bit integer multiplication lowering:
 // ONLY rewrites 32-bit scalar `imul(s0, s1)` -> `umul24` when BOTH operands are strictly
 // proven in [0, 0xFFFFFF], or -> `imul24` when BOTH are strictly proven in [-8388608, 8388607].
-bool opt_lower_addr_imul_to_24bit(nir_shader *nir) {
+bool opt_lower_addr_imul_to_24bit(nir_shader *nir, bool small) {
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_ADDR_IMUL24");
         return !e || !e[0] || e[0] != '0';
@@ -3964,6 +4049,18 @@ bool opt_lower_addr_imul_to_24bit(nir_shader *nir) {
                 case nir_op_umax:
                     return is_provably_u24_bounded(alu->src[0].src.ssa, alu->src[0].swizzle[comp], max_val, depth + 1) &&
                            is_provably_u24_bounded(alu->src[1].src.ssa, alu->src[1].swizzle[comp], max_val, depth + 1);
+                case nir_op_iadd: {
+                    if (!small || d->bit_size != 32u) return false;
+                    uint32_t budget = max_val / 2;
+                    for (unsigned i : {0u, 1u}) {
+                        uint32_t v;
+                        if (get_const_u32_comp(alu->src[i].src.ssa, alu->src[i].swizzle[comp], v))
+                            return v <= max_val && is_provably_u24_bounded(alu->src[1-i].src.ssa,
+                                alu->src[1-i].swizzle[comp], max_val - v, depth + 1);
+                    }
+                    return is_provably_u24_bounded(alu->src[0].src.ssa, alu->src[0].swizzle[comp], budget, depth + 1) &&
+                           is_provably_u24_bounded(alu->src[1].src.ssa, alu->src[1].swizzle[comp], budget, depth + 1);
+                }
                 case nir_op_u2u32: {
                     const uint32_t sb = alu->src[0].src.ssa ? alu->src[0].src.ssa->bit_size : 32u;
                     return (sb <= 8u && max_val >= 0xFFu) || (sb <= 16u && max_val >= 0xFFFFu);
@@ -4078,7 +4175,7 @@ bool opt_lower_addr_imul_to_24bit(nir_shader *nir) {
     return any_progress;
 }
 
-bool opt_sink_loop_sfu_into_if(nir_shader *nir) {
+bool opt_sink_loop_sfu_into_if(nir_shader *nir, bool prefer_select) {
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_SINK_LOOP_SFU");
         return !e || !e[0] || e[0] != '0';
@@ -4187,6 +4284,12 @@ bool opt_sink_loop_sfu_into_if(nir_shader *nir) {
                     }
 
                     if (!ok || bcsels.empty() || !cond_ssa) continue;
+                    // Do not reintroduce a branch around a short SFU update
+                    // on the != side of an integer equality test.
+                    auto *test = nir_def_as_alu_or_null(cond_ssa);
+                    if (prefer_select && test && cone_set.size() <= 16 &&
+                        test->op == (in_true_arm ? nir_op_ine : nir_op_ieq))
+                        continue;
                     nir_instr *cond_ins = nir_def_instr(cond_ssa);
                     if (!cond_ins || cone_set.count(cond_ins) || bcsel_set.count(cond_ins)) continue;
 
@@ -4365,10 +4468,55 @@ bool opt_sink_loop_sfu_into_if(nir_shader *nir) {
     return any_progress;
 }
 
+// The fast variant may turn a direct DeviceBuffer byte load back into a
+// descriptor load. Match only the VA-table sequence in materialize_buffer_va:
+// no arbitrary pointers, signed offsets, index truncation or descriptor arrays.
+struct DirectByteAccess {
+    nir_intrinsic_instr *intr;
+    unsigned slot;
+    nir_def *offset;
+};
+
+bool direct_byte_access(nir_intrinsic_instr *intr, DirectByteAccess &out) {
+    const bool store = intr->intrinsic == nir_intrinsic_store_global;
+    auto *val = store ? intr->src[0].ssa : &intr->def;
+    if (val->bit_size != 8 || val->num_components > 4 || nir_intrinsic_access(intr)) return false;
+    nir_def *addr = intr->src[store].ssa;
+    auto *add = nir_def_as_alu_or_null(addr);
+    if (!add || add->op != nir_op_iadd || addr->bit_size != 64) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto *pack = nir_def_as_alu_or_null(add->src[i].src.ssa);
+        auto *ext = nir_def_as_alu_or_null(add->src[1-i].src.ssa);
+        if (!pack || pack->op != nir_op_pack_64_2x32 || !ext || ext->op != nir_op_u2u64 ||
+            ext->src[0].src.ssa->bit_size != 32 || ext->src[0].src.ssa->num_components != 1 ||
+            pack->src[0].swizzle[0] != 0 || pack->src[0].swizzle[1] != 1) continue;
+        auto *pair = pack->src[0].src.ssa;
+        unsigned slot, set;
+        if (pair->num_components != 2 || nir_def_instr(pair)->type != nir_instr_type_intrinsic ||
+            !try_extract_va_table_slot_and_set(pair, slot, set) || set) continue;
+        out = {intr, slot, ext->src[0].src.ssa};
+        return true;
+    }
+    return false;
+}
+
+void promote_direct_bytes(const DirectByteAccess &load) {
+    auto *intr = load.intr;
+    nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+    struct _nir_bindless_resource_ir3_indices handle{};
+    auto *buf = _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, load.slot), handle);
+    struct _nir_load_ssbo_indices idx{};
+    idx.align_mul = nir_intrinsic_align_mul(intr);
+    idx.align_offset = nir_intrinsic_align_offset(intr);
+    idx.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+    auto *data = _nir_build_load_ssbo(&b, intr->def.num_components, 8, buf, load.offset, idx);
+    nir_def_replace(&intr->def, data);
+}
+
 // Run after constant folding and dead-code elimination, before any retry clones.
 // Device-pointer arrays lower to one bindless SSBO per element. A read_write
 // declaration does not tell us which of those elements this specialization writes.
-NmAirCsAlias promote_guarded_reads(nir_shader *nir, const LoweredReflectionMeta &meta) {
+NmAirCsAlias promote_guarded_reads(nir_shader *nir, const LoweredReflectionMeta &meta, bool bytes) {
     uint32_t buffers = 0;
     for (const auto &b : meta.bindings) {
         if (b.kind == NM_AIR_BIND_ARGUMENT_BUFFER || b.kind == NM_AIR_BIND_ARGBUF_TP_PTR ||
@@ -4380,6 +4528,7 @@ NmAirCsAlias promote_guarded_reads(nir_shader *nir, const LoweredReflectionMeta 
     if (!buffers) return {};
 
     NmAirCsAlias alias{};
+    std::vector<DirectByteAccess> direct;
     uint32_t unknown_extent = 0;
     std::vector<std::pair<nir_intrinsic_instr *, uint32_t>> loads;
     nir_foreach_function_impl (impl, nir) {
@@ -4395,11 +4544,22 @@ NmAirCsAlias promote_guarded_reads(nir_shader *nir, const LoweredReflectionMeta 
                     case nir_intrinsic_ssbo_atomic:
                     case nir_intrinsic_ssbo_atomic_swap:
                         break;
-                    // The encoder cannot compare an arbitrary pointer or a
-                    // writable image view against all of the buffer slots.
                     case nir_intrinsic_load_global:
+                    case nir_intrinsic_store_global: {
+                        DirectByteAccess a{};
+                        if (!bytes || !direct_byte_access(intr, a) || !(buffers & (1u << a.slot))) return {};
+                        const unsigned bit = 1u << a.slot;
+                        unknown_extent |= bit;
+                        if (intr->intrinsic == nir_intrinsic_store_global) {
+                            alias.writes |= bit;
+                        } else {
+                            alias.reads |= bit;
+                            direct.push_back(a);
+                        }
+                        continue;
+                    }
+                    // No arbitrary pointers or writable image views.
                     case nir_intrinsic_load_global_offset:
-                    case nir_intrinsic_store_global:
                     case nir_intrinsic_store_global_offset:
                     case nir_intrinsic_global_atomic:
                     case nir_intrinsic_global_atomic_swap:
@@ -4448,6 +4608,9 @@ NmAirCsAlias promote_guarded_reads(nir_shader *nir, const LoweredReflectionMeta 
             nir_intrinsic_set_access(intr, static_cast<gl_access_qualifier>(
                 nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
     }
+    for (const auto &a : direct)
+        if (alias.reads & (1u << a.slot)) promote_direct_bytes(a);
+    if (!direct.empty()) nir_opt_dce(nir);
     return alias;
 }
 
@@ -6538,6 +6701,217 @@ bool simplify_known_bits(nir_shader *nir) {
         }
     }
     return any_progress;
+}
+
+// Form byte windows before Mesa lowers byte operations one at a time.
+// The ordinary alias/order checks still belong to the NIR vectorizer.
+bool cacheable_bytes(nir_intrinsic_instr *i) {
+    if (i->intrinsic != nir_intrinsic_load_ssbo || i->def.bit_size != 8 ||
+        i->src[1].ssa->bit_size != 32 || nir_intrinsic_offset_shift(i)) return false;
+    const auto a = nir_intrinsic_access(i);
+    unsigned slot, set;
+    return (a & ACCESS_CAN_REORDER) && !(a & (ACCESS_COHERENT | ACCESS_VOLATILE)) &&
+           extract_const_ssbo_slot_and_set(i->src[0], slot, set) && !set && slot < 31;
+}
+
+bool join_bytes(unsigned, unsigned, unsigned bits, unsigned n, int64_t hole,
+                nir_intrinsic_instr *lo, nir_intrinsic_instr *hi, void *) {
+    return !hole && bits == 8 && n <= 4 && cacheable_bytes(lo) && cacheable_bytes(hi);
+}
+
+// A product of a neighbouring index and the same stride is just one
+// add/subtract from the centre product, even after 32-bit wrap. Also handle
+// the zero-clamped edge select without dropping its predicate.
+bool reuse_row_products(nir_shader *nir) {
+    bool changed = false;
+    nir_foreach_function_impl (impl, nir) {
+        bool progress = false;
+        nir_foreach_block (blk, impl) {
+            std::vector<nir_alu_instr *> products;
+            nir_foreach_instr_safe (ins, blk) {
+                if (ins->type != nir_instr_type_alu) continue;
+                auto *mul = nir_instr_as_alu(ins);
+                if (mul->op != nir_op_imul || mul->def.num_components != 1 || mul->def.bit_size != 32)
+                    continue;
+                bool replaced = false;
+                for (unsigned side = 0; side < 2 && !replaced; ++side) {
+                    nir_scalar x = nir_scalar{mul->src[side].src.ssa, mul->src[side].swizzle[0]};
+                    auto *sel = nir_def_as_alu_or_null(x.def);
+                    unsigned arm = 0;
+                    if (sel && sel->op == nir_op_bcsel && x.def->num_components == 1) {
+                        for (unsigned j : {1u, 2u}) {
+                            if (nir_src_is_const(sel->src[j].src) && !nir_alu_src_as_uint(sel->src[j])) arm = 3 - j;
+                        }
+                        if (!arm) continue;
+                        x = nir_scalar{sel->src[arm].src.ssa, sel->src[arm].swizzle[0]};
+                    }
+                    auto *add = nir_def_as_alu_or_null(x.def);
+                    if (!add || add->op != nir_op_iadd || x.def->num_components != 1) continue;
+                    unsigned c = nir_src_is_const(add->src[0].src) ? 0 : 1;
+                    if (!nir_src_is_const(add->src[c].src)) continue;
+                    const uint32_t step = nir_alu_src_as_uint(add->src[c]);
+                    if (step != 1 && step != UINT32_MAX) continue;
+                    const auto &index = add->src[1-c], &stride = mul->src[1-side];
+                    auto same = [](const nir_alu_src &a, const nir_alu_src &b) {
+                        return a.src.ssa == b.src.ssa && a.swizzle[0] == b.swizzle[0];
+                    };
+                    for (auto *prev : products) {
+                        if (!(same(index, prev->src[0]) && same(stride, prev->src[1])) &&
+                            !(same(index, prev->src[1]) && same(stride, prev->src[0]))) continue;
+                        nir_builder b = nir_builder_at(nir_before_instr(ins));
+                        auto *dy = nir_channel(&b, stride.src.ssa, stride.swizzle[0]);
+                        auto *v = step == 1 ? nir_iadd(&b, &prev->def, dy) : nir_isub(&b, &prev->def, dy);
+                        if (arm) {
+                            auto *cond = nir_channel(&b, sel->src[0].src.ssa, sel->src[0].swizzle[0]);
+                            auto *zero = nir_imm_int(&b, 0);
+                            v = nir_bcsel(&b, cond, arm == 1 ? v : zero, arm == 1 ? zero : v);
+                        }
+                        nir_def_replace(&mul->def, v);
+                        replaced = progress = true;
+                        break;
+                    }
+                }
+                if (!replaced && products.size() < 64) products.push_back(mul);
+            }
+        }
+        changed |= nir_progress(progress, impl, nir_metadata_control_flow);
+    }
+    return changed;
+}
+
+// Work on the already scalarized memory expressions. Use exact low bits;
+// neither transformation assumes a smaller dispatch or signed index range.
+void fold_small_integer_ops(nir_shader *nir) {
+    bool changed = false;
+    nir_foreach_function_impl (impl, nir) {
+        bool progress = false;
+        nir_foreach_block (blk, impl) {
+            nir_foreach_instr_safe (ins, blk) {
+                if (ins->type != nir_instr_type_alu) continue;
+                auto *alu = nir_instr_as_alu(ins);
+                if (alu->def.num_components != 1 || alu->def.bit_size != 32) continue;
+                nir_builder b = nir_builder_at(nir_before_instr(ins));
+                if (alu->op == nir_op_u2u32) {
+                    auto *trunc = nir_def_as_alu_or_null(alu->src[0].src.ssa);
+                    if (!trunc || trunc->def.num_components != 1 || trunc->op != nir_op_u2u8 ||
+                        trunc->src[0].src.ssa->bit_size != 32 || !list_is_singular(&trunc->def.uses)) continue;
+                    auto *x = nir_channel(&b, trunc->src[0].src.ssa, trunc->src[0].swizzle[0]);
+                    nir_def_replace(&alu->def, nir_iand_imm(&b, x, 255));
+                    progress = true;
+                } else if (alu->op == nir_op_imul) {
+                    unsigned c = nir_src_is_const(alu->src[0].src) ? 0 : 1;
+                    if (!nir_src_is_const(alu->src[c].src)) continue;
+                    uint32_t k = nir_alu_src_as_uint(alu->src[c]);
+                    if (k < 3 || k > 257) continue;
+                    const bool plus = util_is_power_of_two_nonzero(k - 1);
+                    if (!plus && !util_is_power_of_two_nonzero(k + 1)) continue;
+                    auto &src = alu->src[1-c];
+                    auto *x = nir_channel(&b, src.src.ssa, src.swizzle[0]);
+                    auto *hi = nir_ishl_imm(&b, x, __builtin_ctz(plus ? k - 1 : k + 1));
+                    nir_def_replace(&alu->def, plus ? nir_iadd(&b, hi, x) : nir_isub(&b, hi, x));
+                    progress = true;
+                }
+            }
+        }
+        changed |= nir_progress(progress, impl, nir_metadata_control_flow);
+    }
+    if (changed) {
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+        nir_opt_cse(nir);
+    }
+}
+
+void lower_byte_windows(nir_shader *nir) {
+    bool found = false;
+    std::unordered_set<nir_intrinsic_instr *> aligned;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (blk, impl) {
+            nir_foreach_instr (ins, blk) {
+                if (ins->type != nir_instr_type_intrinsic) continue;
+                auto *i = nir_instr_as_intrinsic(ins);
+                if (!cacheable_bytes(i)) continue;
+                found = true;
+                // Record the original access alignment before the vectorizer
+                // infers a stronger alignment from just the relative offset.
+                unsigned mod;
+                if (nir_intrinsic_align(i) >= 4 &&
+                    nir_mod_analysis(nir_scalar{i->src[1].ssa, 0}, nir_type_uint, 4, &mod) && !mod)
+                    aligned.insert(i);
+            }
+        }
+    }
+    if (!found) return;
+
+    nir_load_store_vectorize_options options{};
+    options.modes = nir_var_mem_ssbo;
+    options.callback = join_bytes;
+    nir_opt_load_store_vectorize(nir, &options);
+
+    nir_foreach_function_impl (impl, nir) {
+        bool progress = false;
+        nir_foreach_block (blk, impl) {
+            nir_foreach_instr_safe (ins, blk) {
+                if (ins->type != nir_instr_type_intrinsic) continue;
+                auto *intr = nir_instr_as_intrinsic(ins);
+                const unsigned n = intr->def.num_components;
+                if (!cacheable_bytes(intr) || n < 2 || n > 4) continue;
+                auto *off = intr->src[1].ssa;
+                nir_builder b = nir_builder_at(nir_before_instr(ins));
+                auto fetch = [&](nir_def *at, unsigned bits, unsigned count) {
+                    struct _nir_load_ssbo_indices idx{};
+                    idx.access = nir_intrinsic_access(intr);
+                    idx.align_mul = bits / 8;
+                    return _nir_build_load_ssbo(&b, count, bits, intr->src[0].ssa, at, idx);
+                };
+                // Only use a dword if both the AIR access and its relative
+                // offset are word aligned. The descriptor rounds such tails
+                // up to a dword. At VA=2 mod 4 it rounds only to a halfword.
+                unsigned mod;
+                nir_def *lanes[4];
+                if (n >= 3 && nir_intrinsic_align(intr) >= 4 && aligned.count(intr) &&
+                    nir_mod_analysis(nir_scalar{off, 0}, nir_type_uint, 4, &mod) && !mod) {
+                    auto *data = fetch(off, 32, 1);
+                    for (unsigned i = 0; i < n; ++i)
+                        lanes[i] = nir_u2u8(&b, nir_ushr_imm(&b, data, 8 * i));
+                } else if (nir_intrinsic_align(intr) >= 2) {
+                    if (n != 4 || nir_intrinsic_align(intr) < 4) continue;
+                    // Four scalar byte loads can prove off % 4 == 0 without
+                    // proving the binding's base. Preserve halfword indexing.
+                    auto *pair = fetch(off, 16, 2);
+                    for (unsigned i = 0; i < n; ++i) {
+                        auto *v = nir_channel(&b, pair, i / 2);
+                        lanes[i] = nir_u2u8(&b, nir_ushr_imm(&b, v, 8 * (i & 1)));
+                    }
+                } else {
+                    // Three consecutive bytes always occupy two halfwords.
+                    // Keep the shifts in 16-bit lanes. A fourth byte needs
+                    // only its own containing halfword: for an even start it
+                    // can be EOF, so never read base+4 unconditionally.
+                    auto *start = nir_iand_imm(&b, off, -2);
+                    auto *odd = nir_iand_imm(&b, off, 1);
+                    auto *shift = nir_ishl_imm(&b, odd, 3);
+                    auto *pair = fetch(start, 16, n == 2 ? 1 : 2);
+                    auto *lo = nir_channel(&b, pair, 0);
+                    lanes[0] = nir_u2u8(&b, nir_ushr(&b, lo, shift));
+                    if (n >= 3) {
+                        auto *hi = nir_channel(&b, pair, 1);
+                        auto *mid = nir_bcsel(&b, nir_i2b(&b, odd), hi, nir_ushr_imm(&b, lo, 8));
+                        lanes[1] = nir_u2u8(&b, mid);
+                        lanes[2] = nir_u2u8(&b, nir_ushr(&b, hi, shift));
+                    }
+                    if (n != 3) {
+                        auto *last = nir_iand_imm(&b, nir_iadd_imm(&b, off, n - 1), -2);
+                        auto *tail = fetch(last, 16, 1);
+                        lanes[n-1] = nir_u2u8(&b, nir_ushr(&b, tail, nir_ixor(&b, shift, nir_imm_int(&b, 8))));
+                    }
+                }
+                nir_def_replace(&intr->def, nir_vec(&b, lanes, n));
+                progress = true;
+            }
+        }
+        nir_progress(progress, impl, nir_metadata_control_flow);
+    }
 }
 
 void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
@@ -11056,8 +11430,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.error_detail = std::move(budget_err);
         return res;
     }
+    const bool small = small_compute(nir, chip_id);
     const NmAirCsAlias alias = opts.alias_mode == NM_AIR_FLAG_ALIAS_VARIANT && opts.bindless && entry.stage == AirStage::Compute
-        ? promote_guarded_reads(nir, res.meta) : NmAirCsAlias{};
+        ? promote_guarded_reads(nir, res.meta, small) : NmAirCsAlias{};
+    // Constant-index accumulator arrays can otherwise hide an entire
+    // shared-memory loop behind load_deref/store_deref until ir3_finalize_nir.
+    if (small && nir->info.shared_size && !exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals) &&
+        nir_split_array_vars(nir, nir_var_function_temp)) {
+        nir_lower_vars_to_ssa(nir);
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+    }
     narrow_readonly_buffer_bindings(nir, res.meta);
     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
     NmAirReflection ubo_div_refl{};
@@ -11065,13 +11448,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     nir_shader *pre_lsr_unroll_nir =
         (!legacy_v34_mode() && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
-    bool lsr_or_unroll_changed = false;
+    bool lsr_or_unroll_changed = false, wide_shared = false;
     if (!legacy_v34_mode()) {
         if (opt_loop_strength_reduction(nir)) {
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
         }
-        if (opt_partial_unroll_4x(nir, chip_id)) {
+        if (opt_partial_unroll_4x(nir, chip_id, wide_shared)) {
             lsr_or_unroll_changed = true;
             opt_loop_strength_reduction(nir);
             nir_opt_peephole_select_options unroll_peep{};
@@ -11101,12 +11484,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         pre_lsr_unroll_nir = nullptr;
     }
 
-    auto run_post_unroll_frontend_tail = [compiler, policy](nir_shader *s) {
+    auto run_post_unroll_frontend_tail = [compiler, policy, small](nir_shader *s) {
         promote_readonly_ssbo_can_reorder(s, policy);
         mark_readonly_global_loads(s, policy);
         peel_global_const_offset(s);
         rewrite_disjoint_ior_to_iadd(s);
-        if (opt_lower_addr_imul_to_24bit(s)) {
+        if (small && reuse_row_products(s)) nir_opt_dce(s);
+        if (opt_lower_addr_imul_to_24bit(s, small)) {
             nir_opt_algebraic(s);
             nir_opt_cse(s);
             nir_opt_copy_prop(s);
@@ -11115,8 +11499,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_opt_copy_prop(s);
             nir_opt_dce(s);
         }
-        opt_sink_loop_sfu_into_if(s);
+        opt_sink_loop_sfu_into_if(s, small);
+        if (small) lower_byte_windows(s);
         lower_ssbo_sub16_and_unaligned(s);
+        if (small) fold_small_integer_ops(s);
         mark_nonuniform_bindless_accesses(s);
         if (!legacy_v34_mode() && compiler->gen < 8u) {
             widen_fp16_div_for_ftz(s);
@@ -11803,8 +12189,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // if opt_loop_strength_reduction or opt_partial_unroll_4x caused private-memory spilling
     // or dropped wavesize/occupancy, recompile from pre_lsr_unroll_nir and adopt when better.
     if (pre_lsr_unroll_nir) {
-        const bool already_max_occ =
-            (v->pvtmem_size == 0u && v->info.double_threadsize && v->info.max_waves >= 8);
+        // Four-word LDL trades some registers for four iterations per
+        // issue. Keep the same occupancy floor as the 128-lane path, in
+        // lanes, not waves; a spill or fewer resident lanes still retries.
+        const bool already_max_occ = v->pvtmem_size == 0u &&
+            ((v->info.double_threadsize && v->info.max_waves >= 8) ||
+             (wide_shared && v->info.max_waves >= 16));
         if (!already_max_occ) {
             nir_shader *fb_nir = pre_lsr_unroll_nir;
             pre_lsr_unroll_nir = nullptr;

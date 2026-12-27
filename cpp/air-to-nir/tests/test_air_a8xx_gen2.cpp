@@ -270,11 +270,14 @@ int main(int argc, char **argv) {
                                          cfg && cfg[0] && cfg[0] != '0';
                 if (own && (checkedWalk || !std::strncmp(d.name, "alias_", 6))) {
                     const auto &guard = a.reflection.cs_alias;
+                    const bool bytes = !std::strcmp(d.name, "alias_bytes");
+                    const char *small = std::getenv("NM_AIR_SMALL");
+                    const bool oldBytes = bytes && small && small[0] == '0';
                     const bool fixed = !std::strcmp(d.name, "alias_fixed");
-                    const bool unknown = !std::strcmp(d.name, "alias_unknown");
+                    const bool unknown = oldBytes || !std::strcmp(d.name, "alias_unknown");
                     const bool atomic = !std::strcmp(d.name, "alias_atomic");
-                    const uint32_t reads = unknown ? 0 : (fixed || atomic || checkedWalk ? 1 : 3);
-                    const uint32_t writes = unknown ? 0 : (fixed || checkedWalk ? 2 : atomic ? 4 : 16);
+                    const uint32_t reads = unknown ? 0 : (bytes || fixed || atomic || checkedWalk ? 1 : 3);
+                    const uint32_t writes = unknown ? 0 : (bytes || fixed || checkedWalk ? 2 : atomic ? 4 : 16);
                     if (guard.mode != NM_AIR_FLAG_ALIAS_VARIANT || guard.reads != reads || guard.writes != writes ||
                         guard.extent[0] != (fixed ? 8u : 0u) || guard.extent[1] != (fixed ? 4u : 0u))
                         fail("wrong guarded buffer masks or bounds");
@@ -287,7 +290,8 @@ int main(int argc, char **argv) {
                         fail("conservative variant");
                     if (!fixed && !unknown &&
                         (!a.disasm_utf8 || !std::strstr(a.disasm_utf8, "isam.v") ||
-                         !fallback.disasm_utf8 || !std::strstr(fallback.disasm_utf8, "ldib.") ||
+                         !fallback.disasm_utf8 || !std::strstr(fallback.disasm_utf8, bytes ? "ldg.a.u8" : "ldib.") ||
+                         (bytes && !std::strstr(a.disasm_utf8, "(u32)(x)")) ||
                          std::strstr(fallback.disasm_utf8, "isam.v"))) fail("guarded versus safe load path");
                     const std::string dir = std::string(argv[ai]) + ".cache";
                     NmAirCacheKey fastKey{}, safeKey{};
