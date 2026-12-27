@@ -39,6 +39,11 @@ NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     NmPm4SegmentedResult *out_result);
+/* A829 only: caller leases 16 bytes at profile_va through the last fence. */
+NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    uint64_t profile_va, NmPm4SegmentedResult *out_result);
 void nm_pm4_a8xx_release_borrowed(void);
 void nm_pm4_a8xx_result_free(NmPm4SegmentedResult *result);
 int nm_pm4_a8xx_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,

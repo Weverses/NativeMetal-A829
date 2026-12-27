@@ -2262,6 +2262,40 @@ void test_a830_vsc_binning_correctness(bool expect_vsc) {
     std::printf("PASS: A830 Gen8 HW VSC binning isolation, CACHE_CLEAN+WAIT_MEM_WRITES, and epilogue restore\n");
 }
 
+// Apart from the samples and their tail ordering, even the wait and cache
+// packets between consecutive dispatches must stay byte-for-byte identical.
+void test_profile(const std::vector<uint8_t> &batch) {
+    auto cfg = live_cfg(NM_ADRENO829_CHIP_ID);
+    std::vector<uint32_t> plain;
+    CHECK(emit(cfg.chip_id, true, batch, &plain) == NM_EMIT_OK, "plain A829 batch");
+    constexpr uint64_t va = 0x123456780ULL;
+    NmPm4SegmentedResult r{};
+    auto profile = [&](uint64_t dst) {
+        return nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
+            batch.data(), batch.size(), kAsGen, &cfg, nullptr, dst, &r);
+    };
+    CHECK(profile(va + 4) == NM_EMIT_ERR_INVALID_ARGUMENT, "misaligned sample");
+    CHECK(profile(va) == NM_EMIT_OK && r.word_count, "profiled A829 batch");
+    if (!r.word_count) return;
+    std::vector<uint32_t> words(r.words, r.words + r.word_count);
+    nm_pm4_a8xx_release_borrowed();
+    const uint32_t counter = 0x8e7 | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_IS_64B;
+    const uint32_t start[] = {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), counter, uint32_t(va), uint32_t(va >> 32)};
+    const uint32_t tail[] = {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1,
+        pm4_pkt7_hdr(CP_REG_TO_MEM, 3), counter, uint32_t(va + 8), uint32_t(va >> 32),
+        pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0)};
+    const auto first = std::search(words.begin(), words.end(), std::begin(start), std::end(start));
+    CHECK(first != words.end() && first < std::find(words.begin(), words.end(), pm4_pkt7_hdr(CP_EXEC_CS, 4)),
+          "AON before work");
+    CHECK(words.size() == plain.size() + 11 && words.size() >= 8 &&
+          std::equal(std::begin(tail), std::end(tail), words.end() - 8), "AON after final WFI");
+    if (first != words.end() && words.size() >= 11) {
+        words.erase(first, first + 4);
+        words.resize(words.size() - 7);
+        CHECK(words == plain, "level 1 changed the work or waits");
+    }
+}
+
 void test_gen8_bindless_invalidation() {
     constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
     constexpr uint32_t kRegSpUpdateCntlA8xx = 0xab1fu;
@@ -2439,6 +2473,11 @@ void test_gen8_bindless_invalidation() {
             cmds.push_back(c);
             rels.push_back(NmRelocEntry{1, 1, 0, kBl0Va, 1, 0});
         }
+        cmds.push_back(cmds.back());
+        rels.push_back(NmRelocEntry{2, 1, 0, kBl0Va, 1, 0});
+        test_profile(build_batch(cmds, ress, rels, {}));
+        cmds.pop_back();
+        rels.pop_back();
         const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
         NmPm4EmitConfig cfg = live_cfg(kA830);
         NmPm4SegmentedResult res{};

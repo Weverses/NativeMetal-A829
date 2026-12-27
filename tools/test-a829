@@ -144,6 +144,7 @@ front() {
         echo "PASS front end as $m: $(grep -c '^PASS' "$o/$m.txt") tests"
     done
     NM_V2_MOCK_DEVICE=a829 NM_NPU_OFFLOAD=1 NMV2_OBJC_TEST_FILTER=npu_implicit_submission "$o/test"
+    python3 tools/nm-profile/test_profile.py "$o/test"
 }
 
 rust() {

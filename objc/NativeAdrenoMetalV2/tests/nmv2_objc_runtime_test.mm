@@ -4871,6 +4871,11 @@ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLD
         assert(((BOOL (*)(id, SEL))objc_msgSend)(cb1, commitWaitSel) == YES);
         [cb1 waitUntilCompleted];
         assert([cb1 status] == MTLCommandBufferStatusCompleted);
+        if (!getenv("NM_PROFILE") || !*getenv("NM_PROFILE")) {
+            uint64_t stamp = UINT64_MAX;
+            get_ivar_bytes(cb1, "_profileCommitNs", &stamp, sizeof(stamp));
+            assert(stamp == 0); // no profiling clock read or slot on the normal commit path
+        }
         {
             NmV2Device *rawDev = nullptr;
             Ivar bbIvar = class_getInstanceVariable(object_getClass(ib), "_backendBox");
