@@ -3541,6 +3541,93 @@ static void test_surface_tail_deadlines() {
 extern "C" uint32_t nm_v2_host_test_resume_calls(id<MTLCommandBuffer> cb);
 extern "C" bool nm_v2_host_test_has_waiter(id<MTLCommandBuffer> cb);
 
+// The submit queue is deliberately held still: only the waiting thread
+// can submit the first CB. The second test occupies a custom callback
+// queue before the CB's callback queue has been resolved at submission.
+static void test_compute_wait_handoff(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLFunction> f = make_reflected_function(dev, @"wait_cs", MTLFunctionTypeKernel, YES, 0u, NO);
+    NSError *err = nil;
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
+    assert(p && !err);
+    auto encode = [&](id<MTLCommandBuffer> cb) {
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p];
+        [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        [enc endEncoding];
+    };
+    auto wait = [](dispatch_semaphore_t sem) {
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    };
+    dispatch_queue_t worker = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_queue_t submit = ((dispatch_queue_t (*)(id, SEL))objc_msgSend)(q, sel_registerName("commitQueue"));
+    auto entered = dispatch_semaphore_create(0);
+    auto release = dispatch_semaphore_create(0);
+    auto returned = dispatch_semaphore_create(0);
+    id<MTLCommandBuffer> first = [q commandBuffer];
+    encode(first);
+    [first addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        dispatch_semaphore_signal(entered);
+        wait(release);
+    }];
+    const char *fast = getenv("NM_V2_FAST_WAIT");
+    const char *disabled = getenv("NM_V2_DISABLE_INLINE_COMMIT");
+    bool expectInline = !(fast && *fast == '0') && !(disabled && *disabled == '1');
+    if (expectInline) dispatch_suspend(submit);
+    [first commit];
+    dispatch_async(worker, ^{
+        [first waitUntilCompleted];
+        dispatch_semaphore_signal(returned);
+    });
+    wait(entered);
+    assert(dispatch_semaphore_wait(returned, DISPATCH_TIME_NOW) != 0);
+    dispatch_semaphore_signal(release);
+    wait(returned);
+    if (expectInline) dispatch_resume(submit);
+
+    // An event wait belongs to the worker, even at the head. If the waiting
+    // thread stole it, it would be blocked inside the event, not on the CB.
+    id<MTLSharedEvent> event = [dev newSharedEvent];
+    id<MTLCommandBuffer> gated = [q commandBuffer];
+    [gated encodeWaitForEvent:event value:1];
+    encode(gated);
+    dispatch_suspend(submit);
+    [gated commit];
+    dispatch_async(worker, ^{
+        [gated waitUntilCompleted];
+        dispatch_semaphore_signal(returned);
+    });
+    for (int i = 0; i < 3000 && !nm_v2_host_test_has_waiter(gated); ++i) usleep(1000);
+    assert(nm_v2_host_test_has_waiter(gated));
+    event.signaledValue = 1;
+    dispatch_resume(submit);
+    wait(returned);
+    assert(gated.status == MTLCommandBufferStatusCompleted);
+
+    auto custom = dispatch_queue_create("nmv2.test.wait-handoff", DISPATCH_QUEUE_SERIAL);
+    ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(q, sel_registerName("setCompletionQueue:"), custom);
+    id<MTLCommandBuffer> prior = [q commandBuffer];
+    [prior enqueue];
+    id<MTLCommandBuffer> next = [q commandBuffer];
+    encode(next);
+    auto delivered = dispatch_semaphore_create(0);
+    [next addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(delivered); }];
+    [next commit];
+    dispatch_async(custom, ^{
+        [next waitUntilCompleted];
+        assert(next.status == MTLCommandBufferStatusCompleted);
+        assert(dispatch_semaphore_wait(delivered, DISPATCH_TIME_NOW) != 0);
+        dispatch_semaphore_signal(returned);
+    });
+    for (int i = 0; i < 3000 && !nm_v2_host_test_has_waiter(next); ++i) usleep(1000);
+    assert(nm_v2_host_test_has_waiter(next) && next.status == MTLCommandBufferStatusCommitted);
+    [prior commit];
+    wait(returned);
+    wait(delivered);
+    printf("PASS: synchronous compute submission respects enqueue order and callback wait predicates\n");
+}
+
 static void test_compute_resume_edges(id<MTLDevice> dev) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     id<MTLFunction> f = make_reflected_function(dev, @"resume_cs", MTLFunctionTypeKernel, YES, 0u, NO);
@@ -6604,6 +6691,7 @@ int main() {
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
         NMV2_RUN_TEST(test_r11c_gl_plugin_data_thresholds_and_yflip_viewport_scissor, dev);
         NMV2_RUN_TEST(test_r12_vfd_bindless_skip_and_draw_bundle_scissor_clamp, dev);
+        NMV2_RUN_TEST(test_compute_wait_handoff, dev);
         NMV2_RUN_TEST(test_compute_resume_edges, dev);
         NMV2_RUN_TEST(test_r13_compute_bindless_skip_and_async_gl_commit, dev);
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
