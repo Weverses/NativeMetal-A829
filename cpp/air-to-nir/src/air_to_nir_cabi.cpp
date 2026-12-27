@@ -648,6 +648,8 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_NO_ALIAS")) tag += "-nonoalias";
         // The cache owns both code and reflection. Even narrowing just the
         // access mask changes which hazards the planner sees after a warm hit.
+        if (env_on("NM_AIR_FORCE_SAFE_DELAY")) tag += "-safedelay";
+        if (env_on("NM_AIR_ENABLE_PREDICATION")) tag += "-predication";
         if (env_off("NM_AIR_NARROW_RW_BINDINGS")) tag += "-nonarrowrw";
         if (env_off("NM_AIR_PREAMBLE_GLOBAL_OPT")) tag += "-nopreglobal";
         if (env_off("NM_AIR_PEEL_GLOBAL_OFF")) tag += "-nopeelglobal";

@@ -113,11 +113,14 @@ shaders() {
     # Each invocation requires a cold miss followed by a hit. Share the
     # directory across processes to catch missing code/reflection key fields.
     (
+        unset NM_AIR_FORCE_SAFE_DELAY NM_AIR_ENABLE_PREDICATION
         unset NM_AIR_NARROW_RW_BINDINGS NM_AIR_PREAMBLE_GLOBAL_OPT NM_AIR_RO_SSBO_ISAM
         "$o/backend" "$o/cache"
         NM_AIR_NARROW_RW_BINDINGS=0 "$o/backend" "$o/cache"
         NM_AIR_PREAMBLE_GLOBAL_OPT=0 "$o/backend" "$o/cache"
         NM_AIR_RO_SSBO_ISAM=1 "$o/backend" "$o/cache"
+        NM_AIR_FORCE_SAFE_DELAY=1 "$o/backend" "$o/cache"
+        NM_AIR_ENABLE_PREDICATION=1 "$o/backend" "$o/cache"
     )
     # A process for each library: one that stops the compiler does not hide the others.
     pids=(); "$o/gen2" --own "$o/cases.metallib" > "$o/0.txt" 2>&1 & pids+=($!)
