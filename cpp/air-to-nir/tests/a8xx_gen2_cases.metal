@@ -205,3 +205,30 @@ kernel void regroup_shared(device uint *out [[buffer(0)]], threadgroup uint *t [
     threadgroup_barrier(mem_flags::mem_threadgroup);
     out[p] = t[(p + 1) & 31];
 }
+
+// Dynamic limits keep the latch in the bitcode. The short prefix and
+// first-exit reductions should each coalesce four adjacent scalar loads.
+kernel void counted_prefix(const device float *a [[buffer(0)]], device float *b [[buffer(1)]],
+                           constant uint &n [[buffer(2)]], uint g [[thread_position_in_grid]]) {
+    float s = 0;
+    uint i = 0;
+    do { s += a[g+i]; } while (++i != n);
+    b[g] = s;
+}
+kernel void counted_break(const device float *a [[buffer(0)]], device float *b [[buffer(1)]],
+                          constant uint &n [[buffer(2)]], uint g [[thread_position_in_grid]]) {
+    float s = 0;
+    for (uint i = 0; i < n; ++i) {
+        float x = a[g+i];
+        if (x > 0.98f) break;
+        s += x;
+    }
+    b[g] = s;
+}
+kernel void counted_stride(const device float *a [[buffer(0)]], device float *b [[buffer(1)]],
+                           constant uint &n [[buffer(2)]], uint g [[thread_position_in_grid]]) {
+    float s = 0;
+    for (uint i = g & 127u; i < n; i += 128)
+        if (i != g) s += a[i];
+    b[g] = s;
+}
