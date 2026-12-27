@@ -6115,7 +6115,11 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     // Lower runtime-indexed local arrays up to 128 elements to if-else trees (eliminates
     // MERGEDREGS half-reg `r<a0.x + K>` hazards and avoids private-memory spilling on FP32 arrays).
     if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
-        if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 128)) {
+        static const unsigned s_tree_max = []() -> unsigned {
+            const char *e = std::getenv("NM_AIR_ARRAY_TREE_MAX");
+            return e && e[0] ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 128u;
+        }();
+        if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, s_tree_max)) {
             nir_opt_deref(nir);
             nir_opt_copy_prop_vars(nir);
             nir_opt_dead_write_vars(nir);

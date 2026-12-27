@@ -646,6 +646,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_one("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
         if (env_one("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
         if (env_off("NM_AIR_NO_ALIAS")) tag += "-nonoalias";
+        if (const char *tree = std::getenv("NM_AIR_ARRAY_TREE_MAX")) tag += std::string("-tree") + tree;
         // The cache owns both code and reflection. Even narrowing just the
         // access mask changes which hazards the planner sees after a warm hit.
         if (env_on("NM_AIR_FORCE_SAFE_DELAY")) tag += "-safedelay";
