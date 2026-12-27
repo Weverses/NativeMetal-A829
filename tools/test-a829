@@ -22,7 +22,7 @@ mkdir -p "${1:-build/test-a829}"; W=$(cd "${1:-build/test-a829}" && pwd)
 MESA="$W/mesa"; MB="$W/mesa-checked"
 export ASAN_OPTIONS=detect_leaks=0
 
-if [ -s "$MB/${MESA_TARGETS[0]}" ] && ! git -C "$MESA" apply --reverse --check "$PWD/patches/0007-ir3-profile.patch" "$PWD/patches/0009-ir3-stagger-fetch.patch" 2>/dev/null; then
+if [ -s "$MB/${MESA_TARGETS[0]}" ] && ! git -C "$MESA" apply --reverse --check "$PWD/patches/0007-ir3-profile.patch" "$PWD/patches/0009-ir3-stagger-fetch.patch" "$PWD/patches/0010-ir3-scalar-loop-cost.patch" 2>/dev/null; then
     echo "The cached Mesa lacks the current IR3 profiling or scheduler patches. Run tools/test-a829 with a fresh work directory." >&2
     exit 1
 fi
@@ -114,7 +114,7 @@ shaders() {
     # Each invocation requires a cold miss followed by a hit. Share the
     # directory across processes to catch missing code/reflection key fields.
     (
-        unset NM_AIR_FORCE_SAFE_DELAY NM_AIR_ENABLE_PREDICATION NM_IR3_ADAPT_FETCH NM_IR3_TUNE
+        unset NM_AIR_CS_SALU NM_AIR_FS_SALU NM_AIR_FORCE_SAFE_DELAY NM_AIR_ENABLE_PREDICATION NM_IR3_ADAPT_FETCH NM_IR3_TUNE
         unset NM_AIR_NARROW_RW_BINDINGS NM_AIR_PREAMBLE_GLOBAL_OPT NM_AIR_RO_SSBO_ISAM
         "$o/backend" "$o/cache"
         NM_AIR_NARROW_RW_BINDINGS=0 "$o/backend" "$o/cache"
@@ -123,6 +123,9 @@ shaders() {
         NM_AIR_FORCE_SAFE_DELAY=1 "$o/backend" "$o/cache"
         NM_AIR_ENABLE_PREDICATION=1 "$o/backend" "$o/cache"
         NM_IR3_ADAPT_FETCH=1 "$o/backend" "$o/cache"
+        NM_AIR_CS_SALU=0 "$o/backend" "$o/cache"
+        NM_AIR_CS_SALU=auto "$o/backend" "$o/cache"
+        NM_AIR_FS_SALU=auto "$o/backend" "$o/cache"
     )
     NM_AIR_NO_ALIAS=0 NM_AIR_NO_DIR_RO=1 NM_AIR_RO_SSBO_ISAM=1 "$o/gen2" --own "$o/cases.metallib"
     # A process for each library: one that stops the compiler does not hide the others.
