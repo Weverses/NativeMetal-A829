@@ -7733,6 +7733,24 @@ private:
 
 #include "air_imageblock.inc"
 
+    // A linked function may query uniformity solely to feed llvm.assume.
+    // That hint has no lowering. Do not manufacture a subgroup vote for it.
+    bool only_used_by_assume(uint32_t id) const {
+        if (!cur_fn_ || !id) return false;
+        for (const auto &bb : cur_fn_->blocks) {
+            for (const AirInst &user : bb.insts) {
+                if (user.br_cond_val == id) return false;
+                for (const auto &inc : user.phi)
+                    if (inc.val_id == id) return false;
+                if (std::find(user.operands.begin(), user.operands.end(), id) == user.operands.end()) continue;
+                if (user.kind != InstKind::Call) return false;
+                const auto *callee = cur_mod_->lookup_function(user.callee_val_id);
+                if (!callee || callee->name != "llvm.assume") return false;
+            }
+        }
+        return true;
+    }
+
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
@@ -9595,6 +9613,11 @@ private:
             return true;
         }
         if (starts_with(op, "air.is_uniform.") && a0()) {
+            if (op == "air.is_uniform.i1" && entry_.stage == AirStage::Compute &&
+                opts_.standalone_stitch_symbol.empty() && only_used_by_assume(inst.value_id)) {
+                out.ssa = nir_imm_true(&b_);
+                return true;
+            }
             meta_.uses_subgroups = true;
             nir_def *first_lane = simd32() ? sgm_mask_lane(simd32_first_lane()) : nullptr;
             nir_def *v = a0();

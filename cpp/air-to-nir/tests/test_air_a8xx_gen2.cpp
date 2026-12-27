@@ -209,6 +209,7 @@ int main(int argc, char **argv) {
                                        !std::strcmp(d.name, "regroup_quad_vec");
                     const bool ids = !independent && std::strcmp(d.name, "deep_barrier") &&
                         std::strcmp(d.name, "regroup_simd") && std::strcmp(d.name, "regroup_lane") &&
+                        std::strcmp(d.name, "regroup_vote") &&
                         std::strncmp(d.name, "regroup_quad", 12) && std::strcmp(d.name, "regroup_shared");
                     if (a.reflection.cs_pairing != (quads ? NM_AIR_PAIR_QUADS :
                                                     ids ? NM_AIR_PAIR_ELIGIBLE : NM_AIR_PAIR_NONE))

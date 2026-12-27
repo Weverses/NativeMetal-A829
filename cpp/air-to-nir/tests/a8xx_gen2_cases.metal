@@ -290,6 +290,19 @@ kernel void thread_atomic_float(device const float *a [[buffer(0)]], device floa
     d[2] = atomic_load_explicit(&value, memory_order_relaxed);
 }
 
+// The first vote only feeds a discarded optimizer hint. The second
+// contributes to the output and must still exclude every regrouping.
+kernel void regroup_assume(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]],
+                           uint g [[threadgroup_position_in_grid]]) {
+    bool same = __metal_is_uniform((g & 1) != 0);
+    __builtin_assume(same);
+    out[p] = g;
+}
+kernel void regroup_vote(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]],
+                         uint g [[threadgroup_position_in_grid]]) {
+    out[p] = g + uint(__metal_is_uniform((p & 1) != 0));
+}
+
 // Logical 32-lane groups, including the CTAs that share a physical tile.
 kernel void regroup_ids(device uint *a [[buffer(0)]], device uint *out [[buffer(1)]],
                         uint3 p [[thread_position_in_grid]], uint3 n [[threads_per_grid]],
