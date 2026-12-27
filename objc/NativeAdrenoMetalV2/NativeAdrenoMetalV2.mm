@@ -10369,6 +10369,8 @@ struct NMV2ArgBufTable {
     BOOL _canRegroup;
     BOOL _canPair32;
     BOOL _canPair64;
+    uint32_t _uniformLoads;
+    uint32_t _divergentLoads;
     BOOL _pairNeedsLinear;
     uint32_t _pairMode;
     int32_t _constsUboIdx;
@@ -20114,12 +20116,13 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     }
     if (result) {
         const char *fnName = (_function && _function->_name) ? _function->_name.UTF8String : "<unnamed>";
-        nm_v2_diag_logf("CS-TPG-SPEC fn=%s tpg=(%lu,%lu,%lu) pairMode=%u regs=%u->%u pvt=%u->%u instr=%u->%u thr=%u->%u",
+        nm_v2_diag_logf("CS-TPG-SPEC fn=%s tpg=(%lu,%lu,%lu) pairMode=%u regs=%u->%u pvt=%u->%u instr=%u->%u thr=%u->%u loads=%u/%u->%u/%u",
                         fnName, (unsigned long)w, (unsigned long)h, (unsigned long)d, pairMode,
                         _fullRegs, result->_fullRegs,
                         _pvtmemSizePerItem, result->_pvtmemSizePerItem,
                         _instrlenBlocks, result->_instrlenBlocks,
-                        _threadsizeMode, result->_threadsizeMode);
+                        _threadsizeMode, result->_threadsizeMode, _uniformLoads, _divergentLoads,
+                        result->_uniformLoads, result->_divergentLoads);
         return result;
     }
     return self;
@@ -28205,10 +28208,19 @@ static void nm_v2_regroup(MTLSize &groups, MTLSize &exact, MTLSize &local, NSUIn
 }
 
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
+// A longer Y run trades input locality for wave-uniform loads. Count
+// addresses, not SIMD lanes, and require the faster descriptor route.
+static bool nm_v2_prefer_uniform_z(NMV2ComputePipelineState *base, NMV2ComputePipelineState *trial) {
+    return trial->_alias.ubo_views && !trial->_pvtmemSizePerItem &&
+        trial->_maxWaves >= base->_maxWaves &&
+        trial->_uniformLoads >= base->_uniformLoads + 4 &&
+        trial->_divergentLoads <= base->_divergentLoads / 2;
+}
+
 // Work in logical group counts until a shape has been chosen. A short
 // final pack uses NDRANGE_7; the cache key needs no tail-specific bit.
 static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups,
-                                  MTLSize &local, MTLSize &exact) {
+                                  MTLSize &local, MTLSize &exact, bool uniformZ) {
     if (!local.width || !local.height || !local.depth ||
         local.width > 64 || local.height > 64 || local.depth > 64 ||
         !groups.width || !groups.height || !groups.depth ||
@@ -28221,10 +28233,6 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
     if (exact.width && (exact.width != grid.width || exact.height != grid.height ||
                         exact.depth != grid.depth)) return 0;
 
-    static const bool uniformZ = [] {
-        const char *e = getenv("NM_CS_UNIFORM_Z");
-        return e && e[0] == '1';
-    }();
     if (uniformZ && !pso->_pairNeedsLinear && local.width == 1 && local.depth > 1 &&
         !(grid.height % 64)) {
         groups = MTLSizeMake(grid.width, grid.height / 64, grid.depth);
@@ -28922,19 +28930,36 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
     const MTLSize logical = threadsPerThreadgroup;
     if (!indirectBuf && (origPipe->_canPair32 || origPipe->_canPair64)) {
-        MTLSize physical = logical, groups = threadgroupsPerGrid, exact = nonUniformThreads;
-        const uint32_t mode = nm_v2_pair_groups(origPipe, groups, physical, exact);
-        if (mode) {
+        enum class WaveY { Off, Auto, Force };
+        static const WaveY policy = [] {
+            const char *e = getenv("NM_CS_UNIFORM_Z");
+            if (e && e[0] == '1') return WaveY::Force;
+            return e && !strcmp(e, "auto") ? WaveY::Auto : WaveY::Off;
+        }();
+        bool tryY = policy == WaveY::Force || (policy == WaveY::Auto && origPipe->_divergentLoads >= 8 &&
+                    threadgroupsPerGrid.depth >= 2 && threadgroupsPerGrid.height >= 8);
+        for (;;) {
+            MTLSize physical = logical, groups = threadgroupsPerGrid, exact = nonUniformThreads;
+            const uint32_t mode = nm_v2_pair_groups(origPipe, groups, physical, exact, tryY);
+            if (!mode) break;
             // Uniform-Z always emits 1x64x1; key that variant by the logical
             // size, which is part of the shader's ID reconstruction instead.
-            const MTLSize key = mode == NM_AIR_PAIR_UNIFORM_Z ? logical : physical;
+            const bool flat = mode == NM_AIR_PAIR_UNIFORM_Z;
+            const MTLSize key = flat ? logical : physical;
             auto *paired = [origPipe _specializedPipelineForThreadsPerThreadgroup:key pairMode:mode];
-            if (paired && paired->_pairMode == mode) {
+            const bool available = paired && paired->_pairMode == mode;
+            if (flat && policy == WaveY::Auto &&
+                (!available || !nm_v2_prefer_uniform_z(origPipe, paired) || nm_v2_needs_alias_safe(self, paired))) {
+                tryY = false; // retry ordinary packing with untouched geometry
+                continue;
+            }
+            if (available) {
                 activePipe = paired;
                 threadsPerThreadgroup = physical;
                 threadgroupsPerGrid = groups;
                 nonUniformThreads = exact;
             }
+            break;
         }
     }
 #endif
@@ -39880,7 +39905,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_profileId = st->_profiler->writer->pipeline(cacheDigest, fn->_name.UTF8String, facts, isa, length);
     }
 #if NM_V2_HAS_AIR_COMPILER
-    if (isAirCompiled) pso->_alias = fn->_airCompiled.reflection.cs_alias;
+    if (isAirCompiled) {
+        const auto &r = fn->_airCompiled.reflection;
+        pso->_alias = r.cs_alias;
+        pso->_uniformLoads = r.cs_uniform_loads;
+        pso->_divergentLoads = r.cs_divergent_loads;
+    }
 #endif
     __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
     NMV2_LOCK(st) {

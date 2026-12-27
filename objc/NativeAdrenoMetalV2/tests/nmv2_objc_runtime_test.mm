@@ -2226,10 +2226,12 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     assert(pso && queue);
     const char *toggle = getenv("NM_CS_REGROUP");
     const bool on = !toggle || *toggle != '0';
+    id<MTLBuffer> viewInput = nil;
     auto check = [&](MTLSize grid, MTLSize requested, MTLSize chosen, bool uniform, bool indirect = false) {
         auto cb = [queue commandBuffer];
         auto e = [cb computeCommandEncoder];
         [e setComputePipelineState:pso];
+        if (viewInput) [e setBuffer:viewInput offset:0 atIndex:0];
         if (indirect) {
             uint32_t args[] = {0, 7, 3, 1};
             auto b = [dev newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
@@ -2307,6 +2309,7 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
         set_ivar_bytes(v, "_pairMode", &axis, sizeof(axis));
         const uint64_t key = shape.width | (shape.height<<16) | (shape.depth<<32) | (uint64_t(axis)<<48);
         [(NSObject *)pso setValue:[@{@(key):v} mutableCopy] forKey:@"tpgSpecCache"];
+        return v;
     };
     const MTLSize t{1,8,4}, z{1,8,8}, y{1,16,4}, wide{1,8,16}, flatY{1,64,1};
     prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? t : z, flat ? 6 : 3);
@@ -2344,6 +2347,25 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     check({2080,1,1}, {32,1,1}, pairOn ? MTLSizeMake(64,1,1) : MTLSizeMake(32,1,1), true);
     prepare(NM_AIR_PAIR_ELIGIBLE, 8, {8,8,1}, 1);
     check({480,8,1}, q, q, true);                 // not a line
+    if (getenv("NM_CS_UNIFORM_Z") && !strcmp(getenv("NM_CS_UNIFORM_Z"), "auto")) {
+        auto trial = prepare(NM_AIR_PAIR_ELIGIBLE, 32, t, NM_AIR_PAIR_UNIFORM_Z);
+        const uint32_t varying = 28, fixed = 16, remaining = 12;
+        set_ivar_bytes(pso, "_divergentLoads", &varying, sizeof(varying));
+        set_ivar_bytes(trial, "_uniformLoads", &fixed, sizeof(fixed));
+        set_ivar_bytes(trial, "_divergentLoads", &remaining, sizeof(remaining));
+        NmAirCsAlias guard{};
+        guard.mode = NM_AIR_FLAG_ALIAS_VARIANT;
+        guard.ubo_views = 1;
+        guard.view_slots = 4;
+        set_ivar_bytes(trial, "_alias", &guard, sizeof(guard));
+        viewInput = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        check({1,384,8}, t, pairOn ? flatY : t, true);
+        viewInput = [dev newBufferWithLength:0x80000 options:MTLResourceStorageModeShared];
+        check({1,384,8}, t, t, true); // view too large, ordinary pair not cached
+        viewInput = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        set_ivar_bytes(trial, "_divergentLoads", &varying, sizeof(varying));
+        check({1,384,8}, t, t, false); // no reduction in divergent loads
+    }
     printf("PASS: direct grid regroup %s, PM4 local/last sizes, offsets, exact coverage and indirect exclusion\n", on?"on":"off");
 }
 

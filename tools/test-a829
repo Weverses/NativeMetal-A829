@@ -167,6 +167,7 @@ front() {
     NM_V2_MOCK_DEVICE=a829 NM_CS_PAIR32=0 NMV2_OBJC_TEST_FILTER=regroup_direct_grid "$o/test"
     NM_V2_MOCK_DEVICE=a829 NM_CS_PAIR64=0 NM_CS_PACK4=0 NMV2_OBJC_TEST_FILTER=regroup_direct_grid "$o/test"
     NM_V2_MOCK_DEVICE=a829 NM_CS_UNIFORM_Z=1 NMV2_OBJC_TEST_FILTER=regroup_direct_grid "$o/test"
+    NM_V2_MOCK_DEVICE=a829 NM_CS_UNIFORM_Z=auto NMV2_OBJC_TEST_FILTER=regroup_direct_grid "$o/test"
     NM_V2_MOCK_DEVICE=a829 NM_NPU_OFFLOAD=1 NMV2_OBJC_TEST_FILTER=npu_implicit_submission "$o/test"
     python3 tools/nm-profile/test_profile.py "$o/test"
 }
