@@ -3659,6 +3659,60 @@ static void test_kernel_surface_sync_replaces_the_wait() {
     printf("PASS: a kernel that waits in the IOSurface lock takes the wait over, except for shadows\n");
 }
 
+static void test_persistent_compute_reads(id<MTLDevice> dev) {
+    if (!nmv2_mock_is_a829()) return;
+    auto fn = make_reflected_function(dev, @"write_output", MTLFunctionTypeKernel, YES, 0u, NO);
+    const uint32_t used = 3, written = 2;
+    set_ivar_bytes(fn, "_usedBufSlotMask", &used, sizeof(used));
+    set_ivar_bytes(fn, "_rwBufSlotMask", &written, sizeof(written));
+    auto pipe = [dev newComputePipelineStateWithFunction:fn error:nullptr];
+    auto queue = [dev newCommandQueue];
+    auto desc = [MTLHeapDescriptor new];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    desc.size = 512 * 1024;
+    auto heap = [dev newHeapWithDescriptor:desc];
+    auto table = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    auto other = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(heap && pipe && table && other);
+    for (bool viaHeap : {false, true}) {
+        auto data = viaHeap ? [heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate]
+                            : [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(data);
+        auto cb = [queue commandBuffer];
+        auto e = [cb computeCommandEncoder];
+        // Declare once, write data directly, then read through table. The
+        // second dispatch has no direct reference to the written allocation.
+        if (viaHeap) [e useHeap:heap]; else [e useResource:data usage:MTLResourceUsageRead];
+        [e setComputePipelineState:pipe];
+        [e setBuffer:table offset:0 atIndex:0];
+        for (id<MTLBuffer> out : {data, other}) {
+            [e setBuffer:out offset:0 atIndex:1];
+            [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        }
+        [e endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
+        std::vector<uint32_t> words(16384);
+        uint32_t count = 0, dispatches = 0;
+        assert(nm_v2_host_test_emit_last_batch_pm4(dev, words.data(), words.size(), &count));
+        bool invalidated = false, waited = false;
+        for (uint32_t i = 0; i < count;) {
+            const uint32_t h = words[i++], type = h >> 28;
+            const uint32_t len = type == 4 ? h & 0x7f : h & 0x7fff;
+            assert((type == 4 || type == 7) && i + len <= count);
+            const uint32_t op = type == 7 ? (h >> 16) & 0x7f : UINT32_MAX;
+            if (op == CP_EXEC_CS) ++dispatches;
+            if (dispatches == 1 && op == CP_EVENT_WRITE7 && len &&
+                (words[i] & CP_EVENT_WRITE7_0_EVENT__MASK) == CACHE_INVALIDATE7) invalidated = true;
+            if (dispatches == 1 && invalidated && op == CP_WAIT_FOR_IDLE) waited = true;
+            i += len;
+        }
+        assert(dispatches == 2 && waited);
+    }
+    printf("PASS: persistent useResource/read and useHeap see intervening direct writes\n");
+}
+
 static void test_guarded_buffer_dispatch(id<MTLDevice> dev) {
     if (!nmv2_mock_is_a829()) return;
     auto make = [&](const char *name, uint32_t bound) {
@@ -6481,6 +6535,7 @@ int main() {
         NMV2_RUN_TEST(test_surface_tail_deadlines);
         NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
         NMV2_RUN_TEST(test_kernel_surface_sync_replaces_the_wait);
+        NMV2_RUN_TEST(test_persistent_compute_reads, dev);
         NMV2_RUN_TEST(test_guarded_buffer_dispatch, dev);
         NMV2_RUN_TEST(test_simdgroups_of_32_threads_are_reported, dev);
         NMV2_RUN_TEST(test_w4_pso_lru_and_air_mem_cache, dev);
