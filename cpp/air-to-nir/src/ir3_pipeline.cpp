@@ -4618,6 +4618,166 @@ NmAirCsAlias promote_guarded_reads(nir_shader *nir, const LoweredReflectionMeta 
     return alias;
 }
 
+// Four adjacent float loads can vectorize without improving the original
+// 4-byte alignment annotation. Prove the byte offset separately: a scalar
+// induction phi preserves its low zero bits if every entry and step does.
+bool cs_aligned_vec4(nir_intrinsic_instr *load) {
+    if (nir_intrinsic_align(load) >= 16) return true;
+    nir_def *d = load->src[1].ssa;
+    unsigned mask = 15u >> nir_intrinsic_offset_shift(load);
+    if (d->num_components != 1 || d->bit_size != 32) return false;
+    if (auto *a = nir_def_as_alu_or_null(d); a && a->op == nir_op_ishl &&
+        a->src[1].src.ssa->num_components == 1 && nir_src_is_const(a->src[1].src)) {
+        mask >>= nir_src_as_uint(a->src[1].src) & 31;
+        d = a->src[0].src.ssa;
+    }
+    if (!mask) return true;
+    if (d->num_components != 1 || nir_def_instr(d)->type != nir_instr_type_phi) return false;
+    bool entry = false;
+    nir_foreach_phi_src (src, nir_instr_as_phi(nir_def_instr(d))) {
+        if (nir_src_is_const(src->src)) {
+            if (nir_src_as_uint(src->src) & mask) return false;
+            entry = true;
+            continue;
+        }
+        auto *step = nir_def_as_alu_or_null(src->src.ssa);
+        if (!step || step->op != nir_op_iadd) return false;
+        const unsigned self = step->src[0].src.ssa == d ? 0 : 1;
+        const auto &delta = step->src[self ^ 1].src;
+        if (step->src[self].src.ssa != d || delta.ssa->num_components != 1 ||
+            !nir_src_is_const(delta) || (nir_src_as_uint(delta) & mask)) return false;
+    }
+    return entry;
+}
+
+// Bind both interpretations in disjoint descriptor slots. In particular the
+// scalar remainder of an unrolled loop can keep using the original SSBO.
+struct CsLoadPlan {
+    uint32_t uniform = 0, divergent = 0;
+    uint32_t ubo_views = 0, ssbo_views = 0, view_slots = 0;
+};
+
+CsLoadPlan plan_cs_loads(nir_shader *nir, const LoweredReflectionMeta &meta,
+                         const NmAirCsAlias &alias, bool enable, bool scalar) {
+    CsLoadPlan plan{};
+    if (nir->info.stage != MESA_SHADER_COMPUTE) return plan;
+
+    uint32_t available = 0x7fffffff, devices = 0, constants = 0;
+    for (const auto &b : meta.bindings) {
+        if (b.kind == NM_AIR_BIND_ARGUMENT_BUFFER || b.kind == NM_AIR_BIND_ARGBUF_TP_PTR ||
+            b.kind == NM_AIR_BIND_VISIBLE_FN_TABLE) enable = false;
+        if (b.desc_set || b.desc_slot >= 31) continue;
+        const uint32_t bit = 1u << b.desc_slot;
+        available &= ~bit;
+        if (b.metal_index != b.desc_slot || (b.access & NM_AIR_ACCESS_WRITE)) continue;
+        if (b.kind == NM_AIR_BIND_BUFFER_DEVICE) devices |= bit;
+        if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.buffer_size) constants |= bit;
+    }
+    struct Candidate {
+        nir_intrinsic_instr *load;
+        unsigned slot;
+        bool use_ubo;
+    };
+    std::vector<Candidate> candidates;
+    nir_divergence_analysis(nir);
+    nir_foreach_function_impl (impl, nir) {
+        std::unordered_set<nir_cf_node *> outer;
+        nir_foreach_loop (loop, impl) {
+            for (auto *p = loop->cf_node.parent; p; p = p->parent) {
+                if (p->type == nir_cf_node_loop) outer.insert(p);
+            }
+        }
+        std::unordered_map<nir_cf_node *, unsigned> shared_words;
+        nir_foreach_block (block, impl) {
+            auto *parent = block->cf_node.parent;
+            while (parent && parent->type == nir_cf_node_if) parent = parent->parent;
+            const bool inner = parent && parent->type == nir_cf_node_loop && !outer.count(parent);
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                auto *load = nir_instr_as_intrinsic(instr);
+                const bool ssbo = load->intrinsic == nir_intrinsic_load_ssbo;
+                if (!ssbo && load->intrinsic != nir_intrinsic_load_ubo) continue;
+                uint32_t slot, set;
+                if (!extract_const_ssbo_slot_and_set(load->src[0], slot, set)) {
+                    // An indirect descriptor index could address a spare slot.
+                    enable = false;
+                    continue;
+                }
+                if (set || slot >= 31) continue;
+                const uint32_t bit = 1u << slot;
+                available &= ~bit;
+                const bool varying = load->src[1].ssa->divergent || load->src[0].ssa->divergent;
+                if (inner) {
+                    if (varying) ++plan.divergent;
+                    else ++plan.uniform;
+                }
+                const unsigned acc = nir_intrinsic_access(load);
+                if (!enable || load->def.bit_size != 32 || load->num_components > 4 ||
+                    load->src[1].ssa->bit_size != 32 || nir_src_is_const(load->src[1]) ||
+                    (acc & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_NON_UNIFORM)) ||
+                    nir_src_is_const(load->src[0]))
+                    continue;
+                if (ssbo) {
+                    const unsigned readonly = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+                    if (!scalar || !inner || varying || !(devices & bit) ||
+                        (!meta.buffers_no_alias && !(alias.reads & bit)) ||
+                        (acc & readonly) != readonly || (alias.writes & bit) ||
+                        load->num_components < 2 || !cs_aligned_vec4(load) ||
+                        shared_words[parent] + load->num_components > 16) continue;
+                    shared_words[parent] += load->num_components;
+                    plan.ubo_views |= bit;
+                } else {
+                    if (!varying || !(constants & bit) || nir_intrinsic_align(load) < 4) continue;
+                    plan.ssbo_views |= bit;
+                }
+                candidates.push_back({load, slot, ssbo});
+            }
+        }
+    }
+
+    const uint32_t sources = plan.ubo_views | plan.ssbo_views;
+    if (!enable || !sources || (plan.ubo_views & plan.ssbo_views) ||
+        __builtin_popcount(sources) > __builtin_popcount(available)) {
+        plan.ubo_views = plan.ssbo_views = 0;
+        return plan;
+    }
+    unsigned views[31]{};
+    for (uint32_t bits = sources; bits; bits &= bits - 1) {
+        const unsigned view = __builtin_ctz(available);
+        views[__builtin_ctz(bits)] = view;
+        plan.view_slots |= 1u << view;
+        available &= available - 1;
+    }
+    for (const auto &candidate : candidates) {
+        auto *load = candidate.load;
+        nir_builder b = nir_builder_at(nir_before_instr(&load->instr));
+        auto *idx = nir_imm_int(&b, views[candidate.slot]);
+        auto *handle = _nir_build_bindless_resource_ir3(&b, 32, idx, {});
+        auto *offset = load->src[1].ssa;
+        nir_def *value;
+        if (candidate.use_ubo) {
+            if (unsigned shift = nir_intrinsic_offset_shift(load))
+                offset = nir_ishl_imm(&b, offset, shift);
+            struct _nir_load_ubo_indices ubo{};
+            ubo.align_mul = 16;
+            ubo.range = ~0u; // Dynamic access: never reserve a constant-RAM window.
+            value = _nir_build_load_ubo(&b, load->num_components, 32, handle, offset, ubo);
+        } else {
+            struct _nir_load_ssbo_indices ssbo{};
+            ssbo.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            ssbo.align_mul = nir_intrinsic_align_mul(load);
+            ssbo.align_offset = nir_intrinsic_align_offset(load);
+            value = _nir_build_load_ssbo(&b, load->num_components, 32, handle, offset, ssbo);
+        }
+        nir_def_rewrite_uses(&load->def, value);
+        nir_instr_remove(&load->instr);
+        (void)nir_progress(true, b.impl, nir_metadata_control_flow);
+    }
+    nir_opt_cse(nir);
+    nir_opt_dce(nir);
+    return plan;
+}
+
 void narrow_readonly_buffer_bindings(nir_shader *nir, LoweredReflectionMeta &meta) {
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_NARROW_RW_BINDINGS");
@@ -11384,12 +11544,13 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
 } // namespace
 #endif
 
-LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts,
-                                        void *mesa_ir3_safe_compiler) {
+                                        void *mesa_ir3_safe_compiler,
+                                        bool allow_views, bool &used_views) {
     LoweringResult res;
 #ifndef NM_AIR_HAS_MESA
     (void)mesa_ir3_compiler;
@@ -11542,6 +11703,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         fold_bool_float_sum_and_loop_log2_ratio(nir);
         opt_txf_floor_half_and_guarded_inc_select(nir);
     }
+    // All descendants of this candidate use one descriptor layout. The
+    // pre-unroll retry below must plan independently, before it is cloned.
+    const bool enable_views = allow_views && opts.bindless && opts.alias_mode == NM_AIR_FLAG_ALIAS_VARIANT &&
+        (chip_id == NM_AIR_CHIP_ADRENO_829 || chip_id == NM_AIR_CHIP_ADRENO_840);
+    auto plan_loads = [&](nir_shader *s) {
+        return plan_cs_loads(s, res.meta, alias, enable_views, compiler->info->props.has_scalar_alu);
+    };
+    auto loads = plan_loads(nir);
+    used_views = loads.view_slots != 0;
     // v302: Loop-Invariant Code Motion (nir_opt_licm) AFTER ir3_finalize_nir (so fdiv -> fmul+frcp
     // is already split, exposing loop-invariant frcp(ray_dir) in raymarch loops!) and BEFORE
     // ir3_nir_opt_preamble (so uniform hoisted values also move into the shader preamble!).
@@ -12227,6 +12397,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 fold_bool_float_sum_and_loop_log2_ratio(fb_nir);
                 opt_txf_floor_half_and_guarded_inc_select(fb_nir);
             }
+            const auto fb_loads = plan_loads(fb_nir);
             nir_shader *fb_pre_licm = nullptr;
             if (!legacy_v34_mode() && !s_disable_licm && shader_has_loop(fb_nir)) {
                 fb_pre_licm = nir_shader_clone(nullptr, fb_nir);
@@ -12274,6 +12445,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                     shader = s_fb;
                     v = v_fb;
                     final_sh_opts = sh_opts;
+                    loads = fb_loads;
+                    used_views = loads.view_slots != 0;
                     if (pre_licm_nir) ralloc_free(pre_licm_nir);
                     pre_licm_nir = fb_pre_licm;
                     fb_pre_licm = nullptr;
@@ -12766,6 +12939,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     std::memset(&refl, 0, sizeof(refl));
     refl.cs_alias = alias;
     refl.cs_alias.mode = opts.alias_mode;
+    refl.cs_alias.ubo_views = loads.ubo_views;
+    refl.cs_alias.ssbo_views = loads.ssbo_views;
+    refl.cs_alias.view_slots = loads.view_slots;
+    refl.cs_uniform_loads = loads.uniform;
+    refl.cs_divergent_loads = loads.divergent;
     refl.idiv_ubo_count = ubo_div_refl.idiv_ubo_count;
     for (uint32_t ui = 0u; ui < ubo_div_refl.idiv_ubo_count && ui < NM_AIR_MAX_UBO_DIV_SPECS; ++ui) {
         refl.idiv_ubo_slots[ui] = ubo_div_refl.idiv_ubo_slots[ui];
@@ -13206,6 +13384,24 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     res.status = NM_AIR_OK;
     return res;
 #endif
+}
+
+LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+                                        uint32_t chip_id,
+                                        const AirModule &mod,
+                                        const AirEntryPointMeta &entry,
+                                        const LoweringOptions &opts,
+                                        void *mesa_ir3_safe_compiler) {
+    const char *mode = std::getenv("NM_AIR_CS_UNIFORM_LOADS");
+    bool used_views = false;
+    auto result = compile_air_variant(mesa_ir3_compiler, chip_id, mod, entry, opts,
+                                      mesa_ir3_safe_compiler, !mode || mode[0] != '0', used_views);
+    // Late RA can spill even with a bounded number of shared destinations.
+    // A failed or spilling trial must not impose its descriptor contract.
+    if (used_views && (result.status != NM_AIR_OK || result.reflection.pvtmem_size_bytes))
+        return compile_air_variant(mesa_ir3_compiler, chip_id, mod, entry, opts,
+                                   mesa_ir3_safe_compiler, false, used_views);
+    return result;
 }
 
 } // namespace nm::air

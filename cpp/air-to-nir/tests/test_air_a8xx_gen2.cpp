@@ -376,6 +376,36 @@ int main(int argc, char **argv) {
                     nm_air_shader_free(&warm);
                     nm_air_shader_free(&fallback);
                 }
+                if (own && !std::strcmp(d.name, "loop_buffer_views")) {
+                    const auto &r = a.reflection;
+                    const auto &g = r.cs_alias;
+                    const char *mode = std::getenv("NM_AIR_CS_UNIFORM_LOADS");
+                    const bool enabled = !mode || mode[0] != '0';
+                    if (!r.cs_uniform_loads || !r.cs_divergent_loads ||
+                        g.ubo_views != (enabled ? 1u : 0u) || g.ssbo_views != (enabled ? 2u : 0u) ||
+                        g.view_slots != (enabled ? 0x30u : 0u) || r.pvtmem_size_bytes)
+                        fail("mixed loop views or counts");
+                    if (enabled && (!a.disasm_utf8 || !std::strstr(a.disasm_utf8, "ldc.u.offset0.4") ||
+                                    !std::strstr(a.disasm_utf8, "isam.v.")))
+                        fail("missing uniform or divergent load route");
+                    auto safe = req;
+                    safe.flags = (safe.flags & ~NM_AIR_FLAG_ALIAS_VARIANT) | NM_AIR_FLAG_ALIAS_SAFE;
+                    NmAirCompiledShader fallback{}, warm{};
+                    if (nm_air_compile(comp[0], &safe, &fallback) != NM_AIR_OK ||
+                        fallback.reflection.cs_alias.view_slots || fallback.reflection.cs_alias.reads)
+                        fail("view fallback still needs a guard");
+                    const std::string dir = std::string(argv[ai]) + ".cache";
+                    NmAirCacheKey key{};
+                    if (nm_air_cache_compute_key(chips[0], &req, &key) != NM_AIR_OK ||
+                        nm_air_cache_store(dir.c_str(), &key, &a) < 0 ||
+                        nm_air_cache_load(dir.c_str(), chips[0], &key, &warm) != NM_AIR_CACHE_HIT ||
+                        std::memcmp(&warm.reflection.cs_alias, &g, sizeof(g)) ||
+                        warm.reflection.cs_uniform_loads != r.cs_uniform_loads ||
+                        warm.reflection.cs_divergent_loads != r.cs_divergent_loads)
+                        fail("buffer view cache round trip");
+                    nm_air_shader_free(&warm);
+                    nm_air_shader_free(&fallback);
+                }
                 if (own && !std::strcmp(d.name, "deep_barrier")) {
                     // A829 allocates waves in pairs. The dynamic pipeline can run
                     // smaller groups, but the full 1024 threads need 16 waves.

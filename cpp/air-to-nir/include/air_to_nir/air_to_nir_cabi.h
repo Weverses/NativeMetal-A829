@@ -18,7 +18,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
 #define NM_AIR_CHIP_ADRENO_829      UINT32_C(0x44030a20) /* a8xx_gen2, two slices; Mesa 0x44030a20 */
-#define NM_AIR_CABI_VERSION         UINT32_C(9) /* Logical 32-thread group pairing. */
+#define NM_AIR_CABI_VERSION         UINT32_C(10) /* Guarded compute buffer views and loop load counts. */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -385,6 +385,11 @@ typedef struct NmAirCsAlias {
     uint32_t reads;
     uint32_t writes;
     uint32_t extent[31];
+    /* Alternate read-only descriptors. Pair sources (ubo_views | ssbo_views)
+     * with view_slots in increasing bit order. Slot 31 is never available. */
+    uint32_t ubo_views;
+    uint32_t ssbo_views;
+    uint32_t view_slots;
 } NmAirCsAlias;
 
 typedef struct NmAirReflection {
@@ -492,6 +497,10 @@ typedef struct NmAirReflection {
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     NmAirCsAlias cs_alias;
     uint32_t cs_pairing; /* NmAirCsPairing */
+    /* Static direct buffer load instructions after vectorization, summed
+     * over innermost loops. Classify by address, independently of routing. */
+    uint32_t cs_uniform_loads;
+    uint32_t cs_divergent_loads;
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
