@@ -634,6 +634,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_8BIT_GLOBAL_STORE")) tag += "-no8bgs";
         if (env_one("NM_AIR_PACK_UCHAR4_STORE")) tag += "-packu4";
         if (env_off("NM_AIR_LOOPS")) tag += "-noloops";
+        else if (env_off("NM_AIR_LOOPS3")) tag += "-loops2";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
         if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
