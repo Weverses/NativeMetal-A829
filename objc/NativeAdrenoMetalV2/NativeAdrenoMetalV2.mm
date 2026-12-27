@@ -10368,6 +10368,7 @@ struct NMV2ArgBufTable {
     BOOL _hasBarrier;
     BOOL _canRegroup;
     BOOL _canPair32;
+    BOOL _pairNeedsLinear;
     uint32_t _pairAxis;
     int32_t _constsUboIdx;
     uint32_t _constantDataOffset;
@@ -28183,22 +28184,46 @@ static void nm_v2_regroup(MTLSize &groups, MTLSize &exact, MTLSize &local, NSUIn
     exact = grid;
 }
 
-// Two full logical groups in one wave. Prefer the slowest-varying
-// even grid axis to keep x neighbours together. No partial or odd tail
-// is created: the paired shader reconstructs the original group count.
-static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize exact) {
+// Preserve the logical extent. A final unpaired group occupies the
+// first 32 lanes via NDRANGE_7, including for dispatchThreadgroups.
+static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize &exact,
+                                  uint32_t fullRegs, bool needsLinear) {
     if (!local.width || !local.height || !local.depth ||
         local.width > 32 || local.height > 32 || local.depth > 32 ||
         local.width * local.height * local.depth != 32 ||
         !groups.width || !groups.height || !groups.depth ||
         groups.width > UINT32_MAX / local.width || groups.height > UINT32_MAX / local.height ||
         groups.depth > UINT32_MAX / local.depth) return 0;
-    if (exact.width && (exact.width != groups.width * local.width ||
-                        exact.height != groups.height * local.height ||
-                        exact.depth != groups.depth * local.depth)) return 0;
-    if (!(groups.depth & 1)) { groups.depth /= 2; local.depth *= 2; return 3; }
-    if (!(groups.height & 1)) { groups.height /= 2; local.height *= 2; return 2; }
-    if (!(groups.width & 1)) { groups.width /= 2; local.width *= 2; return 1; }
+    const MTLSize grid = MTLSizeMake(groups.width * local.width, groups.height * local.height,
+                                     groups.depth * local.depth);
+    if (exact.width && (exact.width != grid.width || exact.height != grid.height ||
+                        exact.depth != grid.depth)) return 0;
+
+    // Z keeps the XY footprint. Y can double it, especially with large
+    // per-thread tiles. Bound each Y run more tightly at 32 full registers.
+    // Don't reduce already scarce parallelism for the secondary axes.
+    if (groups.depth > 1) {
+        if (groups.depth & 1) exact = grid;
+        groups.depth = (groups.depth + 1) / 2;
+        local.depth *= 2;
+        return 3;
+    }
+    if (groups.width * groups.height < 64) return 0;
+    if (groups.height > 1 && groups.height <= (fullRegs >= 32 ? 96u : 128u) &&
+        (!needsLinear || local.depth == 1)) {
+        if (groups.height & 1) exact = grid;
+        groups.height = (groups.height + 1) / 2;
+        local.height *= 2;
+        return 2;
+    }
+    // Only a line: adjacent packets of 32 keep both lane order and
+    // contiguous addresses for a linear access, without changing row pitch.
+    if (groups.height == 1 && local.width == 32) {
+        if (groups.width & 1) exact = grid;
+        groups.width = (groups.width + 1) / 2;
+        local.width *= 2;
+        return 1;
+    }
     return 0;
 }
 
@@ -28852,7 +28877,9 @@ static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize exact
     NMV2ComputePipelineState *activePipe = origPipe;
     if (!indirectBuf && origPipe->_canPair32) {
         MTLSize physical = threadsPerThreadgroup, groups = threadgroupsPerGrid;
-        const uint32_t axis = nm_v2_pair_groups(groups, physical, nonUniformThreads);
+        MTLSize exact = nonUniformThreads;
+        const uint32_t axis = nm_v2_pair_groups(groups, physical, exact, origPipe->_fullRegs,
+                                                origPipe->_pairNeedsLinear);
         if (axis) {
             auto *paired = [origPipe _specializedPipelineForThreadsPerThreadgroup:physical pairAxis:axis];
             // Do not change geometry on compilation failure, cache exhaustion
@@ -28861,6 +28888,7 @@ static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize exact
                 activePipe = paired;
                 threadsPerThreadgroup = physical;
                 threadgroupsPerGrid = groups;
+                nonUniformThreads = exact;
             }
         }
     } else if (!indirectBuf && origPipe->_canRegroup) {
@@ -39711,7 +39739,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *e = getenv("NM_CS_PAIR32");
         return !e || e[0] != '0';
     }();
-    pso->_canPair32 = flexible && pair32 && fn->_csPairing == NM_AIR_PAIR_ELIGIBLE;
+    pso->_pairNeedsLinear = fn->_csPairing == NM_AIR_PAIR_QUADS;
+    pso->_canPair32 = flexible && pair32 && (fn->_csPairing == NM_AIR_PAIR_ELIGIBLE || pso->_pairNeedsLinear);
     pso->_pairAxis = pairAxis;
 #endif
     pso->_constsUboIdx = fn->_constsUboIdx;
