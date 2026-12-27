@@ -52,6 +52,7 @@ struct LoweringOptions {
     bool binning_pass = false;
     bool capture_nir = false;
     bool capture_disasm = false;
+    NmAirProfile *profile = nullptr;
     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
     bool flat_cfg = false;      // as NM_AIR_DISABLE_STRUCTURED_CFG=1, for this shader
     uint32_t raster_sample_count = 1u;

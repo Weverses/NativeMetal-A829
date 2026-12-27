@@ -11574,6 +11574,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return 0ULL;
     }();
     struct ir3_shader_options sh_opts{};
+#ifdef IR3_HAS_NM_PROFILE
+    sh_opts.nm_profile = opts.profile != nullptr;
+#endif
     if (!compiler->info->props.supports_double_threadsize ||
         (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
@@ -12718,6 +12721,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
     refl.max_waves = v->info.max_waves;
+    // Read only the winning variant, after every occupancy and spill retry.
+    if (opts.profile) {
+#ifdef IR3_HAS_NM_PROFILE
+        const auto &p = v->nm_profile;
+        *opts.profile = {v->info.instrs_count, refl.full_reg_footprint, refl.half_reg_footprint,
+                         refl.max_waves, p.spill_bytes, v->constlen, p.isam, p.isam_v, p.ldib, p.ldg,
+                         p.ldl, p.stl, p.stib, p.stg, v->info.sy, v->info.ss};
+#else
+        // Stock Mesa lacks the opt-in pre-destruction opcode and spill data.
+        *opts.profile = {};
+#endif
+    }
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];

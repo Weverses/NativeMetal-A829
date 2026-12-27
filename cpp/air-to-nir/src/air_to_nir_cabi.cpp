@@ -2062,6 +2062,11 @@ void nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf) {
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader) {
+    return nm_air_compile_profiled(compiler, req, out_shader, nullptr);
+}
+
+NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileRequest *req,
+                                    NmAirCompiledShader *out_shader, NmAirProfile *profile) {
     if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_shader, 0, sizeof(*out_shader));
 
@@ -2096,6 +2101,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     };
 
     nm::air::LoweringOptions lopts;
+    lopts.profile = profile;
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
