@@ -294,3 +294,9 @@ kernel void vector_trip(texture2d<half> src [[texture(0)]], texture2d<half,acces
     }
     dst.write(half4(v), p);
 }
+
+kernel void dispatched_group_counts(device uint2 *out [[buffer(0)]],
+                                    uint simds [[dispatch_simdgroups_per_threadgroup]],
+                                    ushort quads [[dispatch_quadgroups_per_threadgroup]]) {
+    out[0] = uint2(simds, quads);
+}
