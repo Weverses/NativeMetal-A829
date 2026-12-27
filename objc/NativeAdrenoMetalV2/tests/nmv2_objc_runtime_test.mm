@@ -2286,34 +2286,51 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     check({129,33,5}, {1,8,4}, {8,8,4}, false);
     check({3,1,1}, {1024,1,1}, {64,1,1}, false);
     check({0,0,0}, {32,1,1}, {}, false, true);
-    // These tests use the host mock (no compiler). Seed the bounded PSO
-    // cache with the results of all three specializations of the same 4x8x2
-    // physical shape. The compiler test checks their actual IR and disk keys.
-    auto ids = make_synthetic_ir3_function(dev, @"logical_ids", MTLFunctionTypeKernel);
-    const uint32_t eligible = NM_AIR_PAIR_ELIGIBLE;
-    set_ivar_bytes(ids, "_csPairing", &eligible, sizeof(eligible));
-    pso = [dev newComputePipelineStateWithFunction:ids error:nullptr];
-    assert(pso);
-    const BOOL compiled = YES;
-    set_ivar_bytes(pso, "_hasAirCompiled", &compiled, sizeof(compiled));
-    NSMutableDictionary *variants = [NSMutableDictionary dictionary];
-    for (uint32_t a=1; a<=3; ++a) {
-        auto f = make_synthetic_ir3_function(dev, [NSString stringWithFormat:@"pair%u",a], MTLFunctionTypeKernel);
-        auto v = [dev newComputePipelineStateWithFunction:f error:nullptr];
-        set_ivar_bytes(v, "_pairAxis", &a, sizeof(a));
-        variants[@(4ull | (8ull<<16) | (2ull<<32) | (uint64_t(a)<<48))] = v;
-    }
-    [(NSObject *)pso setValue:variants forKey:@"tpgSpecCache"];
+    // This host mock has no AIR compiler. Seed only the matching
+    // specializations; the compiler test checks actual IR and disk keys.
     const char *pair = getenv("NM_CS_PAIR32");
     const bool pairOn = !pair || *pair != '0';
-    const MTLSize full{4,8,2};
-    check({12,24,6}, {2,8,2}, pairOn ? full : MTLSizeMake(2,8,2), true);
-    check({12,24,6}, {4,4,2}, pairOn ? full : MTLSizeMake(4,4,2), false);
-    check({12,24,6}, {4,8,1}, pairOn ? full : MTLSizeMake(4,8,1), true);
-    check({12,24,3}, {4,8,1}, {4,8,1}, true);  // all odd group counts
-    check({11,24,6}, {4,8,1}, {4,8,1}, false); // ragged x, even z
-    check({0,0,0}, {4,8,1}, {}, false, true);
-    check({64,1,1}, {32,1,1}, {32,1,1}, true); // uncached, no compiler
+    auto prepare = [&](uint32_t mode, uint32_t regs, MTLSize shape, uint32_t axis) {
+        auto ids = make_synthetic_ir3_function(dev, @"logical_ids", MTLFunctionTypeKernel);
+        set_ivar_bytes(ids, "_csPairing", &mode, sizeof(mode));
+        pso = [dev newComputePipelineStateWithFunction:ids error:nullptr];
+        assert(pso);
+        const BOOL compiled = YES;
+        set_ivar_bytes(pso, "_hasAirCompiled", &compiled, sizeof(compiled));
+        set_ivar_bytes(pso, "_fullRegs", &regs, sizeof(regs));
+        auto f = make_synthetic_ir3_function(dev, @"paired", MTLFunctionTypeKernel);
+        auto v = [dev newComputePipelineStateWithFunction:f error:nullptr];
+        set_ivar_bytes(v, "_pairAxis", &axis, sizeof(axis));
+        const uint64_t key = shape.width | (shape.height<<16) | (shape.depth<<32) | (uint64_t(axis)<<48);
+        [(NSObject *)pso setValue:[@{@(key):v} mutableCopy] forKey:@"tpgSpecCache"];
+    };
+    const MTLSize t{1,8,4}, z{1,8,8}, y{1,16,4};
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, z, 3);
+    check({1,1280,12}, t, pairOn ? z : t, true);   // two plus one
+    check({1,1280,12}, t, pairOn ? z : t, false);
+    check({1,1280,16}, t, pairOn ? z : t, true);
+    check({1,8,8}, t, pairOn ? z : t, true);       // even a tiny Z pair
+    check({1,1279,12}, t, t, false);               // ragged logical grid
+    check({0,0,0}, t, t, false, true);
+    check({4,48,5}, {4,8,1}, {4,8,1}, true);     // no variant; no change to grid or last size
+    prepare(NM_AIR_PAIR_ELIGIBLE, 25, y, 2);
+    check({1,1024,4}, t, pairOn ? y : t, true);
+    check({1,1032,4}, t, t, true);
+    check({1,256,4}, t, t, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, y, 2);
+    check({1,768,4}, t, pairOn ? y : t, false);
+    check({1,864,4}, t, t, true);
+    prepare(NM_AIR_PAIR_QUADS, 21, y, 2);
+    check({1,768,4}, t, t, false);                // would interleave the halves
+    prepare(NM_AIR_PAIR_QUADS, 21, {4,16,1}, 2);
+    const MTLSize q{4,8,1}, paired{4,16,1};
+    check({480,72,1}, q, pairOn ? paired : q, true);
+    check({32,288,1}, q, pairOn ? paired : q, false);
+    check({48,12800,1}, q, q, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 8, {64,1,1}, 1);
+    check({2080,1,1}, {32,1,1}, pairOn ? MTLSizeMake(64,1,1) : MTLSizeMake(32,1,1), true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 8, {8,8,1}, 1);
+    check({480,8,1}, q, q, true);                 // not a line
     printf("PASS: direct grid regroup %s, PM4 local/last sizes, offsets, exact coverage and indirect exclusion\n", on?"on":"off");
 }
 
