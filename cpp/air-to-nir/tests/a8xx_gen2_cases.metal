@@ -249,3 +249,15 @@ kernel void exponent_parts(device const float4 *x [[buffer(0)]], device const ha
     f[0] = frexp(x[0], fe); e[0] = fe; e[1] = ilogb(x[1]); f[1] = nextafter(x[0], x[1]);
     h[0] = frexp(y[0], he); i[0] = he; i[1] = ilogb(y[1]); h[1] = nextafter(y[0], y[1]);
 }
+
+kernel void bitfields_wide(device const long2 *x [[buffer(0)]], device long2 *out [[buffer(1)]],
+                           constant uint2 &range [[buffer(2)]]) {
+    out[0] = extract_bits(x[0], range.x, range.y);
+    out[1] = insert_bits(x[0], x[1], range.x, range.y);
+}
+#if __METAL_VERSION__ >= 410
+kernel void spread_bits(device const uint2 *x [[buffer(0)]], device ulong *d [[buffer(1)]],
+                        device uint2 *flat [[buffer(2)]]) {
+    d[0] = interleave(x[0]); flat[0] = deinterleave(d[1]);
+}
+#endif

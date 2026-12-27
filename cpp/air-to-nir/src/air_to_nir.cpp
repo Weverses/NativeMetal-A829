@@ -9016,31 +9016,70 @@ private:
             out.ssa = starts_with(op, "air.sinh.") ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
             return true;
         }
+        if ((starts_with(op, "air.interleave.") || starts_with(op, "air.deinterleave.")) && a0()) {
+            const bool split = starts_with(op, "air.deinterleave.");
+            const unsigned n = split ? a0()->bit_size / 2 : a0()->bit_size;
+            if ((n != 8 && n != 16 && n != 32) || a0()->num_components != (split ? 1 : 2))
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid bit interleave input");
+            // Each step spreads (or gathers) runs of 16, 8, 4, 2, then 1 bit.
+            auto mask = [&](unsigned run) {
+                const uint64_t m = UINT64_MAX / ((1ULL << run) + 1);
+                return nir_imm_intN_t(&b_, m, 2 * n);
+            };
+            if (split) {
+                auto gather = [&](nir_def *v) {
+                    v = nir_iand(&b_, v, mask(1));
+                    for (unsigned k = 1; k < n; k *= 2)
+                        v = nir_iand(&b_, nir_ior(&b_, v, nir_ushr_imm(&b_, v, k)), mask(2 * k));
+                    return nir_u2uN(&b_, v, n);
+                };
+                out.ssa = nir_vec2(&b_, gather(a0()), gather(nir_ushr_imm(&b_, a0(), 1)));
+            } else {
+                nir_def *v = nir_u2uN(&b_, a0(), 2 * n);
+                for (unsigned k = n / 2; k; k /= 2)
+                    v = nir_iand(&b_, nir_ior(&b_, v, nir_ishl_imm(&b_, v, k)), mask(k));
+                out.ssa = nir_ior(&b_, nir_channel(&b_, v, 0), nir_ishl_imm(&b_, nir_channel(&b_, v, 1), 1));
+            }
+            return true;
+        }
         // Bitfield extract & insert: air.extract_bits.{u,s}.* / air.insert_bits.*
         if ((starts_with(op, "air.extract_bits.u.") || starts_with(op, "air.extract_bits.s.")) &&
-            a0() && a1() && a2() && a0()->bit_size <= 32) {
+            a0() && a1() && a2()) {
             const bool is_signed = starts_with(op, "air.extract_bits.s.");
             nir_def *v = a0();
             const uint32_t orig_bs = v->bit_size;
-            nir_def *v32 = (orig_bs == 32) ? v
+            const uint32_t width = std::max(32u, orig_bs);
+            nir_def *wide = (orig_bs == width) ? v
                          : (orig_bs == 1)  ? nir_b2i32(&b_, v)
                          : (is_signed ? nir_i2i32(&b_, v) : nir_u2u32(&b_, v));
             nir_def *off = as_u32(a1());
             nir_def *bits = as_u32(a2());
             // Shift-based extraction works cleanly on Adreno 740 without needing has_bfe/nir_op_ubfe:
-            nir_def *shl_amt = nir_isub(&b_, nir_imm_int(&b_, 32), nir_iadd(&b_, off, bits));
-            nir_def *shr_amt = nir_isub(&b_, nir_imm_int(&b_, 32), bits);
-            nir_def *shifted = nir_ishl(&b_, v32, shl_amt);
+            nir_def *shl_amt = nir_isub(&b_, nir_imm_int(&b_, width), nir_iadd(&b_, off, bits));
+            nir_def *shr_amt = nir_isub(&b_, nir_imm_int(&b_, width), bits);
+            nir_def *shifted = nir_ishl(&b_, wide, shl_amt);
             nir_def *ext_nz = is_signed ? nir_ishr(&b_, shifted, shr_amt) : nir_ushr(&b_, shifted, shr_amt);
-            nir_def *ext = nir_bcsel(&b_, nir_ieq_imm(&b_, bits, 0), nir_imm_int(&b_, 0), ext_nz);
-            out.ssa = (orig_bs == 32) ? ext
+            nir_def *ext = nir_bcsel(&b_, nir_ieq_imm(&b_, bits, 0), nir_imm_intN_t(&b_, 0, width), ext_nz);
+            out.ssa = (orig_bs == width) ? ext
                     : (orig_bs == 1)  ? nir_ine_imm(&b_, ext, 0)
                     : (is_signed ? nir_i2iN(&b_, ext, orig_bs) : nir_u2uN(&b_, ext, orig_bs));
             return true;
         }
         if (starts_with(op, "air.insert_bits.") && args.size() >= 4 &&
-            a0() && a1() && a2() && args[3].ssa && a0()->bit_size >= 8 && a0()->bit_size <= 32) {
-            out.ssa = nir_bitfield_insert(&b_, a0(), a1(), as_u32(a2()), as_u32(args[3].ssa));
+            a0() && a1() && a2() && args[3].ssa && a0()->bit_size >= 8) {
+            nir_def *off = as_u32(a2()), *bits = as_u32(args[3].ssa);
+            if (a0()->bit_size == 64) {
+                // A 64-bit shift by 64 wraps; distinguish an empty field
+                // from the full-width mask before applying the offset.
+                nir_def *ones = nir_imm_int64(&b_, -1);
+                nir_def *low = nir_ushr(&b_, ones, nir_isub(&b_, nir_imm_int(&b_, 64), bits));
+                nir_def *mask = nir_ishl(&b_, nir_bcsel(&b_, nir_ieq_imm(&b_, bits, 0),
+                                                        nir_imm_int64(&b_, 0), low), off);
+                out.ssa = nir_ior(&b_, nir_iand(&b_, a0(), nir_inot(&b_, mask)),
+                                  nir_iand(&b_, nir_ishl(&b_, a1(), off), mask));
+            } else {
+                out.ssa = nir_bitfield_insert(&b_, a0(), a1(), off, bits);
+            }
             return true;
         }
         // Inverse trig: air.atan.* / air.atan2.* / air.asin.* / air.acos.* (covers fast_* variants)
