@@ -3335,6 +3335,10 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                 }
             }
             if (!trips) continue;
+            // The scalar compare may read .x of a vector bound. Arithmetic
+            // above then yields a vector even though the iteration counter
+            // and exit condition refer only to component zero.
+            if (trips->num_components > 1) trips = nir_channel(&b, trips, 0);
 
             const uint32_t unroll_shift = (unroll_k == 2u) ? 1u : 2u;
             nir_def *rem_quads = nir_ushr_imm(&b, trips, unroll_shift);

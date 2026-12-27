@@ -283,3 +283,14 @@ kernel void float_atomic_shared(device float *out [[buffer(0)]], uint i [[thread
     threadgroup_barrier(mem_flags::mem_threadgroup);
     out[i] = atomic_fetch_sub_explicit(&sum, 1.0f, memory_order_relaxed);
 }
+
+kernel void vector_trip(texture2d<half> src [[texture(0)]], texture2d<half,access::write> dst [[texture(1)]],
+                        constant int &radius [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::pixel, filter::nearest, address::clamp_to_edge);
+    half v = src.read(p).x;
+    if (radius > 0) {
+        int i = int(p.x) - radius;
+        do { v = min(v, src.sample(s, float2(i, p.y)).x); } while (++i < int(p.x));
+    }
+    dst.write(half4(v), p);
+}
