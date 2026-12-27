@@ -50,6 +50,7 @@ struct LoweringOptions {
     bool single_sample = false;
     bool tier2_argbuf = false;
     bool binning_pass = false;
+    uint32_t alias_mode = 0;
     bool capture_nir = false;
     bool capture_disasm = false;
     NmAirProfile *profile = nullptr;

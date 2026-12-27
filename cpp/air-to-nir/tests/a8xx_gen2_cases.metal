@@ -130,3 +130,21 @@ kernel void grid_high_bit(device uint *out [[buffer(0)]], uint i [[thread_positi
 kernel void grid_zero(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     out[i] = 0u;
 }
+
+// Writable parameter types, but only one slot is actually written.
+kernel void alias_slots(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]],
+                        device uint *out [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    out[i] = a[i] + b[i] + out[i];
+}
+kernel void alias_fixed(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]]) {
+    b[0] = a[1] + 1u;
+}
+kernel void alias_atomic(device uint *a [[buffer(0)]], device atomic_uint *b [[buffer(2)]],
+                         uint i [[thread_position_in_grid]]) {
+    atomic_fetch_add_explicit(b, a[i], memory_order_relaxed);
+}
+struct AliasTable { device uint *p [[id(0)]]; };
+kernel void alias_unknown(constant AliasTable &table [[buffer(0)]], device uint *a [[buffer(1)]],
+                          device uint *b [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    b[i] = table.p[i] + a[i];
+}

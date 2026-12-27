@@ -91,6 +91,8 @@ int main(int argc, char **argv) {
             req.metallib_size = lib.size();
             req.function_name = d.name;
             req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF;   // as the front end on the A829
+            if (d.stage == NM_AIR_STAGE_COMPUTE) req.flags |= NM_AIR_FLAG_ALIAS_VARIANT;
+            if (own) req.flags |= NM_AIR_FLAG_CAPTURE_DISASM;
             if (d.stage == NM_AIR_STAGE_FRAGMENT) req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
             // Function constants, when the function has any: every one of them 1 (true).
             std::vector<NmAirFuncConstValue> fcs;
@@ -143,6 +145,39 @@ int main(int argc, char **argv) {
                         (!(facts.isam_v + facts.ldib + facts.ldg) || !(facts.stib + facts.stg) || !facts.sy))
                         fail("profile did not count memory instructions");
                     nm_air_shader_free(&exact);
+                }
+                if (own && !std::strncmp(d.name, "alias_", 6)) {
+                    const auto &guard = a.reflection.cs_alias;
+                    const bool fixed = !std::strcmp(d.name, "alias_fixed");
+                    const bool unknown = !std::strcmp(d.name, "alias_unknown");
+                    const bool atomic = !std::strcmp(d.name, "alias_atomic");
+                    const uint32_t reads = unknown ? 0 : (fixed || atomic ? 1 : 3);
+                    const uint32_t writes = unknown ? 0 : (fixed ? 2 : atomic ? 4 : 16);
+                    if (guard.mode != NM_AIR_FLAG_ALIAS_VARIANT || guard.reads != reads || guard.writes != writes ||
+                        guard.extent[0] != (fixed ? 8u : 0u) || guard.extent[1] != (fixed ? 4u : 0u))
+                        fail("wrong guarded buffer masks or bounds");
+                    NmAirCompileRequest safe = req;
+                    safe.flags = (req.flags & ~NM_AIR_FLAG_ALIAS_VARIANT) | NM_AIR_FLAG_ALIAS_SAFE;
+                    NmAirCompiledShader fallback{}, warm{};
+                    if (nm_air_compile(comp[0], &safe, &fallback) != NM_AIR_OK ||
+                        fallback.reflection.cs_alias.mode != NM_AIR_FLAG_ALIAS_SAFE ||
+                        fallback.reflection.cs_alias.reads || fallback.reflection.cs_alias.writes)
+                        fail("conservative variant");
+                    if (!fixed && !unknown &&
+                        (!a.disasm_utf8 || !std::strstr(a.disasm_utf8, "isam.v") ||
+                         !fallback.disasm_utf8 || !std::strstr(fallback.disasm_utf8, "ldib.") ||
+                         std::strstr(fallback.disasm_utf8, "isam.v"))) fail("guarded versus safe load path");
+                    const std::string dir = std::string(argv[ai]) + ".cache";
+                    NmAirCacheKey fastKey{}, safeKey{};
+                    if (nm_air_cache_compute_key(chips[0], &req, &fastKey) != NM_AIR_OK ||
+                        nm_air_cache_compute_key(chips[0], &safe, &safeKey) != NM_AIR_OK ||
+                        !std::memcmp(fastKey.bytes, safeKey.bytes, sizeof(fastKey.bytes)) ||
+                        nm_air_cache_store(dir.c_str(), &fastKey, &a) < 0 ||
+                        nm_air_cache_load(dir.c_str(), chips[0], &fastKey, &warm) != NM_AIR_CACHE_HIT ||
+                        std::memcmp(&warm.reflection.cs_alias, &guard, sizeof(guard)))
+                        fail("alias cache key / disk record");
+                    nm_air_shader_free(&warm);
+                    nm_air_shader_free(&fallback);
                 }
                 if (own && !std::strcmp(d.name, "deep_barrier")) {
                     // A829 allocates waves in pairs. The dynamic pipeline can run
