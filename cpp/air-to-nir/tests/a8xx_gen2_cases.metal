@@ -195,3 +195,21 @@ kernel void bfloat_convert(device const ulong4 *a [[buffer(0)]], device const fl
 kernel void bfloat_multiply_add(device const bfloat *a [[buffer(0)]], device bfloat *d [[buffer(1)]]) {
     d[0] = a[0] * a[1] + a[2];
 }
+
+kernel void thread_atomic_ops(device const int *a [[buffer(0)]], device int *d [[buffer(1)]]) {
+    thread atomic_int value;
+    atomic_store_explicit(&value, a[0], memory_order_relaxed);
+    d[0] = atomic_fetch_add_explicit(&value, a[1], memory_order_relaxed);
+    d[1] = atomic_fetch_min_explicit(&value, a[2], memory_order_relaxed);
+    int expected = a[3];
+    d[2] = atomic_compare_exchange_weak_explicit(&value, &expected, a[4], memory_order_relaxed, memory_order_relaxed);
+    d[3] = expected;
+    d[4] = atomic_load_explicit(&value, memory_order_relaxed);
+}
+kernel void thread_atomic_float(device const float *a [[buffer(0)]], device float *d [[buffer(1)]]) {
+    thread atomic_float value;
+    atomic_store_explicit(&value, a[0], memory_order_relaxed);
+    d[0] = atomic_fetch_sub_explicit(&value, a[1], memory_order_relaxed);
+    d[1] = atomic_exchange_explicit(&value, a[2], memory_order_relaxed);
+    d[2] = atomic_load_explicit(&value, memory_order_relaxed);
+}

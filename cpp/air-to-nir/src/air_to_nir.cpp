@@ -8185,13 +8185,18 @@ private:
             return true;
         }
 
-        // Atomics: air.atomic.global.<op>.* / air.atomic.local.<op>.*
-        if (starts_with(name, "air.atomic.global.") || starts_with(name, "air.atomic.local.")) {
+        // A thread-address-space object cannot be observed by another lane.
+        // Lower only these objects to ordinary per-invocation loads and stores.
+        if (starts_with(name, "air.atomic.global.") || starts_with(name, "air.atomic.local.") ||
+            starts_with(name, "air.atomic.private.")) {
             const bool is_local = starts_with(name, "air.atomic.local.");
+            const bool is_private = starts_with(name, "air.atomic.private.");
             if (args.empty() || !args[0].is_ptr) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
             }
             const PointerRef &ptr = args[0].ptr;
+            if (is_private && ptr.kind != PtrKind::LocalAlloca)
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " requires thread storage");
             if (contains(name, ".load.")) {
                 return lower_load(ptr, inst.type_id, 4, out);
             }
@@ -8199,9 +8204,18 @@ private:
                 return lower_store(ptr, args[1], 4);
             }
             if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
+                auto compare_exchange = [&](nir_def *expected, nir_def *&old) {
+                    if (!is_private) return lower_atomic_cmpxchg(ptr, expected, args[2].ssa, is_local, old);
+                    AirVal value;
+                    if (!lower_load(ptr, args[2].type_id, 4, value) || !value.ssa) return false;
+                    old = value.ssa;
+                    // Atomic compare-exchange compares representation, including signed zero.
+                    value.ssa = nir_bcsel(&b_, nir_ieq(&b_, old, expected), args[2].ssa, old);
+                    return lower_store(ptr, value, 4);
+                };
                 if (args[1].ssa) {
                     nir_def *old = nullptr;
-                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
+                    if (!compare_exchange(args[1].ssa, old)) return false;
                     out.ssa = old;
                     return true;
                 }
@@ -8220,7 +8234,7 @@ private:
                                     name + " failed to load expected pointer");
                     }
                     nir_def *old = nullptr;
-                    if (!lower_atomic_cmpxchg(ptr, exp_val.ssa, args[2].ssa, is_local, old)) return false;
+                    if (!compare_exchange(exp_val.ssa, old)) return false;
                     AirVal old_val;
                     old_val.type_id = val_tid;
                     old_val.ssa = old;
@@ -8248,7 +8262,14 @@ private:
                 else return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported atomic intrinsic: " + name);
                 const nir_atomic_op aop = map_atomic_op(op_str, is_s, is_fp);
                 nir_def *old = nullptr;
-                if (!lower_atomic_rmw(ptr, aop, val, is_local, old)) return false;
+                if (is_private) {
+                    AirVal value;
+                    if (!lower_load(ptr, args[1].type_id, 4, value) || !value.ssa) return false;
+                    old = value.ssa;
+                    value.ssa = aop == nir_atomic_op_xchg ? val :
+                                nir_build_alu2(&b_, nir_atomic_op_to_alu(aop), old, val);
+                    if (!lower_store(ptr, value, 4)) return false;
+                } else if (!lower_atomic_rmw(ptr, aop, val, is_local, old)) return false;
                 out.ssa = old;
                 return true;
             }
