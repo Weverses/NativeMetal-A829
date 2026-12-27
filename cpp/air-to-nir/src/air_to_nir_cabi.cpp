@@ -636,6 +636,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_LOOPS")) tag += "-noloops";
         else if (env_off("NM_AIR_LOOPS3")) tag += "-loops2";
         if (env_off("NM_AIR_CS_SALU")) tag += "-nosalu";
+        if (env_off("NM_AIR_QUAD_SHUFFLE")) tag += "-quadloops";
         if (const char *e = std::getenv("NM_AIR_CS_SALU"); e && !std::strcmp(e, "auto")) tag += "-csauto";
         if (const char *e = std::getenv("NM_AIR_FS_SALU"); e && !std::strcmp(e, "auto")) tag += "-fsauto";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";

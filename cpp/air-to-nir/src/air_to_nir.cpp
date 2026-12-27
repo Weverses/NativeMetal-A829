@@ -939,6 +939,14 @@ private:
         return sOff;
     }
 
+    // Trial switch: the loop form of quad shuffles with a constant distance.
+    static bool quad_shuffle_loops() {
+        static const bool v = [] {
+            const char *e = std::getenv("NM_AIR_QUAD_SHUFFLE");
+            return e && e[0] == '0';
+        }();
+        return v;
+    }
     static bool disable_as1_ubo_promote() {
         static const bool sOff = []() {
             const char *e = std::getenv("NM_AIR_DISABLE_AS1_UBO_PROMOTE");
@@ -9694,6 +9702,27 @@ private:
             const bool is_down = contains(op, "_down.");
             nir_def *inv = nir_load_subgroup_invocation(&b_);
             if (local_quad) pair_quad_ops_.insert(nir_def_instr(inv));
+            // A constant distance has only two relative lane offsets, one for
+            // even and one for odd lanes: two shuffles with a uniform operand
+            // and a select. The general form below becomes a loop over the
+            // distinct offsets around every single value.
+            if (local_quad && !quad_shuffle_loops()) {
+                const unsigned down = static_cast<unsigned>(is_down ? distance : 4 - distance) & 3u;
+                auto from = [&](nir_def *c, unsigned mask) {
+                    nir_def *v = _nir_build_shuffle_xor(&b_, c, nir_imm_int(&b_, static_cast<int>(mask)));
+                    pair_quad_ops_.insert(nir_def_instr(v));
+                    return v;
+                };
+                nir_def *odd = nir_ine_imm(&b_, nir_iand_imm(&b_, inv, 1), 0);
+                out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
+                    if (!down) return c;
+                    if (down == 2) return from(c, 2);
+                    // down by one: 0<-1, 1<-2, 2<-3, 3<-0; by three the other way round
+                    nir_def *a = from(c, 1), *b = from(c, 3);
+                    return down == 1 ? nir_bcsel(&b_, odd, b, a) : nir_bcsel(&b_, odd, a, b);
+                });
+                return true;
+            }
             nir_def *ql = nir_iand_imm(&b_, inv, 3);
             nir_def *d = as_u32(a1());
             nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);
