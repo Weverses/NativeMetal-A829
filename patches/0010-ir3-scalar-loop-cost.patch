@@ -23,7 +23,7 @@ Generated-by: LLM
  struct ir3_context_funcs {
 --- a/src/freedreno/ir3/ir3_compiler_nir.c
 +++ b/src/freedreno/ir3/ir3_compiler_nir.c
-@@ -21,6 +21,200 @@
+@@ -21,6 +21,204 @@
  #include "ir3.h"
  #include "ir3_context.h"
  #include "ir3_ra.h"
@@ -63,8 +63,10 @@ Generated-by: LLM
 +loop_alu_auto(struct ir3_context *ctx)
 +{
 +   if (ctx->so->nm_keep_salu || !ctx->compiler->info->props.has_scalar_alu ||
-+       ctx->in_scalar_preamble ||
-+       ctx->compiler->dev_id->chip_id != 0x44030a20)
++       ctx->in_scalar_preamble)
++      return false;
++   uint32_t chip = ctx->compiler->dev_id->chip_id;
++   if (chip != 0x44030a20 && chip != 0x44050a31)
 +      return false;
 +
 +   const char *mode;
@@ -74,7 +76,9 @@ Generated-by: LLM
 +      mode = getenv("NM_AIR_FS_SALU");
 +   else
 +      return false;
-+   return mode && !strcmp(mode, "auto");
++   if (!mode || !*mode)
++      return ctx->so->type == MESA_SHADER_COMPUTE;
++   return !strcmp(mode, "auto");
 +}
 +
 +static unsigned
@@ -224,7 +228,7 @@ Generated-by: LLM
  
  static struct ir3_instruction_rpt
  rpt_instr(struct ir3_instruction *instr, unsigned nrpt)
-@@ -580,7 +774,7 @@
+@@ -580,7 +778,7 @@
     dst_sz = alu->def.num_components;
     assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
  
@@ -233,7 +237,7 @@ Generated-by: LLM
        ctx->compiler->info->props.has_scalar_alu &&
        /* it probably isn't worth emulating these with scalar-only ops */
        alu->op != nir_op_udot_4x8_uadd &&
-@@ -2682,7 +2876,7 @@
+@@ -2682,7 +2880,7 @@
  {
     struct ir3_builder *b = &ctx->build;
     unsigned dest_components = nir_intrinsic_dest_components(conv);
@@ -242,7 +246,7 @@ Generated-by: LLM
        ctx->compiler->info->props.has_scalar_alu;
     struct ir3_instruction *const *input_src =
        ir3_get_src_shared(ctx, &conv->src[0], use_shared);
-@@ -3279,6 +3473,7 @@
+@@ -3279,6 +3477,7 @@
        dst[0] = ir3_ELECT_MACRO(b);
        break;
     case nir_intrinsic_preamble_start_ir3:
@@ -250,7 +254,7 @@ Generated-by: LLM
        dst[0] = ir3_SHPS_MACRO(b);
        break;
  
-@@ -3443,6 +3638,7 @@
+@@ -3443,6 +3642,7 @@
        break;
  
     case nir_intrinsic_preamble_end_ir3: {
@@ -258,7 +262,7 @@ Generated-by: LLM
        ir3_SHPE(b);
        break;
     }
-@@ -4310,7 +4506,8 @@
+@@ -4310,7 +4510,8 @@
        phi->phi.nphi = nphi;
        phi->phi.comp = i;
  
@@ -268,7 +272,7 @@ Generated-by: LLM
           phi->dsts[0]->flags |= IR3_REG_SHARED;
  
        dst[i] = phi;
-@@ -4850,6 +5047,7 @@
+@@ -4850,6 +5051,7 @@
  emit_loop(struct ir3_context *ctx, nir_loop *nloop)
  {
     assert(!nir_loop_has_continue_construct(nloop));

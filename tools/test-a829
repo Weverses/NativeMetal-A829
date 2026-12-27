@@ -124,7 +124,7 @@ shaders() {
         NM_AIR_ENABLE_PREDICATION=1 "$o/backend" "$o/cache"
         NM_IR3_ADAPT_FETCH=1 "$o/backend" "$o/cache"
         NM_AIR_CS_SALU=0 "$o/backend" "$o/cache"
-        NM_AIR_CS_SALU=auto "$o/backend" "$o/cache"
+        NM_AIR_CS_SALU=1 "$o/backend" "$o/cache"
         NM_AIR_FS_SALU=auto "$o/backend" "$o/cache"
         NM_AIR_FS_SALU=auto NM_AIR_LOOPS3=0 "$o/backend" "$o/cache"
     )
