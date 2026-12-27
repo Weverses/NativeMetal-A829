@@ -620,6 +620,10 @@ const char *nm_air_compiler_revision(void) {
             const char *e = std::getenv(k);
             return e && e[0] != '\0' && e[0] != '0';
         };
+        auto env_one = [](const char *k) -> bool {
+            const char *e = std::getenv(k);
+            return e && e[0] == '1';
+        };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
         std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
@@ -628,7 +632,7 @@ const char *nm_air_compiler_revision(void) {
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
         if (env_off("NM_AIR_8BIT_GLOBAL_STORE")) tag += "-no8bgs";
-        if (env_on("NM_AIR_PACK_UCHAR4_STORE")) tag += "-packu4";
+        if (env_one("NM_AIR_PACK_UCHAR4_STORE")) tag += "-packu4";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
         if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
@@ -639,9 +643,38 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
-        if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
-        if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
+        if (env_one("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
+        if (env_one("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
         if (env_off("NM_AIR_NO_ALIAS")) tag += "-nonoalias";
+        // The cache owns both code and reflection. Even narrowing just the
+        // access mask changes which hazards the planner sees after a warm hit.
+        if (env_off("NM_AIR_NARROW_RW_BINDINGS")) tag += "-nonarrowrw";
+        if (env_off("NM_AIR_PREAMBLE_GLOBAL_OPT")) tag += "-nopreglobal";
+        if (env_off("NM_AIR_PEEL_GLOBAL_OFF")) tag += "-nopeelglobal";
+        if (env_off("NM_AIR_GLOBAL_IR3_ADDR")) tag += "-noglobaladdr";
+        if (env_off("NM_AIR_CS_SINGLE_ON_SPILL")) tag += "-nosingleonspill";
+        if (env_off("NM_AIR_ENABLE_BF16")) tag += "-nobf16";
+        if (env_off("NM_AIR_IOR_TO_IADD")) tag += "-noioriadd";
+        if (env_off("NM_AIR_PEEPHOLE_EXPENSIVE_ALU")) tag += "-noexpalu";
+        if (env_on("NM_AIR_DISABLE_STRUCTURED_CFG")) tag += "-flatcfg";
+        if (env_on("NM_AIR_LEGACY_V34")) tag += "-legacy34";
+        if (env_on("NM_AIR_NO_BOOL_FLOAT_SUM")) tag += "-noboolsum";
+        if (env_on("NM_AIR_NO_LOG2_RATIO_FOLD")) tag += "-nologratio";
+        if (env_on("NM_AIR_NO_UNIFORM_DYN_SPEC")) tag += "-nouniformspec";
+        if (env_on("NM_AIR_NO_UNIFORM_IF_HOIST")) tag += "-nouniformhoist";
+        if (env_one("NM_AIR_OPT_UNROLL4")) tag += "-unroll4";
+        if (env_one("NM_AIR_OPT_UNROLL4_RO")) tag += "-unroll4ro";
+        if (env_one("NM_AIR_UNROLL4_ALLOW_STRIDED")) tag += "-strided";
+        if (env_off("NM_AIR_UNROLL4_RO_TEX")) tag += "-nourtex";
+        if (const char *v = std::getenv("NM_AIR_UNROLL_RO_WIDE_FACTOR"); v && v[0] == '4')
+            tag += "-wide4";
+        auto numeric = [&](const char *key, const char *suffix) {
+            if (const char *v = std::getenv(key); v && *v)
+                tag += suffix + std::to_string(std::strtoul(v, nullptr, 10));
+        };
+        numeric("NM_AIR_CS_SINGLE_LOW_OCC_MAX_WAVES", "-lowwaves");
+        numeric("NM_AIR_UNROLL4_ALLOW_INNER_IF", "-innerif");
+        numeric("NM_AIR_UNROLL4_CONTIG_MAX_LOADS", "-contig");
         if (const char *tune = std::getenv("NM_IR3_TUNE")) tag += std::string("-tune") + tune;
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
