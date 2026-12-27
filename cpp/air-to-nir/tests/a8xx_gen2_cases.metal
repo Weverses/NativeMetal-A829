@@ -148,3 +148,11 @@ kernel void alias_unknown(constant AliasTable &table [[buffer(0)]], device uint 
                           device uint *b [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     b[i] = table.p[i] + a[i];
 }
+
+// The upper half of integer products, scalar and vector, all signs and widths.
+kernel void mul_hi_all(device const uint4 *a [[buffer(0)]], device const uint4 *b [[buffer(1)]], device uint4 *u [[buffer(2)]],
+                       device int4 *s [[buffer(3)]], device ushort4 *h [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    u[i] = mulhi(a[i], b[i]);
+    s[i] = mulhi(int4(a[i]), int4(b[i]));
+    h[i] = mulhi(ushort4(a[i]), ushort4(b[i])) + ushort4(mulhi(short4(a[i]), short4(b[i])));
+}

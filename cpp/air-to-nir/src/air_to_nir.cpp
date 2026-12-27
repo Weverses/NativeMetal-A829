@@ -8636,6 +8636,30 @@ private:
             out.ssa = nir_isub(&b_, nir_umax(&b_, a0(), a1()), nir_umin(&b_, a0(), a1()));
             return true;
         }
+        // The upper half of a product. MPSMatrixRandomPhilox and other counter-based generators need it.
+        if ((starts_with(op, "air.mul_hi.u.") || starts_with(op, "air.mul_hi.s.")) && a0() && a1() && a0()->bit_size <= 32u) {
+            const bool is_signed = starts_with(op, "air.mul_hi.s.");
+            nir_def *x = a0(), *y = a1();
+            const unsigned bits = x->bit_size;
+            if (bits < 32u) {
+                nir_def *product = is_signed ? nir_imul(&b_, nir_i2i32(&b_, x), nir_i2i32(&b_, y))
+                                             : nir_imul(&b_, nir_u2u32(&b_, x), nir_u2u32(&b_, y));
+                out.ssa = nir_u2uN(&b_, nir_ushr_imm(&b_, product, bits), bits);
+                return true;
+            }
+            // Four 16x16 products; neither middle sum can overflow. The low word itself is not needed.
+            nir_def *xh = nir_ushr_imm(&b_, x, 16), *yh = nir_ushr_imm(&b_, y, 16);
+            nir_def *mid = nir_iadd(&b_, nir_umul_16x16(&b_, xh, y), nir_ushr_imm(&b_, nir_umul_16x16(&b_, x, y), 16));
+            nir_def *mid2 = nir_iadd(&b_, nir_umul_16x16(&b_, x, yh), nir_iand_imm(&b_, mid, 0xffff));
+            nir_def *hi = nir_iadd(&b_, nir_umul_16x16(&b_, xh, yh),
+                                   nir_iadd(&b_, nir_ushr_imm(&b_, mid, 16), nir_ushr_imm(&b_, mid2, 16)));
+            if (is_signed) {
+                hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, x, 31), y));
+                hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, y, 31), x));
+            }
+            out.ssa = hi;
+            return true;
+        }
         if ((starts_with(op, "air.clz.") || starts_with(op, "llvm.ctlz.")) && a0()) {
             nir_def *v = a0();
             const uint32_t bs = v->bit_size;
