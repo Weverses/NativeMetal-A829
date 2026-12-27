@@ -1100,6 +1100,18 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
                                       const NmV2ImportSeed *import_seeds,
                                       uint32_t import_seed_count,
                                       uint64_t *out_fence_value);
+/* Zero-initialize the output fields. submit_ns remains zero for empty batches. */
+typedef struct NmV2BatchProfile {
+    uint64_t token_id;
+    uint32_t token_generation;
+    uint16_t token_kind, token_flags;
+    uint64_t offset;
+    uint64_t submit_ns;
+    uint32_t dispatches, draws, blits, barriers;
+} NmV2BatchProfile;
+int32_t nm_v2_batch_commit_profiled(NmV2Device *dev, NmV2CommandBatch *batch,
+                                    const NmV2ImportSeed *import_seeds, uint32_t import_seed_count,
+                                    uint64_t *out_fence_value, NmV2BatchProfile *profile);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
 
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);

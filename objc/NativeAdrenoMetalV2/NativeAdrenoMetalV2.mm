@@ -55,6 +55,7 @@
 #include "DescriptorBlock.hpp"
 #include "Tier2TextureSlots.hpp"
 #include "SurfaceTailWait.hpp"
+#include "Profile.hpp"
 #include "npu/Offload.hpp"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
@@ -2754,6 +2755,7 @@ struct NMV2AirInFlightCompile {
     __weak id _deviceWrapper;
     NmV2Device *_dev;
     NmV2DeviceInfo _devInfo;
+    std::unique_ptr<nm::profile::Sampler> _profiler;
     uint32_t _a830ColorLayouts;
     uint64_t _registryID;
     // iceland NMF3 (NM_A840_BORDER): gen8 border-colour table (device-lifetime BO owned by the
@@ -3090,6 +3092,7 @@ struct NMV2AirInFlightCompile {
                                   outFaulted:(BOOL *)outFaulted;
 - (int32_t)_commitBatchWithDirectLease:(uint64_t)leaseId
                                  batch:(NmV2CommandBatch *)batch
+                               profile:(NmV2BatchProfile *)profile
                               outFence:(uint64_t *)outFence
                             outFaulted:(BOOL *)outFaulted;
 - (void)_endInFlightDirectLease:(uint64_t)leaseId fenceRetired:(BOOL)fenceRetired;
@@ -3469,6 +3472,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
+    _profiler = nm::profile::Sampler::create(_dev, _devInfo);
     _a830ColorLayouts = nm_v2_device_a830_color_layouts(_dev);
     g_nmv2DescChipId.store(_devInfo.chip_id, std::memory_order_relaxed);
     if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
@@ -7855,6 +7859,7 @@ nmv2_ios_root_unlocked:
 }
 
 - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                             profile:(NmV2BatchProfile *)profile
                             outFence:(uint64_t *)outFence {
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
     // iceland NMPERF (0042): the CPU time of a commit, from here to the return of the commit call (import seeds,
@@ -8046,7 +8051,8 @@ nmv2_ios_root_unlocked:
         }
     };
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
-        const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+        const int32_t crc = profile ? nm_v2_batch_commit_profiled(_dev, batch, nullptr, 0, outFence, profile)
+                                    : nm_v2_batch_commit(_dev, batch, outFence);
         if (crc == NM_V2_OK) {
             recordCommitTime();
             logPassEmitPeriodic();
@@ -8133,7 +8139,8 @@ nmv2_ios_root_unlocked:
     [_ioSurfaceRootCond unlock];
     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
-    const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+    const int32_t crc = profile ? nm_v2_batch_commit_profiled(_dev, batch, ptr, count, outFence, profile)
+                                : nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
     if (crc == NM_V2_OK) {
         recordCommitTime();
         logPassEmitPeriodic();
@@ -8175,6 +8182,7 @@ nmv2_ios_root_unlocked:
 // timeout can quarantine an overlapping range in the window before kernel submit!
 - (int32_t)_commitBatchWithDirectLease:(uint64_t)leaseId
                                  batch:(NmV2CommandBatch *)batch
+                               profile:(NmV2BatchProfile *)profile
                               outFence:(uint64_t *)outFence
                             outFaulted:(BOOL *)outFaulted {
     if (outFence) *outFence = 0ULL;
@@ -8182,7 +8190,7 @@ nmv2_ios_root_unlocked:
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
     if (leaseId == 0ULL || !_shadowCond || !_directCommitLock) {
         if (_directCommitLock) [_directCommitLock lock];
-        const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+        const int32_t crc = [self _commitBatchWithLiveSeeds:batch profile:profile outFence:outFence];
         if (_directCommitLock) [_directCommitLock unlock];
         [self _maybeTrimOnKernelPressure];
         return crc;
@@ -8276,7 +8284,7 @@ nmv2_ios_root_unlocked:
             mine->gpuSubmitted = YES;
         }
         [_shadowCond unlock];
-        const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+        const int32_t crc = [self _commitBatchWithLiveSeeds:batch profile:profile outFence:outFence];
         [_directCommitLock unlock];
         [self _maybeTrimOnKernelPressure];
         return crc;
@@ -11251,6 +11259,8 @@ struct NMV2RenderSlotTable {
     BOOL _hasSegmentsAtCommit;
     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+    uint64_t _profileCommitNs;
+    nm::profile::Slot *_profileBatches;
     uint64_t _cbSeqId;  // Monotonic per-process CB id (never reused across malloc frees)
     std::atomic<uint32_t> _activeEncoderTotalAtomic;
     uint32_t _activeRenderEncCount;
@@ -20946,6 +20956,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
     if (!cb) return;
+    const uint64_t commitNs = cb->_deviceState->_profiler ? nm_v2_uptime_ns() : 0;
     [cb _runCommitTimeUboCopies];
     NSArray<NMV2ResidencySet *> *queueSets = nil;
     NMV2_LOCK(self) {
@@ -20971,6 +20982,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             if (cb->_status < MTLCommandBufferStatusCommitted) {
                 cb->_status = MTLCommandBufferStatusCommitted;
             }
+            cb->_profileCommitNs = commitNs;
             cb->_waitFlagAtCommit = cb->_hasEventWaits;
             cb->_hasSegmentsAtCommit = (cb->_segments.count > 0);
             BOOL hasShadow = (cb->_curBatchShadowSyncs.count > 0) ||
@@ -22854,7 +22866,8 @@ static BOOL nm_v2_cb_desc_table(
     NSArray<NMV2PendingPresent *> *presents = nil;
     NSArray<NMV2PendingEventOp *> *signals = nil;
     BOOL shouldPresent = NO;
-    const double nowSec = nm_v2_uptime_sec();
+    const uint64_t completeNs = nm_v2_uptime_ns();
+    const double nowSec = (double)completeNs * 1e-9;
     NMV2_LOCK(self) {
         if (_completing || _finished) return;
         _completing = YES;
@@ -22876,6 +22889,11 @@ static BOOL nm_v2_cb_desc_table(
         signals = [_pendingEventSignals copy];
         [_pendingEventSignals removeAllObjects];
         [_pendingEventWaits removeAllObjects];
+    }
+    if (_profileCommitNs) {
+        _deviceState->_profiler->complete(_profileBatches, _cbSeqId, _profileCommitNs, completeNs,
+                                          shouldPresent, fenceRetired);
+        _profileBatches = nullptr;
     }
     // Signal encoded events whether or not the command buffer succeeded: waiters observe the failure through
     // the command buffer's status/error, and an unsignalled event would block them until they time out.
@@ -23280,6 +23298,7 @@ static BOOL nm_v2_cb_desc_table(
                     const uint64_t segStart = nm_v2_diag_trace_enabled() ? nm_v2_uptime_ns() : 0;
                     const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
                                                                   batch:seg->_batch
+                                                                profile:(_profileCommitNs ? st->_profiler->begin(_profileBatches) : nullptr)
                                                                outFence:&segFence
                                                              outFaulted:&segPreFault];
                     if (segStart) nm_v2_trace_fence(_cbSeqId, "submit-segment", segFence, segStart, crc);
@@ -23593,6 +23612,7 @@ static BOOL nm_v2_cb_desc_table(
         const uint64_t tailStart = nm_v2_diag_trace_enabled() ? nm_v2_uptime_ns() : 0;
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
+                                           profile:(_profileCommitNs ? st->_profiler->begin(_profileBatches) : nullptr)
                                           outFence:&submittedFence
                                         outFaulted:&tailPreFault];
         if (tailStart) nm_v2_trace_fence(_cbSeqId, "submit", submittedFence, tailStart, commitRc);
@@ -24030,6 +24050,7 @@ static BOOL nm_v2_cb_desc_table(
         }
         return;
     }
+    const uint64_t commitNs = _deviceState && _deviceState->_profiler ? nm_v2_uptime_ns() : 0;
     [self _runCommitTimeUboCopies];
     [self _applyResidencySetsBeforeCommit:nil];
     [self _registerCommittedShadowWritesIfNeeded];
@@ -24037,6 +24058,7 @@ static BOOL nm_v2_cb_desc_table(
     NMV2_LOCK(self) {
         if (_status < MTLCommandBufferStatusCommitted) {
             _status = MTLCommandBufferStatusCommitted;
+            _profileCommitNs = commitNs;
             _committedFlag = YES;
             shouldRun = YES;
         }

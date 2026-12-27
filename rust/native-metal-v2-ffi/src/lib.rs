@@ -266,6 +266,15 @@ unsafe extern "C" {
         oq_config: *const NmPm4OqConfig,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
+    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
+        batch_bytes: *const u8,
+        batch_len: usize,
+        expected_as_generation: u64,
+        config: *const NmPm4EmitConfig,
+        oq_config: *const NmPm4OqConfig,
+        profile_va: u64,
+        out_result: *mut NmPm4SegmentedResult,
+    ) -> i32;
     fn nm_pm4_a8xx_release_borrowed();
     fn nm_pm4_a8xx_take_last_failure(
         site_out: *mut core::ffi::c_char,
@@ -8511,7 +8520,7 @@ pub extern "C" fn nm_v2_batch_commit(
     batch: *mut NmV2CommandBatch,
     out_fence_value: *mut u64,
 ) -> i32 {
-    batch_commit_impl(dev, batch, &[], out_fence_value)
+    batch_commit_impl(dev, batch, &[], out_fence_value, None)
 }
 
 /// Commit variant carrying commit-time `IOSurfaceGetSeed()` snapshots for `UniXNU/Adreno740`
@@ -8526,6 +8535,66 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
     import_seed_count: u32,
     out_fence_value: *mut u64,
 ) -> i32 {
+    nm_v2_batch_commit_profiled(dev, batch, import_seeds, import_seed_count, out_fence_value, None)
+}
+
+/// The caller owns one coherent timestamp pair until the completion fence retires.
+/// All outputs are synchronous; no pointer to this request survives commit.
+#[repr(C)]
+pub struct NmV2BatchProfile {
+    dst: NmResourceToken,
+    offset: u64,
+    submit_ns: u64,
+    dispatches: u32,
+    draws: u32,
+    blits: u32,
+    barriers: u32,
+}
+
+impl NmV2BatchProfile {
+    fn address(&self, registry: &ResourceRegistry) -> Option<u64> {
+        let desc = registry.get_live(self.dst).ok()?.descriptor;
+        if self.dst.kind != ResourceKind::Buffer as u16
+            || desc.visibility.coherency_mode != CoherencyMode::OwnedCoherent as u32
+            || desc.visibility.gpu_access_mask & ACCESS_WRITE == 0
+            || self.offset & 7 != 0
+            || self.offset.checked_add(16)? > desc.gpu_addr.size_bytes
+        {
+            return None;
+        }
+        desc.gpu_addr.va.checked_add(self.offset)
+    }
+
+    fn count(&mut self, commands: &[native_metal_schema::NmCommandRecord]) {
+        use native_metal_schema::CommandOpcode as Op;
+        for c in commands {
+            match c.opcode {
+                x if x == Op::DispatchCompute as u16 || x == Op::DispatchComputeIndirect as u16 => {
+                    self.dispatches += 1;
+                }
+                x if x == Op::DrawPrimitives as u16 || x == Op::DrawIndexedPrimitives as u16
+                    || x == Op::DrawPrimitivesIndirect as u16 || x == Op::DrawIndexedPrimitivesIndirect as u16 => {
+                    self.draws += 1;
+                }
+                x if (Op::BlitFillBuffer as u16..=Op::BlitGenerateMipmaps as u16).contains(&x) => {
+                    self.blits += 1;
+                }
+                x if x == Op::Barrier as u16 => self.barriers += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_commit_profiled(
+    dev: *mut NmV2Device,
+    batch: *mut NmV2CommandBatch,
+    import_seeds: *const NmV2ImportSeed,
+    import_seed_count: u32,
+    out_fence_value: *mut u64,
+    profile: Option<&mut NmV2BatchProfile>,
+) -> i32 {
     guard_ffi(|| {
         if import_seed_count > 0 && import_seeds.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -8535,7 +8604,7 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
         } else {
             unsafe { core::slice::from_raw_parts(import_seeds, import_seed_count as usize) }
         };
-        batch_commit_impl(dev, batch, seeds, out_fence_value)
+        batch_commit_impl(dev, batch, seeds, out_fence_value, profile)
     })
 }
 
@@ -8657,6 +8726,7 @@ fn batch_commit_impl(
     batch: *mut NmV2CommandBatch,
     import_seeds: &[NmV2ImportSeed],
     out_fence_value: *mut u64,
+    mut profile: Option<&mut NmV2BatchProfile>,
 ) -> i32 {
     guard_ffi(|| {
         if dev.is_null() || batch.is_null() || out_fence_value.is_null() {
@@ -8704,6 +8774,7 @@ fn batch_commit_impl(
         // cache ownership (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!),
         // drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
         let oq_scratch = taken_plan.oq_scratch();
+        let mut profile_va = 0;
         let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, border_table_va, border_table_bytes) = {
             let Ok(mut g) = d.inner.lock() else {
                 d.checkin_plan(taken_plan);
@@ -8735,6 +8806,16 @@ fn batch_commit_impl(
                 return NM_V2_OK;
             }
             let as_gen = g.backend.address_space_generation();
+            // Do not turn an empty command buffer into a GPU submission. The
+            // private scratch has no other uses, so this adds no hazard barrier.
+            if let Some(p) = &profile
+                && !taken_plan.is_empty()
+                && d.chip_id == native_metal_schema::ADRENO829_CHIP_ID
+                && let Some(va) = p.address(&g.registry)
+            {
+                profile_va = va;
+                taken_plan.use_resource(p.dst, ACCESS_WRITE);
+            }
             let prepared_res = {
                 let DeviceInner {
                     ref registry,
@@ -8969,6 +9050,7 @@ fn batch_commit_impl(
             border_table_va,
             border_table_bytes,
             build_nm_pm4_oq_config(oq_scratch),
+            profile_va,
         );
 
         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
@@ -8985,6 +9067,9 @@ fn batch_commit_impl(
             }
         };
 
+        if let Some(p) = &mut profile {
+            p.count(&recycled_vecs.commands);
+        }
         let serialized = r3_us(trace);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         struct BorrowedPm4Guard(NmPm4SegmentedResult, Pm4Route);
@@ -9099,7 +9184,13 @@ fn batch_commit_impl(
                     // Gen8 occlusion queries: same scratch-slot contract, A8XX instance (ZPASS_DONE
                     // sample counts; WFI + CP_BARRIER after each end and an RB_DONE_TS wait before
                     // the results are read, see sysmem_3d.cpp emit_oq_end / emit_oq_epilogue).
-                    if let Some(ref oq) = oq_cfg {
+                    if profile_va != 0 {
+                        nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
+                            frozen.batch_bytes.as_ptr(), frozen.batch_bytes.len(), as_gen, &cfg,
+                            oq_cfg.as_ref().map_or(core::ptr::null(), core::ptr::from_ref),
+                            profile_va, &mut seg_res,
+                        )
+                    } else if let Some(ref oq) = oq_cfg {
                         nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
                             frozen.batch_bytes.as_ptr(),
                             frozen.batch_bytes.len(),
@@ -9506,6 +9597,17 @@ fn batch_commit_impl(
         }
 
         let ready = r3_us(trace);
+        // Lower bound on the GPU start, just before upload. Uptime is the
+        // same Darwin clock as commit/completion, not the GPU counter epoch.
+        #[cfg(target_os = "macos")]
+        if let Some(p) = &mut profile
+            && !recycled_vecs.commands.is_empty()
+        {
+            unsafe extern "C" {
+                fn clock_gettime_nsec_np(clock: u32) -> u64;
+            }
+            p.submit_ns = unsafe { clock_gettime_nsec_np(8 /* CLOCK_UPTIME_RAW */) };
+        }
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let fence = {
             let submit_res = if seg_res.segment_count == 0 {
