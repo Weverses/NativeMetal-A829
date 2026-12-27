@@ -2286,6 +2286,34 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     check({129,33,5}, {1,8,4}, {8,8,4}, false);
     check({3,1,1}, {1024,1,1}, {64,1,1}, false);
     check({0,0,0}, {32,1,1}, {}, false, true);
+    // These tests use the host mock (no compiler). Seed the bounded PSO
+    // cache with the results of all three specializations of the same 4x8x2
+    // physical shape. The compiler test checks their actual IR and disk keys.
+    auto ids = make_synthetic_ir3_function(dev, @"logical_ids", MTLFunctionTypeKernel);
+    const uint32_t eligible = NM_AIR_PAIR_ELIGIBLE;
+    set_ivar_bytes(ids, "_csPairing", &eligible, sizeof(eligible));
+    pso = [dev newComputePipelineStateWithFunction:ids error:nullptr];
+    assert(pso);
+    const BOOL compiled = YES;
+    set_ivar_bytes(pso, "_hasAirCompiled", &compiled, sizeof(compiled));
+    NSMutableDictionary *variants = [NSMutableDictionary dictionary];
+    for (uint32_t a=1; a<=3; ++a) {
+        auto f = make_synthetic_ir3_function(dev, [NSString stringWithFormat:@"pair%u",a], MTLFunctionTypeKernel);
+        auto v = [dev newComputePipelineStateWithFunction:f error:nullptr];
+        set_ivar_bytes(v, "_pairAxis", &a, sizeof(a));
+        variants[@(4ull | (8ull<<16) | (2ull<<32) | (uint64_t(a)<<48))] = v;
+    }
+    [(NSObject *)pso setValue:variants forKey:@"tpgSpecCache"];
+    const char *pair = getenv("NM_CS_PAIR32");
+    const bool pairOn = !pair || *pair != '0';
+    const MTLSize full{4,8,2};
+    check({12,24,6}, {2,8,2}, pairOn ? full : MTLSizeMake(2,8,2), true);
+    check({12,24,6}, {4,4,2}, pairOn ? full : MTLSizeMake(4,4,2), false);
+    check({12,24,6}, {4,8,1}, pairOn ? full : MTLSizeMake(4,8,1), true);
+    check({12,24,3}, {4,8,1}, {4,8,1}, true);  // all odd group counts
+    check({11,24,6}, {4,8,1}, {4,8,1}, false); // ragged x, even z
+    check({0,0,0}, {4,8,1}, {}, false, true);
+    check({64,1,1}, {32,1,1}, {32,1,1}, true); // uncached, no compiler
     printf("PASS: direct grid regroup %s, PM4 local/last sizes, offsets, exact coverage and indirect exclusion\n", on?"on":"off");
 }
 

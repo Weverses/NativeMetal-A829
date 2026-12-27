@@ -13157,8 +13157,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (has_kill)                  refl.flags |= (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL);
     if (v->early_preamble)         refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
     if (res.meta.uses_subgroups)   refl.flags |= NM_AIR_REFL_USES_SUBGROUPS;
-    if (entry.stage == AirStage::Compute && res.meta.group_independent && !v->has_barrier && !v->shared_size)
-        refl.flags |= NM_AIR_REFL_CS_GROUP_INDEPENDENT;
+    if (entry.stage == AirStage::Compute && !v->has_barrier && !v->shared_size) {
+        if (res.meta.group_independent) refl.flags |= NM_AIR_REFL_CS_GROUP_INDEPENDENT;
+        refl.cs_pairing = res.meta.pairing;
+    }
     if (v->shared_size > 0 || res.meta.uses_shared_mem) refl.flags |= NM_AIR_REFL_USES_SHARED_MEM;
     if (v->mergedregs)             refl.flags |= NM_AIR_REFL_MERGED_REGS;
     if (v->need_pixlod)            refl.flags |= NM_AIR_REFL_NEED_PIXLOD;

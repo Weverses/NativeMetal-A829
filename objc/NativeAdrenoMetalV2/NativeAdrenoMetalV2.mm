@@ -10156,6 +10156,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     uint32_t _csMaxWaves;
     BOOL _csHasBarrier;
     BOOL _csGroupIndependent;
+    uint32_t _csPairing;
     // Graphics VS/FS linkage metadata (initialized to 0xFC/255 in -init so r0.x==0 is valid, #199.2).
     uint32_t _vpcStride;
     uint32_t _posLoc;
@@ -10366,6 +10367,8 @@ struct NMV2ArgBufTable {
     uint32_t _maxWaves;
     BOOL _hasBarrier;
     BOOL _canRegroup;
+    BOOL _canPair32;
+    uint32_t _pairAxis;
     int32_t _constsUboIdx;
     uint32_t _constantDataOffset;
     uint32_t _constantDataSize;
@@ -10405,7 +10408,7 @@ struct NMV2ArgBufTable {
 #endif
 }
 @property(readonly, nullable) NSString *label;
-- (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
+- (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg pairAxis:(uint32_t)pairAxis;
 @end
 
 static constexpr uint32_t kNMV2MaxVertexBindings = 16;
@@ -11671,6 +11674,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                  preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                           pairAxis:(uint32_t)pairAxis
                                                           aliasSafe:(BOOL)aliasSafe
                                                               error:(NSError **)error;
 @end
@@ -17534,7 +17538,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
             req.function_name = bundle.internNS(entrySym);
         }
-        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | (extraAirFlags & NM_AIR_FLAG_SAFE_CONSTLEN);
+        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | (extraAirFlags & (NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_PAIR_MASK));
         static const bool aliasVariants = [] {
             const char *e = getenv("NM_AIR_ALIAS_VARIANTS");
             return !e || e[0] != '0';
@@ -17925,6 +17929,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_csMaxWaves = r.max_waves;
         fn->_csHasBarrier = ((r.flags & NM_AIR_REFL_CS_HAS_BARRIER) != 0u);
         fn->_csGroupIndependent = (r.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT) != 0u;
+        fn->_csPairing = r.cs_pairing;
 
         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
         fn->_vfdInstanceRegid = r.vs_instance_id_regid;
@@ -19460,6 +19465,7 @@ static void nm_v2_copy_compiled_shader_state(NMV2Function *dst, NMV2Function *sr
     dst->_csMaxWaves = src->_csMaxWaves;
     dst->_csHasBarrier = src->_csHasBarrier;
     dst->_csGroupIndependent = src->_csGroupIndependent;
+    dst->_csPairing = src->_csPairing;
     dst->_vpcStride = src->_vpcStride;
     dst->_posLoc = src->_posLoc;
     dst->_psizeLoc = src->_psizeLoc;
@@ -20029,8 +20035,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
     return nm_v2_new_visible_function_table(_device, descriptor);
 }
-- (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg {
-    if (_isTpgSpecialized || _pvtmemSizePerItem == 0u || !_hasAirCompiled || !_function) {
+- (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg pairAxis:(uint32_t)pairAxis {
+    if (_isTpgSpecialized || (!pairAxis && !_pvtmemSizePerItem) || !_hasAirCompiled || !_function) {
         return self;
     }
     static const bool sDisableTpgSpec = []() {
@@ -20042,7 +20048,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     if (w == 0 || h == 0 || d == 0 || w > 1024 || h > 1024 || d > 1024 || (w * h * d) > 1024) {
         return self;
     }
-    const uint64_t keyVal = ((uint64_t)w) | ((uint64_t)h << 16) | ((uint64_t)d << 32);
+    const uint64_t keyVal = w | (uint64_t(h) << 16) | (uint64_t(d) << 32) | (uint64_t(pairAxis) << 48);
     NSNumber *key = @(keyVal);
     NMV2_LOCK(self) {
         id cached = _tpgSpecCache[key];
@@ -20065,6 +20071,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                     preloadedLibraries:_preloadedLibraries
                                                                  label:_label
                                                      localSizeOverride:ls
+                                                              pairAxis:pairAxis
                                                              aliasSafe:NO
                                                                  error:&specErr];
     NMV2ComputePipelineState *result =
@@ -20083,8 +20090,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     }
     if (result) {
         const char *fnName = (_function && _function->_name) ? _function->_name.UTF8String : "<unnamed>";
-        nm_v2_diag_logf("CS-TPG-SPEC fn=%s tpg=(%lu,%lu,%lu) regs=%u->%u pvt=%u->%u instr=%u->%u thr=%u->%u",
-                        fnName, (unsigned long)w, (unsigned long)h, (unsigned long)d,
+        nm_v2_diag_logf("CS-TPG-SPEC fn=%s tpg=(%lu,%lu,%lu) pairAxis=%u regs=%u->%u pvt=%u->%u instr=%u->%u thr=%u->%u",
+                        fnName, (unsigned long)w, (unsigned long)h, (unsigned long)d, pairAxis,
                         _fullRegs, result->_fullRegs,
                         _pvtmemSizePerItem, result->_pvtmemSizePerItem,
                         _instrlenBlocks, result->_instrlenBlocks,
@@ -28135,6 +28142,25 @@ static void nm_v2_regroup(MTLSize &groups, MTLSize &exact, MTLSize &local, NSUIn
     exact = grid;
 }
 
+// Two full logical groups in one wave. Prefer the slowest-varying
+// even grid axis to keep x neighbours together. No partial or odd tail
+// is created: the paired shader reconstructs the original group count.
+static uint32_t nm_v2_pair_groups(MTLSize &groups, MTLSize &local, MTLSize exact) {
+    if (!local.width || !local.height || !local.depth ||
+        local.width > 32 || local.height > 32 || local.depth > 32 ||
+        local.width * local.height * local.depth != 32 ||
+        !groups.width || !groups.height || !groups.depth ||
+        groups.width > UINT32_MAX / local.width || groups.height > UINT32_MAX / local.height ||
+        groups.depth > UINT32_MAX / local.depth) return 0;
+    if (exact.width && (exact.width != groups.width * local.width ||
+                        exact.height != groups.height * local.height ||
+                        exact.depth != groups.depth * local.depth)) return 0;
+    if (!(groups.depth & 1)) { groups.depth /= 2; local.depth *= 2; return 3; }
+    if (!(groups.height & 1)) { groups.height /= 2; local.height *= 2; return 2; }
+    if (!(groups.width & 1)) { groups.width /= 2; local.width *= 2; return 1; }
+    return 0;
+}
+
 @implementation NMV2ComputeCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -28782,14 +28808,27 @@ static void nm_v2_regroup(MTLSize &groups, MTLSize &exact, MTLSize &local, NSUIn
         return;
     }
     NMV2ComputePipelineState *origPipe = _pipeline;
-    if (!indirectBuf && origPipe->_canRegroup) {
+    NMV2ComputePipelineState *activePipe = origPipe;
+    if (!indirectBuf && origPipe->_canPair32) {
+        MTLSize physical = threadsPerThreadgroup, groups = threadgroupsPerGrid;
+        const uint32_t axis = nm_v2_pair_groups(groups, physical, nonUniformThreads);
+        if (axis) {
+            auto *paired = [origPipe _specializedPipelineForThreadsPerThreadgroup:physical pairAxis:axis];
+            // Do not change geometry on compilation failure, cache exhaustion
+            // or an unpaired PSO. The original shader remains the fallback.
+            if (paired && paired->_pairAxis == axis) {
+                activePipe = paired;
+                threadsPerThreadgroup = physical;
+                threadgroupsPerGrid = groups;
+            }
+        }
+    } else if (!indirectBuf && origPipe->_canRegroup) {
         nm_v2_regroup(threadgroupsPerGrid, nonUniformThreads, threadsPerThreadgroup,
                       origPipe.maxTotalThreadsPerThreadgroup);
     }
-    NMV2ComputePipelineState *activePipe = origPipe;
-    if (!origPipe->_isTpgSpecialized && origPipe->_pvtmemSizePerItem != 0u &&
+    if (activePipe == origPipe && !origPipe->_isTpgSpecialized && origPipe->_pvtmemSizePerItem != 0u &&
         origPipe->_hasAirCompiled && origPipe->_function) {
-        activePipe = [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup];
+        activePipe = [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup pairAxis:0];
     }
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
     // Test the actual specialization before recording hazards or binding any
@@ -28806,12 +28845,13 @@ static void nm_v2_regroup(MTLSize &groups, MTLSize &exact, MTLSize &local, NSUIn
                                   preloadedLibraries:fast->_preloadedLibraries
                                                label:fast->_label
                                    localSizeOverride:fast->_isTpgSpecialized ? ls : nullptr
+                                            pairAxis:fast->_pairAxis
                                            aliasSafe:YES
                                                error:&error];
             fast->_aliasSafeError = error;
         });
         activePipe = fast->_aliasSafePipeline;
-        if (!activePipe || activePipe->_alias.reads) {
+        if (!activePipe || activePipe->_alias.reads || activePipe->_pairAxis != fast->_pairAxis) {
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = fast->_aliasSafeError ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
                     @"Cannot compile an overlapping-buffer compute pipeline");
@@ -39381,6 +39421,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                    preloadedLibraries:preloadedLibraries
                                                 label:label
                                     localSizeOverride:nullptr
+                                             pairAxis:0
                                             aliasSafe:NO
                                                 error:error];
 }
@@ -39390,6 +39431,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                  preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                           pairAxis:(uint32_t)pairAxis
                                                           aliasSafe:(BOOL)aliasSafe
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -39426,7 +39468,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
         if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
                                            hasLocalOverride ? localSizeOverride : nullptr,
-                                           preloadedLibraries, 0u, aliasSafe)) {
+                                           preloadedLibraries, pairAxis * NM_AIR_FLAG_PAIR_X, aliasSafe)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -39449,6 +39491,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         missingLinked += (uint32_t)resolvedLinked.count;
     }
 #endif
+    if (pairAxis && fn->_csPairing != pairAxis) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Paired compute specialization unavailable");
+        return nil;
+    }
     // Contract 7 strict honesty: NEVER succeed with token_id == 0 / missing IR3 bytecode (#179.4).
     if (!fn->_ir3Bytecode || fn->_ir3Bytecode.length == 0) {
         nm_v2_diag_logf("newComputePipelineState -> nil (no ir3 bytecode fn=%s)",
@@ -39479,7 +39525,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_pvtmemSizeBytes, fn->_pvtmemPerWave ? 1u : 0u,
             fn->_csLocalIdRegid, fn->_csWgidConstid, fn->_csWgsizeConstid,
             fn->_csNumWorkgroupsConstid, fn->_csMaxWaves,
-            (fn->_csHasBarrier ? 1u : 0u) | (fn->_csGroupIndependent ? 2u : 0u),
+            (fn->_csHasBarrier ? 1u : 0u) | (fn->_csGroupIndependent ? 2u : 0u) | (fn->_csPairing << 2),
             fn->_immConstOffsetVec4,
             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
             (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u),
@@ -39617,8 +39663,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *e = getenv("NM_CS_REGROUP");
         return !e || e[0] != '0';
     }();
-    pso->_canRegroup = regroup && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID &&
-        fn->_csGroupIndependent && !hasLocalOverride;
+    const bool flexible = regroup && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && !hasLocalOverride;
+    pso->_canRegroup = flexible && fn->_csGroupIndependent;
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+    static const bool pair32 = [] {
+        const char *e = getenv("NM_CS_PAIR32");
+        return !e || e[0] != '0';
+    }();
+    pso->_canPair32 = flexible && pair32 && fn->_csPairing == NM_AIR_PAIR_ELIGIBLE;
+    pso->_pairAxis = pairAxis;
+#endif
     pso->_constsUboIdx = fn->_constsUboIdx;
     pso->_constantDataOffset = fn->_constantDataOffset;
     pso->_constantDataSize = fn->_constantDataSize;

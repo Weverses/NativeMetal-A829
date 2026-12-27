@@ -232,3 +232,18 @@ kernel void counted_stride(const device float *a [[buffer(0)]], device float *b 
         if (i != g) s += a[i];
     b[g] = s;
 }
+
+// Logical 32-lane groups, including the CTAs that share a physical tile.
+kernel void regroup_ids(device uint *a [[buffer(0)]], device uint *out [[buffer(1)]],
+                        uint3 p [[thread_position_in_grid]], uint3 n [[threads_per_grid]],
+                        uint3 l [[thread_position_in_threadgroup]], uint3 g [[threadgroup_position_in_grid]],
+                        uint3 s [[threads_per_threadgroup]], uint3 c [[threadgroups_per_grid]],
+                        uint i [[thread_index_in_threadgroup]]) {
+    uint k = (p.z*n.y+p.y)*n.x+p.x;
+    out[k] = a[k]+i+3*l.x+5*l.y+7*l.z+11*g.x+13*g.y+17*g.z+
+             19*s.x+23*s.y+29*s.z+31*c.x+37*c.y+41*c.z;
+}
+kernel void regroup_quad_op(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]],
+                            uint g [[threadgroup_position_in_grid]]) {
+    out[p] = g + quad_shuffle_down(p, 1);
+}
