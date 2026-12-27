@@ -21,6 +21,8 @@ daemon = out / 'simulator/opd-npud'
 source = runtime / 'tools/tablet/OPDNativeNPU'
 tests = Path('objc/NativeAdrenoMetalV2/npu/tests')
 env = dict(os.environ, NM_NPU_OFFLOAD='1', NM_NPU_FP32='1')
+# The simulator computes in seconds what the DSP does in milliseconds.
+env['OPD_NPU_SIM_BUDGET_MS'] = '30000'
 env.pop('OPD_NPU_FAULT', None)
 env.pop('NM_NPU_STATS', None)
 instances = itertools.count()

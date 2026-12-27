@@ -63,7 +63,7 @@ export NM_HOOK_BUNDLE="$PWD/NMAdrenoMetal.bundle"
 NM_NPU_OFFLOAD=1 NM_NPU_FP32=1 DYLD_INSERT_LIBRARIES="$PWD/nm_hook.dylib" ./npu_metal_check no-daemon
 ```
 
-After the daemon and DSP checks on the tablet, use a matching module (ABI 0x0001001c):
+After the daemon and DSP checks on the tablet, use a matching module (ABI 0x0001001d):
 
 ```sh
 export NM_HOOK_BUNDLE="$PWD/NMAdrenoMetal.bundle"
