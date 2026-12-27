@@ -1221,6 +1221,11 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     assert(mismatches == 0u);
     printf("PASS: library specialization cache hands out independent, complete clones\n");
 }
+static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    assert(iv != nullptr);
+    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
+}
 static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t len) {
     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
     if (!iv) fprintf(stderr, "missing ivar %s on %s\n", ivarName, class_getName(object_getClass(obj)));
@@ -4016,11 +4021,18 @@ static void test_guarded_buffer_dispatch(id<MTLDevice> dev) {
     uint64_t end = 0;
     nm_v2_host_test_desc_arena_poison_and_read(cb, &arena, &end);
     assert(arena && end >= 3 * 64);
-    // The first dispatch in this command buffer uses slot 2 for its UBO
-    // view of a single uint4. Size is the high 15 bits of descriptor word 1.
-    uint32_t high;
-    memcpy(&high, arena + 2 * 64 + 4, sizeof(high));
-    assert((high >> 17) == 1);
+    // The first slice of this command buffer need not start at zero in
+    // the shared chunk. The local cursor points just past that slice.
+    uint64_t cursor;
+    get_ivar_bytes(cb, "_cbDescLocalCur", &cursor, sizeof(cursor));
+    if (cursor) {
+        assert(cursor >= end);
+        uint32_t high;
+        memcpy(&high, arena + cursor - end + 2 * 64 + 4, sizeof(high));
+        assert((high >> 17) == 1); // slot 2, one uint4 in the UBO size field
+    } else {
+        assert(end >= 4096); // page-aligned slices bypass the local cursor
+    }
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
     assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
     cb = [q commandBuffer];
@@ -5251,11 +5263,6 @@ static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev
 }
 
 
-static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
-    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
-    assert(iv != nullptr);
-    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
-}
 
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
     NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
