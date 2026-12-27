@@ -16,6 +16,7 @@
 
 #include <barrier>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -160,13 +161,19 @@ int main(int argc, char **argv) {
                         fail("profile did not count memory instructions");
                     nm_air_shader_free(&exact);
                 }
-                if (own && !std::strncmp(d.name, "alias_", 6)) {
+                // With both static proofs disabled, walk must use the range
+                // guard even when the legacy force-ISAM experiment is set.
+                const char *attr = std::getenv("NM_AIR_NO_ALIAS");
+                const char *cfg = std::getenv("NM_AIR_NO_DIR_RO");
+                const bool checkedWalk = !std::strcmp(d.name, "walk") && attr && attr[0] == '0' &&
+                                         cfg && cfg[0] && cfg[0] != '0';
+                if (own && (checkedWalk || !std::strncmp(d.name, "alias_", 6))) {
                     const auto &guard = a.reflection.cs_alias;
                     const bool fixed = !std::strcmp(d.name, "alias_fixed");
                     const bool unknown = !std::strcmp(d.name, "alias_unknown");
                     const bool atomic = !std::strcmp(d.name, "alias_atomic");
-                    const uint32_t reads = unknown ? 0 : (fixed || atomic ? 1 : 3);
-                    const uint32_t writes = unknown ? 0 : (fixed ? 2 : atomic ? 4 : 16);
+                    const uint32_t reads = unknown ? 0 : (fixed || atomic || checkedWalk ? 1 : 3);
+                    const uint32_t writes = unknown ? 0 : (fixed || checkedWalk ? 2 : atomic ? 4 : 16);
                     if (guard.mode != NM_AIR_FLAG_ALIAS_VARIANT || guard.reads != reads || guard.writes != writes ||
                         guard.extent[0] != (fixed ? 8u : 0u) || guard.extent[1] != (fixed ? 4u : 0u))
                         fail("wrong guarded buffer masks or bounds");

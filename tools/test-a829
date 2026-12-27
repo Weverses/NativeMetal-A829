@@ -122,6 +122,7 @@ shaders() {
         NM_AIR_FORCE_SAFE_DELAY=1 "$o/backend" "$o/cache"
         NM_AIR_ENABLE_PREDICATION=1 "$o/backend" "$o/cache"
     )
+    NM_AIR_NO_ALIAS=0 NM_AIR_NO_DIR_RO=1 NM_AIR_RO_SSBO_ISAM=1 "$o/gen2" --own "$o/cases.metallib"
     # A process for each library: one that stops the compiler does not hide the others.
     pids=(); "$o/gen2" --own "$o/cases.metallib" > "$o/0.txt" 2>&1 & pids+=($!)
     for f in "${found[@]}"; do "$o/gen2" "$f" > "$o/${#pids[@]}.txt" 2>&1 & pids+=($!); done

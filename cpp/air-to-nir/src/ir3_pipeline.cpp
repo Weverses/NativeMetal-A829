@@ -141,7 +141,15 @@ bool block_is_inside_any_loop(const nir_block *blk) {
     return false;
 }
 
-void mark_readonly_global_loads(nir_shader *nir) {
+// A forced per-slot assumption is an experiment for the original compiler
+// contract only. In checked mode it would hide the load from the guard builder
+// and also allow the overlapping fallback to use the exact same cached load.
+struct BufferReadPolicy {
+    bool buffers_no_alias;
+    bool allow_unchecked;
+};
+
+void mark_readonly_global_loads(nir_shader *nir, BufferReadPolicy policy) {
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
         return !e || !e[0] || e[0] != '0';
@@ -214,7 +222,7 @@ void mark_readonly_global_loads(nir_shader *nir) {
         }
     }
 
-    const bool can_per_slot = s_per_slot && !has_device_barrier && !has_unknown_write;
+    const bool can_per_slot = policy.allow_unchecked && s_per_slot && !has_device_barrier && !has_unknown_write;
     nir_foreach_function_impl (impl, nir) {
         nir_block *entry_block = nir_start_block(impl);
         nir_foreach_block (block, impl) {
@@ -2440,8 +2448,8 @@ void lower_ssbo_aligned_offset_shift(nir_shader *nir) {
 // memory: a write through another binding could alias it. Kernels whose buffer arguments all carry Apple's attribute
 // "air-buffer-no-alias" rule that out, so there every slot is judged by itself: loads marked ACCESS_NON_WRITEABLE from slots
 // nothing writes, without device barriers and without writes to unknown places. NM_AIR_NO_ALIAS=0 ignores the attribute,
-// NM_AIR_RO_SSBO_ISAM=1 assumes it everywhere.
-void promote_readonly_ssbo_can_reorder(nir_shader *nir, bool buffers_no_alias) {
+// NM_AIR_RO_SSBO_ISAM=1 assumes it everywhere only in legacy mode.
+void promote_readonly_ssbo_can_reorder(nir_shader *nir, BufferReadPolicy policy) {
     static const bool s_everywhere = []() {
         const char *e = std::getenv("NM_AIR_RO_SSBO_ISAM");
         return e && e[0] == '1';
@@ -2450,7 +2458,8 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir, bool buffers_no_alias) {
         const char *e = std::getenv("NM_AIR_NO_ALIAS");
         return !e || e[0] != '0';
     }();
-    const bool s_optin_per_slot = s_everywhere || (s_attribute && buffers_no_alias);
+    const bool per_slot = (policy.allow_unchecked && s_everywhere) ||
+                          (s_attribute && policy.buffers_no_alias);
     bool has_any_write = false;
     bool has_device_barrier = false;
     bool has_unknown_write = false;
@@ -2520,7 +2529,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir, bool buffers_no_alias) {
             }
         }
     }
-    if (has_any_write && (!s_optin_per_slot || has_device_barrier || has_unknown_write)) {
+    if (has_any_write && (!per_slot || has_device_barrier || has_unknown_write)) {
         return;
     }
     nir_foreach_function_impl (impl, nir) {
@@ -5872,13 +5881,11 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
 }
 
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
-                             bool has_imageblock_write = false,
-                             uint32_t chip_id = 0u,
-                             bool *out_used_shfl_deriv = nullptr,
-                             bool buffers_no_alias = false) {
+                             bool has_imageblock_write, uint32_t chip_id,
+                             bool *out_used_shfl_deriv, BufferReadPolicy policy) {
     nir_lower_continue_constructs(nir);
-    promote_readonly_ssbo_can_reorder(nir, buffers_no_alias);
-    mark_readonly_global_loads(nir);
+    promote_readonly_ssbo_can_reorder(nir, policy);
+    mark_readonly_global_loads(nir, policy);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
     nir_opt_find_array_copies(nir);
@@ -6142,7 +6149,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
 
     opt_bitpack_peepholes(nir);
     opt_loop_redundant_keyed_cache(nir);
-    mark_readonly_global_loads(nir);
+    mark_readonly_global_loads(nir, policy);
     peel_global_const_offset(nir);
 
     // v306: Early-Discard Hoisting for Fragment shaders (e.g. SNL #71 m3 particle shader
@@ -11302,8 +11309,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 #endif
     std::string budget_err;
     bool used_shfl_deriv = false;
+    const BufferReadPolicy policy{res.meta.buffers_no_alias, opts.alias_mode == 0};
     if (!run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
-                                 chip_id, &used_shfl_deriv, res.meta.buffers_no_alias)) {
+                                 chip_id, &used_shfl_deriv, policy)) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);
@@ -11354,9 +11362,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         pre_lsr_unroll_nir = nullptr;
     }
 
-    auto run_post_unroll_frontend_tail = [compiler, no_alias = res.meta.buffers_no_alias](nir_shader *s) {
-        promote_readonly_ssbo_can_reorder(s, no_alias);
-        mark_readonly_global_loads(s);
+    auto run_post_unroll_frontend_tail = [compiler, policy](nir_shader *s) {
+        promote_readonly_ssbo_can_reorder(s, policy);
+        mark_readonly_global_loads(s, policy);
         peel_global_const_offset(s);
         rewrite_disjoint_ior_to_iadd(s);
         if (opt_lower_addr_imul_to_24bit(s)) {
