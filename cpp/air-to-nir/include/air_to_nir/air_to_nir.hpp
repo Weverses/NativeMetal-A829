@@ -51,7 +51,8 @@ struct LoweringOptions {
     bool tier2_argbuf = false;
     bool binning_pass = false;
     uint32_t alias_mode = 0;
-    uint32_t pair_axis = NM_AIR_PAIR_NONE;
+    uint32_t pair_mode = NM_AIR_PAIR_NONE;
+    uint32_t logical_size[3] = {};
     bool capture_nir = false;
     bool capture_disasm = false;
     NmAirProfile *profile = nullptr;

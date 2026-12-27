@@ -3347,43 +3347,52 @@ private:
         return nir_vec(&b_, lanes, target_comps);
     }
 
-    // The paired axis is twice the logical size T. On that axis the
-    // physical local ID is h*T+l, so the logical group ID is 2*g+h.
-    // T is a power of two because the logical group contains 32 threads.
-    // Only the original system reads are rewritten; grid-wide position and
-    // size are expanded separately using the unmodified physical values.
+    // All logical dimensions are powers of two. A pack changes only
+    // one axis; a Y wave instead derives the entire logical grid from
+    // (group.x, 64*group.y+local.y, group.z). In particular, no local
+    // invocation value participates in Z addresses in the latter case.
     nir_def *paired_group_value(nir_intrinsic_op op) {
-        const unsigned axis = opts_.pair_axis - 1;
-        uint32_t size[3];
-        for (unsigned i = 0; i < 3; ++i)
-            size[i] = opts_.local_size_override[i] >> (i == axis);
+        const auto *size = opts_.logical_size;
+        const bool id = op == nir_intrinsic_load_workgroup_id;
+        const bool count = op == nir_intrinsic_load_num_workgroups;
         nir_def *v[3];
         if (op == nir_intrinsic_load_workgroup_size) {
             for (unsigned i = 0; i < 3; ++i) v[i] = nir_imm_int(&b_, size[i]);
-        } else if (op == nir_intrinsic_load_workgroup_id || op == nir_intrinsic_load_num_workgroups) {
-            const bool id = op == nir_intrinsic_load_workgroup_id;
-            nir_def *groups = id ? nir_load_workgroup_id(&b_) : nir_load_num_workgroups(&b_);
-            for (unsigned i = 0; i < 3; ++i) v[i] = nir_channel(&b_, groups, i);
-            v[axis] = nir_ishl_imm(&b_, v[axis], 1);
-            if (id) {
-                nir_def *p = nir_channel(&b_, nir_load_local_invocation_id(&b_), axis);
-                v[axis] = nir_ior(&b_, v[axis], nir_ushr_imm(&b_, p, __builtin_ctz(size[axis])));
-            } else {
-                // With a short last pair, twice the physical count is one
-                // too many. base_group is the exact grid in threads, or
-                // zero for a uniform launch without a tail.
-                nir_def *n = nir_channel(&b_, nir_load_base_workgroup_id(&b_, 32), axis);
-                v[axis] = nir_bcsel(&b_, nir_ine_imm(&b_, n, 0),
-                    nir_ushr_imm(&b_, n, __builtin_ctz(size[axis])), v[axis]);
+        } else if (opts_.pair_mode == NM_AIR_PAIR_UNIFORM_Z) {
+            nir_def *g = count ? nir_load_num_workgroups(&b_) : nir_load_workgroup_id(&b_);
+            for (unsigned i = 0; i < 3; ++i) {
+                nir_def *p = nir_channel(&b_, g, i);
+                if (i == 1) {
+                    p = nir_ishl_imm(&b_, p, 6);
+                    if (!count) p = nir_ior(&b_, p, nir_channel(&b_, nir_load_local_invocation_id(&b_), 1));
+                }
+                v[i] = (id || count) ? nir_ushr_imm(&b_, p, __builtin_ctz(size[i]))
+                                     : nir_iand_imm(&b_, p, size[i] - 1);
             }
         } else {
+            const unsigned axis = (opts_.pair_mode & ~NM_AIR_PACK_FOUR) - 1;
+            const unsigned shift = (opts_.pair_mode & NM_AIR_PACK_FOUR) ? 2 : 1;
             nir_def *local = nir_load_local_invocation_id(&b_);
-            for (unsigned i = 0; i < 3; ++i) v[i] = nir_channel(&b_, local, i);
-            v[axis] = nir_iand_imm(&b_, v[axis], size[axis] - 1);
-            if (op == nir_intrinsic_load_local_invocation_index) {
-                nir_def *row = nir_iadd(&b_, v[1], nir_imul_imm(&b_, v[2], size[1]));
-                return nir_iadd(&b_, v[0], nir_imul_imm(&b_, row, size[0]));
+            nir_def *source = id ? nir_load_workgroup_id(&b_) : count ? nir_load_num_workgroups(&b_) : local;
+            for (unsigned i = 0; i < 3; ++i) v[i] = nir_channel(&b_, source, i);
+            if (id || count) {
+                v[axis] = nir_ishl_imm(&b_, v[axis], shift);
+                if (id) {
+                    nir_def *p = nir_channel(&b_, local, axis);
+                    v[axis] = nir_ior(&b_, v[axis], nir_ushr_imm(&b_, p, __builtin_ctz(size[axis])));
+                } else {
+                    // A final pack can contain fewer logical groups.
+                    nir_def *n = nir_channel(&b_, nir_load_base_workgroup_id(&b_, 32), axis);
+                    v[axis] = nir_bcsel(&b_, nir_ine_imm(&b_, n, 0),
+                        nir_ushr_imm(&b_, n, __builtin_ctz(size[axis])), v[axis]);
+                }
+            } else {
+                v[axis] = nir_iand_imm(&b_, v[axis], size[axis] - 1);
             }
+        }
+        if (op == nir_intrinsic_load_local_invocation_index) {
+            nir_def *row = nir_iadd(&b_, v[1], nir_imul_imm(&b_, v[2], size[1]));
+            return nir_iadd(&b_, v[0], nir_imul_imm(&b_, row, size[0]));
         }
         return nir_vec(&b_, v, 3);
     }
@@ -3418,7 +3427,7 @@ private:
                     case nir_intrinsic_load_workgroup_size:
                     case nir_intrinsic_load_num_workgroups:
                         observes_group = true;
-                        if (opts_.pair_axis) {
+                        if (opts_.pair_mode) {
                             b_.cursor = nir_before_instr(instr);
                             nir_def_replace(&intr->def, paired_group_value(intr->intrinsic));
                             changed = true;
@@ -3465,17 +3474,20 @@ private:
             }
             nir_progress(changed, impl, nir_metadata_control_flow);
         }
-        if (opts_.pair_axis) {
+        if (opts_.pair_mode) {
             if (!safe || !observes_group)
                 return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "incompatible workgroup operation for pairing");
             // Linear local IDs must be i and 32+i, including the final
             // half-wave. Doubling any faster axis would interleave groups.
             if (quads) {
-                for (unsigned i = opts_.pair_axis; i < 3; ++i)
+                if (opts_.pair_mode > NM_AIR_PAIR_Z ||
+                    opts_.local_size_override[0] * opts_.local_size_override[1] * opts_.local_size_override[2] != 64)
+                    return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "quad pairing requires two 32-lane halves");
+                for (unsigned i = opts_.pair_mode; i < 3; ++i)
                     if (opts_.local_size_override[i] != 1)
                         return fail(NM_AIR_ERR_NIR_LOWERING_FAILED, "pair would interleave quad lanes");
             }
-            meta_.pairing = opts_.pair_axis;
+            meta_.pairing = opts_.pair_mode;
         } else if (safe && b_.shader->info.workgroup_size_variable) {
             meta_.group_independent = !observes_group;
             if (observes_group) meta_.pairing = quads ? NM_AIR_PAIR_QUADS : NM_AIR_PAIR_ELIGIBLE;

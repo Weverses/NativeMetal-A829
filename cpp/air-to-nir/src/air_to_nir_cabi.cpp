@@ -2151,13 +2151,28 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
 
     nm::air::LoweringOptions lopts;
     lopts.profile = profile;
-    lopts.pair_axis = (req->flags & NM_AIR_FLAG_PAIR_MASK) / NM_AIR_FLAG_PAIR_X;
-    if (lopts.pair_axis) {
+    lopts.pair_mode = (req->flags & NM_AIR_FLAG_PAIR_MASK) / NM_AIR_FLAG_PAIR_X;
+    for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
+    if (lopts.pair_mode) {
         const auto *ls = req->local_size_override;
         if (compiler->chip_id != NM_AIR_CHIP_ADRENO_829 || !ls[0] || !ls[1] || !ls[2] ||
-            ls[0] > 64 || ls[1] > 64 || ls[2] > 64 || ls[0]*ls[1]*ls[2] != 64 ||
-            (ls[lopts.pair_axis - 1] & 1u))
+            ls[0] > 128 || ls[1] > 128 || ls[2] > 64)
             return NM_AIR_ERR_INVALID_ARGUMENT;
+        const uint32_t count = ls[0] * ls[1] * ls[2];
+        std::copy_n(ls, 3, lopts.logical_size);
+        if (lopts.pair_mode == NM_AIR_PAIR_UNIFORM_Z) {
+            if (ls[0] != 1 || (count != 32 && count != 64) || ls[2] == 1)
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            lopts.local_size_override[1] = 64;
+            lopts.local_size_override[2] = 1;
+        } else {
+            const uint32_t axis = lopts.pair_mode & ~NM_AIR_PACK_FOUR;
+            const bool four = (lopts.pair_mode & NM_AIR_PACK_FOUR) != 0;
+            if (axis < 1 || axis > 3 || (count != 128 && (four || count != 64)) ||
+                ls[axis - 1] % (four ? 4u : 2u))
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            lopts.logical_size[axis - 1] >>= four ? 2 : 1;
+        }
     }
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
@@ -2176,7 +2191,6 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
                ? 4u
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
-    for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
@@ -2710,7 +2724,7 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
         return true;
     };
 
-    if (lopts.pair_axis && (entry->stage != nm::air::AirStage::Compute ||
+    if (lopts.pair_mode && (entry->stage != nm::air::AirStage::Compute ||
         !lopts.standalone_stitch_symbol.empty() || entry->reqd_workgroup_size[0] ||
         entry->reqd_workgroup_size[1] || entry->reqd_workgroup_size[2]))
         return NM_AIR_ERR_INVALID_ARGUMENT;
@@ -2790,7 +2804,7 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
         return res.status;
     }
 
-    if (lopts.pair_axis && res.reflection.cs_pairing != lopts.pair_axis) {
+    if (lopts.pair_mode && res.reflection.cs_pairing != lopts.pair_mode) {
         out_shader->error_detail_utf8 = dup_string("shader cannot execute two logical groups per wave");
         return NM_AIR_ERR_NIR_LOWERING_FAILED;
     }

@@ -68,19 +68,24 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_BINNING_PASS     = 1u << 11, /* Compile position-only VSC binning VS variant (ir3 v->binning); upstream's bit 10 is SAFE_CONSTLEN here */
     NM_AIR_FLAG_ALIAS_VARIANT    = 1u << 12, /* Caller checks reflection.cs_alias before every dispatch. */
     NM_AIR_FLAG_ALIAS_SAFE       = 1u << 13, /* Conservative counterpart; no binding assumptions. */
-    /* Two logical 32-thread groups in a fixed 64-thread local_size_override.
-     * Full logical groups, direct only. For an odd count on this axis,
-     * supply the exact grid (base_group) and a half-size last group. */
+    /* Fixed physical size: pair two logical groups of 32 or 64, or pack
+     * four of 32. Direct full logical groups only; provide the exact grid
+     * (base_group) for short final packs. UNIFORM_Z instead takes the
+     * logical local_size_override and emits physical 1x64x1, full waves. */
     NM_AIR_FLAG_PAIR_X           = 1u << 14,
     NM_AIR_FLAG_PAIR_Y           = 2u << 14,
     NM_AIR_FLAG_PAIR_Z           = 3u << 14,
-    NM_AIR_FLAG_PAIR_MASK        = 3u << 14,
+    NM_AIR_FLAG_UNIFORM_Z        = 6u << 14,
+    NM_AIR_FLAG_PACK_FOUR        = 8u << 14, /* OR with PAIR_X/Y/Z */
+    NM_AIR_FLAG_PAIR_MASK        = 15u << 14,
 };
 
 enum NmAirCsPairing {
     NM_AIR_PAIR_NONE = 0, NM_AIR_PAIR_X = 1, NM_AIR_PAIR_Y = 2, NM_AIR_PAIR_Z = 3,
     NM_AIR_PAIR_ELIGIBLE = 4, /* unspecialized shader, no cross-invocation operations */
     NM_AIR_PAIR_QUADS = 5,    /* constant-distance quad shuffles: preserve lane order */
+    NM_AIR_PAIR_UNIFORM_Z = 6,
+    NM_AIR_PACK_FOUR = 8,     /* OR with axis 1..3 */
 };
 
 /* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */

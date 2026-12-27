@@ -255,6 +255,45 @@ int main(int argc, char **argv) {
                         }
                         nm_air_shader_free(&spec);
                     }
+                    if (!std::strcmp(d.name, "regroup_ids") || quads || !std::strcmp(d.name, "regroup_vote")) {
+                        // Identical physical shape, different logical size. Flat
+                        // variants instead use the requested logical size as key.
+                        NmAirCacheKey last{};
+                        for (unsigned mode : {3u, 11u, 6u}) {
+                            auto trial = req;
+                            trial.flags |= mode * NM_AIR_FLAG_PAIR_X;
+                            trial.local_size_override[0] = 1;
+                            trial.local_size_override[1] = 8;
+                            trial.local_size_override[2] = mode == NM_AIR_PAIR_UNIFORM_Z ? 4 : 16;
+                            NmAirCompiledShader spec{};
+                            auto status = nm_air_compile(comp[0], &trial, &spec);
+                            if ((status == NM_AIR_OK) != ids) fail("wide or uniform-Z eligibility");
+                            if (status == NM_AIR_OK) {
+                                const auto &r = spec.reflection;
+                                const bool flat = mode == NM_AIR_PAIR_UNIFORM_Z;
+                                if (r.cs_pairing != mode || r.local_size[0] != 1 ||
+                                    r.local_size[1] != (flat ? 64 : 8) || r.local_size[2] != (flat ? 1 : 16))
+                                    fail("wide or uniform-Z geometry");
+                                const std::string dir = std::string(argv[ai]) + ".cache";
+                                NmAirCacheKey key{};
+                                NmAirCompiledShader warm{};
+                                if (nm_air_cache_compute_key(chips[0], &trial, &key) != NM_AIR_OK ||
+                                    !std::memcmp(&last, &key, sizeof(key)) ||
+                                    nm_air_cache_store(dir.c_str(), &key, &spec) < 0 ||
+                                    nm_air_cache_load(dir.c_str(), chips[0], &key, &warm) != NM_AIR_CACHE_HIT ||
+                                    warm.reflection.cs_pairing != mode) fail("packed cache identity");
+                                last = key;
+                                nm_air_shader_free(&warm);
+                                trial.flags = (trial.flags & ~NM_AIR_FLAG_ALIAS_VARIANT) | NM_AIR_FLAG_ALIAS_SAFE;
+                                NmAirCompiledShader safe{};
+                                if (nm_air_compile(comp[0], &trial, &safe) != NM_AIR_OK ||
+                                    safe.reflection.cs_pairing != mode || safe.reflection.cs_alias.reads)
+                                    fail("wide safe alias variant");
+                                nm_air_shader_free(&safe);
+                            }
+                            nm_air_shader_free(&spec);
+                        }
+                    }
                     if (!std::strcmp(d.name, "regroup_quad_vec")) {
                         // The standalone entry path does not run the pairing scan.
                         NmAirLinkedFunction fn{};

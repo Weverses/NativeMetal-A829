@@ -2290,6 +2290,9 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     // specializations; the compiler test checks actual IR and disk keys.
     const char *pair = getenv("NM_CS_PAIR32");
     const bool pairOn = !pair || *pair != '0';
+    const bool pairs64 = !getenv("NM_CS_PAIR64") || *getenv("NM_CS_PAIR64") != '0';
+    const bool four = !getenv("NM_CS_PACK4") || *getenv("NM_CS_PACK4") != '0';
+    const bool flat = getenv("NM_CS_UNIFORM_Z") && *getenv("NM_CS_UNIFORM_Z") == '1';
     auto prepare = [&](uint32_t mode, uint32_t regs, MTLSize shape, uint32_t axis) {
         auto ids = make_synthetic_ir3_function(dev, @"logical_ids", MTLFunctionTypeKernel);
         set_ivar_bytes(ids, "_csPairing", &mode, sizeof(mode));
@@ -2300,25 +2303,34 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
         set_ivar_bytes(pso, "_fullRegs", &regs, sizeof(regs));
         auto f = make_synthetic_ir3_function(dev, @"paired", MTLFunctionTypeKernel);
         auto v = [dev newComputePipelineStateWithFunction:f error:nullptr];
-        set_ivar_bytes(v, "_pairAxis", &axis, sizeof(axis));
+        set_ivar_bytes(v, "_pairMode", &axis, sizeof(axis));
         const uint64_t key = shape.width | (shape.height<<16) | (shape.depth<<32) | (uint64_t(axis)<<48);
         [(NSObject *)pso setValue:[@{@(key):v} mutableCopy] forKey:@"tpgSpecCache"];
     };
-    const MTLSize t{1,8,4}, z{1,8,8}, y{1,16,4};
-    prepare(NM_AIR_PAIR_ELIGIBLE, 32, z, 3);
-    check({1,1280,12}, t, pairOn ? z : t, true);   // two plus one
-    check({1,1280,12}, t, pairOn ? z : t, false);
-    check({1,1280,16}, t, pairOn ? z : t, true);
-    check({1,8,8}, t, pairOn ? z : t, true);       // even a tiny Z pair
+    const MTLSize t{1,8,4}, z{1,8,8}, y{1,16,4}, wide{1,8,16}, flatY{1,64,1};
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? t : z, flat ? 6 : 3);
+    check({1,1280,12}, t, pairOn ? (flat ? flatY : z) : t, true);
+    check({1,1280,12}, t, pairOn ? (flat ? flatY : z) : t, false);
     check({1,1279,12}, t, t, false);               // ragged logical grid
     check({0,0,0}, t, t, false, true);
     check({4,48,5}, {4,8,1}, {4,8,1}, true);     // no variant; no change to grid or last size
-    prepare(NM_AIR_PAIR_ELIGIBLE, 25, y, 2);
-    check({1,1024,4}, t, pairOn ? y : t, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, z, 3);
+    check({1,8,8}, t, pairOn ? z : t, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? t : four ? wide : z, flat ? 6 : four ? 11 : 3);
+    for (NSUInteger n : {16u, 20u, 24u, 28u, 128u})
+        check({1,384,n}, t, pairOn ? (flat ? flatY : four ? wide : z) : t, n != 24);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? z : wide, flat ? 6 : 3);
+    check({1,384,40}, z, pairs64 ? (flat ? flatY : wide) : z, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 12, {128,1,1}, 1);
+    check({8256,1,1}, {64,1,1}, pairs64 ? MTLSizeMake(128,1,1) : MTLSizeMake(64,1,1), false);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 12, {8,16,1}, 2);
+    check({64,136,1}, {8,8,1}, pairs64 ? MTLSizeMake(8,16,1) : MTLSizeMake(8,8,1), true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 25, flat ? t : y, flat ? 6 : 2);
+    check({1,1024,4}, t, pairOn ? (flat ? flatY : y) : t, true);
     check({1,1032,4}, t, t, true);
-    check({1,256,4}, t, t, true);
-    prepare(NM_AIR_PAIR_ELIGIBLE, 32, y, 2);
-    check({1,768,4}, t, pairOn ? y : t, false);
+    check({1,256,4}, t, pairOn && flat ? flatY : t, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? t : y, flat ? 6 : 2);
+    check({1,768,4}, t, pairOn ? (flat ? flatY : y) : t, false);
     check({1,864,4}, t, t, true);
     prepare(NM_AIR_PAIR_QUADS, 21, y, 2);
     check({1,768,4}, t, t, false);                // would interleave the halves

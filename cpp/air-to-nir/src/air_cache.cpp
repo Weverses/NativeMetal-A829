@@ -462,7 +462,9 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
 
     ok = ok && rd.get_u32(r.cs_local_id_regid) && rd.get_u32(r.cs_wgid_constid) &&
          rd.get_u32(r.cs_wgsize_constid) && rd.get_u32(r.cs_num_workgroups_constid) &&
-         rd.get_u32(r.cs_pairing) && r.cs_pairing <= NM_AIR_PAIR_QUADS &&
+         rd.get_u32(r.cs_pairing) &&
+         (r.cs_pairing <= NM_AIR_PAIR_UNIFORM_Z ||
+          (r.cs_pairing > NM_AIR_PACK_FOUR && r.cs_pairing <= (NM_AIR_PACK_FOUR | NM_AIR_PAIR_Z))) &&
          rd.get_u32(r.cs_alias.mode) && rd.get_u32(r.cs_alias.reads) && rd.get_u32(r.cs_alias.writes);
     if ((r.cs_alias.mode != 0 && r.cs_alias.mode != NM_AIR_FLAG_ALIAS_SAFE && r.cs_alias.mode != NM_AIR_FLAG_ALIAS_VARIANT) ||
         (r.cs_alias.mode != NM_AIR_FLAG_ALIAS_VARIANT && r.cs_alias.reads) ||
