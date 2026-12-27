@@ -11023,6 +11023,22 @@ struct NMV2ThreadPtrScope {
     ~NMV2ThreadPtrScope() { *slot = prev; }
 };
 
+static bool nm_v2_fast_wait() {
+    static const bool enabled = [] {
+        const char *e = getenv("NM_V2_FAST_WAIT");
+        return !e || e[0] != '0';
+    }();
+    return enabled;
+}
+
+static bool nm_v2_inline_commit_enabled() {
+    static const bool enabled = [] {
+        const char *e = getenv("NM_V2_DISABLE_INLINE_COMMIT");
+        return !e || e[0] != '1';
+    }();
+    return enabled;
+}
+
 @class NMV2CommandBuffer;
 
 @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
@@ -11092,6 +11108,8 @@ struct NMV2ThreadPtrScope {
 - (BOOL)_isOnSubmitQueue;
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
 - (void)_drainSubmitWorker;
+- (void)_runClaimedPrefixThrough:(NMV2CommandBuffer *)cb onSubmitQueue:(BOOL)onSubmitQ;
+- (void)_trySubmitWaitingHead:(NMV2CommandBuffer *)cb;
 - (void)_waitForPendingSubmits;
 - (void)_acquireCommandBufferSlot;
 - (void)_releaseCommandBufferSlot;
@@ -11264,7 +11282,11 @@ struct NMV2RenderSlotTable {
     BOOL _submitDone;
     std::atomic<bool> _submitDoneAtomic;
     std::atomic<bool> _queueSlotHeld; // Wave E-1 Item 3: at-most-once slot release on completion or dealloc
+    // All three are protected by _waitCond. Don't wake a completion waiter
+    // for registration, submission, scheduling, or (non-present) retirement.
     uint32_t _waitCondWaiters;
+    uint32_t _publishWaiters;
+    uint32_t _handlerWaiters;
     BOOL _gpuFenceRetired;            // #510 F1: GPU fence + direct lease retired on _completionQueue
     BOOL _completionStatePublished;
     BOOL _scheduledHandlersDone;
@@ -21120,56 +21142,74 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     }
     [_queueCond unlock];
 
-    if (runInline) {
-        NMV2DeviceState *st = nm_v2_state(_device);
-        NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
-        for (;;) {
-            NMV2CommandBuffer *item = nil;
-            [_queueCond lock];
-            if (_readyToSubmit.count > 0) {
-                item = _readyToSubmit[0];
-                [_readyToSubmit removeObjectAtIndex:0];
-                _currentExecutingCB = item;
-            }
-            [_queueCond unlock];
-            if (!item) break;
-            // nm03 P0-5a: Close late-shadow-root inline commit window: if a non-64B IOSurface
-            // shadow root overlapping `item`'s direct accesses appeared after commit, return `item`
-            // to `_readyToSubmit` head (still under `_submitExecuting` FIFO ownership) and hand off
-            // to `_submitQueue` so a caller thread can never block on `_shadowCond`.
-            // Fast path is 1 atomic load (`_liveShadowRootCount == 0`).
-            if (!onSubmitQ && [item _hasAnyDirectShadowOverlapForDeviceState:st]) {
-                [_queueCond lock];
-                _currentExecutingCB = nil;
-                [_readyToSubmit insertObject:item atIndex:0];
-                [_queueCond unlock];
-                break;
-            }
-            if (st) st->_diagInlineSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
-            [item _executeCommitOnSubmitQueue];
+    if (runInline) [self _runClaimedPrefixThrough:cb onSubmitQueue:onSubmitQ];
+}
+// Caller has already claimed _submitExecuting under _queueCond. Leave the
+// prefix visible to staging checks until each individual CB starts executing.
+- (void)_runClaimedPrefixThrough:(NMV2CommandBuffer *)cb onSubmitQueue:(BOOL)onSubmitQ {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
+    for (;;) {
+        NMV2CommandBuffer *item = nil;
+        [_queueCond lock];
+        if (_readyToSubmit.count > 0) {
+            item = _readyToSubmit[0];
+            [_readyToSubmit removeObjectAtIndex:0];
+            _currentExecutingCB = item;
+        }
+        [_queueCond unlock];
+        if (!item) break;
+        // nm03 P0-5a: Close late-shadow-root inline commit window: if a non-64B IOSurface
+        // shadow root overlapping `item`'s direct accesses appeared after commit, return `item`
+        // to `_readyToSubmit` head (still under `_submitExecuting` FIFO ownership) and hand off
+        // to `_submitQueue` so a caller thread can never block on `_shadowCond`.
+        // Fast path is 1 atomic load (`_liveShadowRootCount == 0`).
+        if (!onSubmitQ && [item _hasAnyDirectShadowOverlapForDeviceState:st]) {
             [_queueCond lock];
             _currentExecutingCB = nil;
-            [_inFlightCommitted removeObject:item];
-            if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
-            if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
-                _pendingEventWaitSubmitCount -= 1u;
-            }
-            if (item->_submitSeq > _finishedSubmitSeq) {
-                _finishedSubmitSeq = item->_submitSeq;
-            }
-            if (_queueCondWaiters > 0u) [_queueCond broadcast];
+            [_readyToSubmit insertObject:item atIndex:0];
             [_queueCond unlock];
-            if (item == cb) break;
+            break;
         }
-        // Release `_submitExecuting`, and schedule `_submitQueue` if new CBs arrived behind us.
+        if (st) st->_diagInlineSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
+        [item _executeCommitOnSubmitQueue];
         [_queueCond lock];
-        _submitExecuting = NO;
-        if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
-            [self _scheduleSubmitDrainLocked];
+        _currentExecutingCB = nil;
+        [_inFlightCommitted removeObject:item];
+        if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+        if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
+            _pendingEventWaitSubmitCount -= 1u;
+        }
+        if (item->_submitSeq > _finishedSubmitSeq) {
+            _finishedSubmitSeq = item->_submitSeq;
         }
         if (_queueCondWaiters > 0u) [_queueCond broadcast];
         [_queueCond unlock];
+        if (item == cb) break;
     }
+    // Release `_submitExecuting`, and schedule `_submitQueue` if new CBs arrived behind us.
+    [_queueCond lock];
+    _submitExecuting = NO;
+    if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
+        [self _scheduleSubmitDrainLocked];
+    }
+    if (_queueCondWaiters > 0u) [_queueCond broadcast];
+    [_queueCond unlock];
+}
+// A synchronous compute caller can beat the queued drain to its own CB.
+// Never wait for the token, submit a predecessor, or take over an event,
+// segment, shadow, or presentation. Use the same late-shadow check as commit.
+- (void)_trySubmitWaitingHead:(NMV2CommandBuffer *)cb {
+    if (tNMV2ActiveSubmitQueue || _rtSubmitExecutor || _isOpenGLQueue || _openGLModeEnabled ||
+        !nm_v2_inline_commit_enabled()) return;
+    [_queueCond lock];
+    const BOOL claim = !_submitExecuting && _readyToSubmit.firstObject == cb &&
+        cb->_diagDispatchCount && !cb->_diagDrawCount && !cb->_waitFlagAtCommit &&
+        !cb->_hasSegmentsAtCommit && !cb->_hasShadowAtCommit && !cb->_hasDirectCaptureWrite &&
+        !cb->_presentedDrawables.count;
+    if (claim) _submitExecuting = YES;
+    [_queueCond unlock];
+    if (claim) [self _runClaimedPrefixThrough:cb onSubmitQueue:NO];
 }
 - (void)_drainSubmitWorker {
     NMV2DeviceState *st = nm_v2_state(_device);
@@ -21358,7 +21398,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
 extern "C" bool nm_v2_host_test_has_waiter(id<MTLCommandBuffer> cb) {
     NMV2CommandBuffer *b = (NMV2CommandBuffer *)cb;
     [b->_waitCond lock];
-    const bool waiting = b->_waitCondWaiters != 0;
+    const bool waiting = b->_waitCondWaiters || b->_publishWaiters || b->_handlerWaiters;
     [b->_waitCond unlock];
     return waiting;
 }
@@ -21598,7 +21638,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
 - (void)_markCompletionStatePublished {
     [_waitCond lock];
     _completionStatePublished = YES;
-    if (_waitCondWaiters > 0u) [_waitCond broadcast];
+    if (_waitCondWaiters || _publishWaiters) [_waitCond broadcast];
     [_waitCond unlock];
     // Wave E-1 Item 3: release queue backpressure slot strictly AFTER unlocking `_waitCond`
     // and strictly BEFORE `_startCompletedDeliveryOnQueue:` runs user `addCompletedHandler:` blocks,
@@ -21618,7 +21658,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
     [_waitCond lock];
     _completionStatePublished = YES;
     _completedHandlersDone = YES;
-    if (_waitCondWaiters > 0u) [_waitCond broadcast];
+    if (_waitCondWaiters || _publishWaiters || _handlerWaiters) [_waitCond broadcast];
     [_waitCond unlock];
     [self _releaseQueueSlotIfNeeded];
 }
@@ -24072,14 +24112,6 @@ static BOOL nm_v2_cb_desc_table(
 - (void)commit {
     [self _waitForActiveEncodersBeforeCommit];
     if (_queue) {
-        static dispatch_once_t inlineCommitOnce;
-        static BOOL inlineCommitEnabled = YES;
-        dispatch_once(&inlineCommitOnce, ^{
-            const char *env = getenv("NM_V2_DISABLE_INLINE_COMMIT");
-            if (env && env[0] == '1') {
-                inlineCommitEnabled = NO;
-            }
-        });
         // R13 P0-4 + R3: Keep OpenGL client CBs inline by default (`flushPreprocessingCommandEncoders`
         // calls `[preCB commit]` microseconds before `flushContext` calls `[mainCB commitAndWaitUntilSubmitted]`;
         // offloading `preCB` to `_submitQueue` races `_submitExecuting`, blocking `Render thread` in
@@ -24108,7 +24140,7 @@ static BOOL nm_v2_cb_desc_table(
             _hasGpuCommands && !nm_v2_is_window_server_proc() && !hasCapWrite &&
             ((isGlQueue && sGlAsyncCommit) ||
              (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
-        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+        const BOOL preferInline = nm_v2_inline_commit_enabled() && !shouldOffloadAsync;
         [_queue _commitBuffer:self preferInline:preferInline];
         if (__builtin_expect(hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit, 0)) {
             [self waitUntilScheduled];   // S18 F160: scheduled implies retired for capture CBs
@@ -24289,6 +24321,10 @@ static BOOL nm_v2_cb_desc_table(
     [self _ensureSubmittedIfOnSubmitQueue];
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
+    const bool fast = nm_v2_fast_wait() && !onPresentQ;
+    if (fast && !_submitDoneAtomic.load(std::memory_order_acquire)) {
+        [_queue _trySubmitWaitingHead:self];
+    }
     [_waitCond lock];
     for (;;) {
         const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
@@ -24300,9 +24336,14 @@ static BOOL nm_v2_cb_desc_table(
             break;
         }
         if (!reentrant && !onPresentQ) blocked = YES;
-        _waitCondWaiters += 1u;
+        // Before submission a caller may already occupy its future custom
+        // callback queue. Recheck at publication, before handlers run, or
+        // waiting for those same handlers could deadlock that queue.
+        uint32_t *waiters = &_waitCondWaiters;
+        if (fast) waiters = (reentrant || !_resolvedCallbackQueuePtr) ? &_publishWaiters : &_handlerWaiters;
+        ++*waiters;
         [_waitCond wait];
-        _waitCondWaiters -= 1u;
+        --*waiters;
     }
     [_waitCond unlock];
     if (blocked) [self _noteComputeResume];
