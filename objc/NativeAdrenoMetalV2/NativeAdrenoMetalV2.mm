@@ -10406,6 +10406,8 @@ struct NMV2ArgBufTable {
     uint64_t _profileId;
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
     NmAirCsAlias _alias;
+    dispatch_once_t _ordinaryOnce;
+    NMV2ComputePipelineState *_ordinaryPipeline;
     dispatch_once_t _aliasSafeOnce;
     NMV2ComputePipelineState *_aliasSafePipeline;
     NSError *_aliasSafeError;
@@ -11694,6 +11696,8 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 }
 
 // Method template class copied onto our dynamic `_MTLDevice` subclass `"NMV2MetalDevice"`.
+enum class NMV2ComputeLayout { Automatic, OriginalSlots, Conservative };
+
 @interface NMV2DeviceMethods : NSObject
 - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
@@ -11701,7 +11705,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
                                                            pairMode:(uint32_t)pairMode
-                                                          aliasSafe:(BOOL)aliasSafe
+                                                          layout:(NMV2ComputeLayout)layout
                                                               error:(NSError **)error;
 @end
 
@@ -17480,7 +17484,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           const uint32_t *localSizeOverride = nullptr,
                                           NSArray *preloadedLibraries = nil,
                                           uint32_t extraAirFlags = 0u,
-                                          BOOL aliasSafe = NO) {
+                                          NMV2ComputeLayout layout = NMV2ComputeLayout::Automatic) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -17515,7 +17519,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
-            extraAirFlags == 0u &&
+            extraAirFlags == 0u && layout == NMV2ComputeLayout::Automatic &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
             return YES;
         }
@@ -17570,8 +17574,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             return !e || e[0] != '0';
         }();
         if (aliasVariants && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID &&
-            fn->_functionType == MTLFunctionTypeKernel)
-            req.flags |= aliasSafe ? NM_AIR_FLAG_ALIAS_SAFE : NM_AIR_FLAG_ALIAS_VARIANT;
+            fn->_functionType == MTLFunctionTypeKernel) {
+            req.flags |= layout == NMV2ComputeLayout::Conservative ? NM_AIR_FLAG_ALIAS_SAFE : NM_AIR_FLAG_ALIAS_VARIANT;
+            if (layout == NMV2ComputeLayout::OriginalSlots) req.flags |= NM_AIR_FLAG_NO_VIEWS;
+        }
         const BOOL singleSampleMode = nm_v2_single_sample_enabled(st ? st->_devInfo.chip_id : 0u);
         if (singleSampleMode) {
             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
@@ -20098,7 +20104,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                                  label:_label
                                                      localSizeOverride:ls
                                                               pairMode:pairMode
-                                                             aliasSafe:NO
+                                                             layout:NMV2ComputeLayout::Automatic
                                                                  error:&specErr];
     NMV2ComputePipelineState *result =
         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
@@ -28976,29 +28982,44 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
     // descriptors. A shared PSO owns its fallback; bindings belong to the encoder.
     if (nm_v2_needs_alias_safe(self, activePipe)) {
         NMV2ComputePipelineState *fast = activePipe;
-        dispatch_once(&fast->_aliasSafeOnce, ^{
-            const MTLSize key = fast->_pairMode == NM_AIR_PAIR_UNIFORM_Z ? logical : threadsPerThreadgroup;
+        const MTLSize key = fast->_pairMode == NM_AIR_PAIR_UNIFORM_Z ? logical : threadsPerThreadgroup;
+        auto compileLayout = ^NMV2ComputePipelineState *(NMV2ComputeLayout layout, NSError **error) {
             const uint32_t ls[3] = {(uint32_t)key.width, (uint32_t)key.height, (uint32_t)key.depth};
-            NSError *error = nil;
-            fast->_aliasSafePipeline = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)fast->_device
+            return (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)fast->_device
                 _newComputePipelineStateWithFunction:fast->_function
                                      linkedFunctions:fast->_linkedFunctionsDescriptor
                                   preloadedLibraries:fast->_preloadedLibraries
                                                label:fast->_label
                                    localSizeOverride:fast->_isTpgSpecialized ? ls : nullptr
                                             pairMode:fast->_pairMode
-                                           aliasSafe:YES
-                                               error:&error];
-            fast->_aliasSafeError = error;
-        });
-        activePipe = fast->_aliasSafePipeline;
-        if (!activePipe || activePipe->_alias.reads || activePipe->_alias.view_slots ||
-            activePipe->_pairMode != fast->_pairMode) {
-            NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = fast->_aliasSafeError ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                    @"Cannot compile the conservative compute buffer layout");
+                                              layout:layout
+                                               error:error];
+        };
+        // A descriptor limit says nothing about aliasing. Keep runtime-guarded
+        // cached reads, but recheck the actual masks of the new specialization.
+        if (fast->_alias.view_slots && fast->_alias.reads && !nm_v2_cs_views_fit(self, fast->_alias)) {
+            dispatch_once(&fast->_ordinaryOnce, ^{
+                fast->_ordinaryPipeline = compileLayout(NMV2ComputeLayout::OriginalSlots, nullptr);
+            });
+            auto *ordinary = fast->_ordinaryPipeline;
+            if (ordinary && ordinary->_pairMode == fast->_pairMode && !ordinary->_alias.view_slots &&
+                !nm_v2_needs_alias_safe(self, ordinary)) activePipe = ordinary;
+        }
+        if (activePipe == fast) {
+            dispatch_once(&fast->_aliasSafeOnce, ^{
+                NSError *error = nil;
+                fast->_aliasSafePipeline = compileLayout(NMV2ComputeLayout::Conservative, &error);
+                fast->_aliasSafeError = error;
+            });
+            activePipe = fast->_aliasSafePipeline;
+            if (!activePipe || activePipe->_alias.reads || activePipe->_alias.view_slots ||
+                activePipe->_pairMode != fast->_pairMode) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = fast->_aliasSafeError ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                        @"Cannot compile the conservative compute buffer layout");
+                }
+                return;
             }
-            return;
         }
     }
 #endif
@@ -39587,7 +39608,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                 label:label
                                     localSizeOverride:nullptr
                                              pairMode:0
-                                            aliasSafe:NO
+                                            layout:NMV2ComputeLayout::Automatic
                                                 error:error];
 }
 
@@ -39597,7 +39618,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
                                                            pairMode:(uint32_t)pairMode
-                                                          aliasSafe:(BOOL)aliasSafe
+                                                          layout:(NMV2ComputeLayout)layout
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
@@ -39628,12 +39649,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
     }
     const BOOL needsCloneCompile =
-        hasAirSource && (aliasSafe || hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
+        hasAirSource && (layout != NMV2ComputeLayout::Automatic || hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
     if (needsCloneCompile) {
         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
         if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
                                            hasLocalOverride ? localSizeOverride : nullptr,
-                                           preloadedLibraries, pairMode * NM_AIR_FLAG_PAIR_X, aliasSafe)) {
+                                           preloadedLibraries, pairMode * NM_AIR_FLAG_PAIR_X, layout)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");

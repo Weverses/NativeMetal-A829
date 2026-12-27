@@ -51,6 +51,7 @@ struct LoweringOptions {
     bool tier2_argbuf = false;
     bool binning_pass = false;
     uint32_t alias_mode = 0;
+    bool no_views = false;
     uint32_t pair_mode = NM_AIR_PAIR_NONE;
     uint32_t logical_size[3] = {};
     bool capture_nir = false;

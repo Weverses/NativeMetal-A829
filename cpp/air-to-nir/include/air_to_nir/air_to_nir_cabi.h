@@ -78,6 +78,7 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_UNIFORM_Z        = 6u << 14,
     NM_AIR_FLAG_PACK_FOUR        = 8u << 14, /* OR with PAIR_X/Y/Z */
     NM_AIR_FLAG_PAIR_MASK        = 15u << 14,
+    NM_AIR_FLAG_NO_VIEWS         = 1u << 18, /* Keep alias-checked reads on their original descriptors. */
 };
 
 enum NmAirCsPairing {

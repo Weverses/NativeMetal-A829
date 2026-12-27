@@ -11862,7 +11862,7 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
     }
     // All descendants of this candidate use one descriptor layout. The
     // pre-unroll retry below must plan independently, before it is cloned.
-    const bool enable_views = allow_views && opts.bindless && opts.alias_mode == NM_AIR_FLAG_ALIAS_VARIANT &&
+    const bool enable_views = allow_views && !opts.no_views && opts.bindless && opts.alias_mode == NM_AIR_FLAG_ALIAS_VARIANT &&
         (chip_id == NM_AIR_CHIP_ADRENO_829 || chip_id == NM_AIR_CHIP_ADRENO_840);
     auto plan_loads = [&](nir_shader *s) {
         return plan_cs_loads(s, res.meta, alias, enable_views, compiler->info->props.has_scalar_alu);

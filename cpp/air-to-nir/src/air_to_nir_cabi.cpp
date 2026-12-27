@@ -114,7 +114,7 @@ uint32_t last_bit_u32(uint32_t mask) {
 constexpr uint32_t kHarvestSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE | NM_AIR_FLAG_PAIR_MASK;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE | NM_AIR_FLAG_PAIR_MASK | NM_AIR_FLAG_NO_VIEWS;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
@@ -2184,6 +2184,7 @@ NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileR
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+    lopts.no_views = (req->flags & NM_AIR_FLAG_NO_VIEWS) != 0;
     lopts.alias_mode = req->flags & (NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE);
     if (lopts.alias_mode == (NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE))
         return NM_AIR_ERR_INVALID_ARGUMENT;

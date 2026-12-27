@@ -402,6 +402,20 @@ int main(int argc, char **argv) {
                     if (enabled && (!a.disasm_utf8 || !std::strstr(a.disasm_utf8, "ldc.u.offset0.4") ||
                                     !std::strstr(a.disasm_utf8, "isam.v.")))
                         fail("missing uniform or divergent load route");
+                    auto ordinary = req;
+                    ordinary.flags |= NM_AIR_FLAG_NO_VIEWS;
+                    NmAirCompiledShader cached{};
+                    NmAirCacheKey viewedKey{}, ordinaryKey{};
+                    if (nm_air_compile(comp[0], &ordinary, &cached) != NM_AIR_OK ||
+                        cached.reflection.cs_alias.mode != NM_AIR_FLAG_ALIAS_VARIANT ||
+                        cached.reflection.cs_alias.view_slots ||
+                        cached.reflection.cs_alias.reads != g.reads ||
+                        !cached.disasm_utf8 || !std::strstr(cached.disasm_utf8, "isam.v") ||
+                        nm_air_cache_compute_key(chips[0], &req, &viewedKey) != NM_AIR_OK ||
+                        nm_air_cache_compute_key(chips[0], &ordinary, &ordinaryKey) != NM_AIR_OK ||
+                        !std::memcmp(ordinaryKey.bytes, viewedKey.bytes, sizeof(ordinaryKey.bytes)))
+                        fail("ordinary descriptors must keep cached reads and distinct cache keys");
+                    nm_air_shader_free(&cached);
                     auto safe = req;
                     safe.flags = (safe.flags & ~NM_AIR_FLAG_ALIAS_VARIANT) | NM_AIR_FLAG_ALIAS_SAFE;
                     NmAirCompiledShader fallback{}, warm{};
