@@ -181,6 +181,11 @@ int main(int argc, char **argv) {
             for (auto &x : s) nm_air_shader_free(&x);
         }
         nm_air_metallib_free_functions(fns);
+        if (own && code.contains("grid_high_bit") && code.contains("grid_zero") &&
+            code.at("grid_high_bit") == code.at("grid_zero")) {
+            ++failures;
+            std::fprintf(stderr, "FAIL: group 65536 folded away in grid_high_bit\n");
+        }
         for (const auto &[name, bytes] : code) {
             const size_t base_len = name.size() > 5 ? name.size() - 5 : 0;
             if (name.compare(base_len, std::string::npos, "_same") != 0) continue;

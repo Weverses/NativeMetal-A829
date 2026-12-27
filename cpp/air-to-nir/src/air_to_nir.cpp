@@ -3304,6 +3304,14 @@ private:
         return nir_vec(&b_, lanes, target_comps);
     }
 
+    nir_def *scale_workgroups(nir_def *groups) {
+        // Only the local size is bounded (at most 1024). Keep the group ID
+        // or count full-width and let fixed sizes fold to shifts as before.
+        nir_def *size = nir_load_workgroup_size(&b_);
+        return b_.shader->info.workgroup_size_variable ? nir_umul_32x16(&b_, groups, size)
+                                                       : nir_imul(&b_, groups, size);
+    }
+
     nir_def *cast_sysval_to_type(nir_def *v, uint32_t dst_tid) {
         uint32_t nc = 1, bs = 32;
         bool fp = false;
@@ -3879,7 +3887,7 @@ private:
             }
             case AirArgKind::ThreadPosInGrid: {
                 nir_def *gid = nir_iadd(&b_,
-                                        nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_)),
+                                        scale_workgroups(nir_load_workgroup_id(&b_)),
                                         nir_load_local_invocation_id(&b_));
                 av.ssa = cast_sysval_to_type(gid, tid);
                 break;
@@ -3961,9 +3969,7 @@ private:
             }
             case AirArgKind::GridSize: {
                 nir_def *bg = nir_load_base_workgroup_id(&b_, 32);
-                nir_def *nwg = nir_load_num_workgroups(&b_);
-                nir_def *wgs = nir_load_workgroup_size(&b_);
-                nir_def *uniform_grid = nir_imul(&b_, nwg, wgs);
+                nir_def *uniform_grid = scale_workgroups(nir_load_num_workgroups(&b_));
                 nir_def *grid_sz = nir_bcsel(&b_, nir_ine_imm(&b_, bg, 0), bg, uniform_grid);
                 av.ssa = cast_sysval_to_type(grid_sz, tid);
                 break;
@@ -9158,9 +9164,8 @@ private:
             nir_def *res32 = nullptr;
             if (starts_with(op, "air.get_global_id.")) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
-                nir_def *wgid = nir_load_workgroup_id(&b_);
-                nir_def *wgs = nir_load_workgroup_size(&b_);
-                nir_def *gid = nir_iadd(&b_, nir_imul(&b_, wgid, wgs), nir_load_local_invocation_id(&b_));
+                nir_def *gid = nir_iadd(&b_, scale_workgroups(nir_load_workgroup_id(&b_)),
+                                        nir_load_local_invocation_id(&b_));
                 res32 = pick_dim(gid, 0u);
             } else if (starts_with(op, "air.get_local_id.")) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
@@ -9176,9 +9181,7 @@ private:
                 res32 = pick_dim(nir_load_num_workgroups(&b_), 1u);
             } else if (starts_with(op, "air.get_global_size.")) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
-                nir_def *nwg = nir_load_num_workgroups(&b_);
-                nir_def *wgs = nir_load_workgroup_size(&b_);
-                nir_def *gs = nir_imul(&b_, nwg, wgs);
+                nir_def *gs = scale_workgroups(nir_load_num_workgroups(&b_));
                 res32 = pick_dim(gs, 1u);
             } else if (starts_with(op, "air.get_global_offset.")) {
                 res32 = nir_imm_int(&b_, 0);
@@ -9187,10 +9190,9 @@ private:
             } else if (starts_with(op, "air.get_local_linear_id")) {
                 res32 = nir_load_local_invocation_index(&b_);
             } else {
-                nir_def *wgs = nir_load_workgroup_size(&b_);
-                nir_def *gid = nir_iadd(&b_, nir_imul(&b_, nir_load_workgroup_id(&b_), wgs),
+                nir_def *gid = nir_iadd(&b_, scale_workgroups(nir_load_workgroup_id(&b_)),
                                         nir_load_local_invocation_id(&b_));
-                nir_def *gs = nir_imul(&b_, nir_load_num_workgroups(&b_), wgs);
+                nir_def *gs = scale_workgroups(nir_load_num_workgroups(&b_));
                 nir_def *gx = nir_channel(&b_, gid, 0);
                 nir_def *gy = nir_channel(&b_, gid, 1);
                 nir_def *gz = nir_channel(&b_, gid, 2);

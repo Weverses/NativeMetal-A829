@@ -365,6 +365,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
+    // ir3 defaults to Turnip's 65535 groups per axis. Metal dispatches can
+    // exceed that, so NIR must not fold away bit 16 of the group ID (or
+    // narrow its product with a dynamic group size). Zero means unbounded.
+    for (auto *cs : {ctx->ir3, ctx->ir3_safe, ctx->ir3_nosalu, ctx->ir3_nosalu_safe}) {
+        for (auto &limit : cs->nir_options.max_workgroup_count) limit = 0;
+    }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts

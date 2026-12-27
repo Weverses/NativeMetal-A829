@@ -120,3 +120,13 @@ kernel void mip_indirect(constant MipOut &a [[buffer(1)]],
     layers.write(float4(2), p, 1, i & 3);
     volume.write(float4(3), uint3(p, 1), i & 3);
 }
+
+// With 65,537 groups the first lane of group 65,536 must write a one.
+// Metal does not inherit Vulkan's 65,535-workgroup limit.
+kernel void grid_high_bit(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]],
+                          uint g [[threadgroup_position_in_grid]]) {
+    out[i] = uint(g >= 65536u);
+}
+kernel void grid_zero(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = 0u;
+}
