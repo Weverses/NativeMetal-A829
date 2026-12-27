@@ -939,6 +939,14 @@ private:
         return sOff;
     }
 
+    // Trial switch: the loop form of quad shuffles with a constant distance.
+    static bool quad_shuffle_loops() {
+        static const bool v = [] {
+            const char *e = std::getenv("NM_AIR_QUAD_SHUFFLE");
+            return e && e[0] == '0';
+        }();
+        return v;
+    }
     static bool disable_as1_ubo_promote() {
         static const bool sOff = []() {
             const char *e = std::getenv("NM_AIR_DISABLE_AS1_UBO_PROMOTE");
@@ -9483,28 +9491,28 @@ private:
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
             return true;
         }
-        if (starts_with(op, "air.simd_shuffle_down.") && a0() && a1()) {
-            meta_.uses_subgroups = true;
+        // The plain shuffles do not wrap around: a lane whose source would lie
+        // outside keeps its own value (only the rotate forms wrap). All other
+        // lanes read at the same offset, so one relative shuffle is enough.
+        auto shuffle_inside = [&](nir_def *lane, nir_def *width, uint32_t mask, bool is_down, bool quad) {
             nir_def *delta = as_u32(a1());
-            if (simd32()) {
-                nir_def *hw = nir_load_subgroup_invocation(&b_);
-                nir_def *tgt = sgm_mask_lane(nir_iadd(&b_, nir_iand_imm(&b_, hw, 31), delta));
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
-            } else {
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_down(&b_, c, delta); });
-            }
-            return true;
-        }
-        if (starts_with(op, "air.simd_shuffle_up.") && a0() && a1()) {
+            nir_def *inside = is_down ? nir_ult(&b_, delta, nir_isub(&b_, width, lane)) : nir_uge(&b_, lane, delta);
+            nir_def *offset = nir_iand_imm(&b_, delta, mask);
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
+                nir_def *v = is_down ? _nir_build_shuffle_down(&b_, c, offset) : _nir_build_shuffle_up(&b_, c, offset);
+                if (quad) pair_quad_ops_.insert(nir_def_instr(v));
+                return nir_bcsel(&b_, inside, v, c);
+            });
+        };
+        if ((starts_with(op, "air.simd_shuffle_down.") || starts_with(op, "air.simd_shuffle_up.")) && a0() && a1()) {
             meta_.uses_subgroups = true;
-            nir_def *delta = as_u32(a1());
+            nir_def *lane = nir_load_subgroup_invocation(&b_);
+            nir_def *width = nir_load_subgroup_size(&b_);
             if (simd32()) {
-                nir_def *hw = nir_load_subgroup_invocation(&b_);
-                nir_def *tgt = sgm_mask_lane(nir_isub(&b_, nir_iand_imm(&b_, hw, 31), delta));
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
-            } else {
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_up(&b_, c, delta); });
+                lane = nir_iand_imm(&b_, lane, 31);
+                width = nir_imm_int(&b_, 32);
             }
+            shuffle_inside(lane, width, simd32() ? 31u : 127u, starts_with(op, "air.simd_shuffle_down."), false);
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_xor.") && a0() && a1()) {
@@ -9729,6 +9737,31 @@ private:
             const bool is_down = contains(op, "_down.");
             nir_def *inv = nir_load_subgroup_invocation(&b_);
             if (local_quad) pair_quad_ops_.insert(nir_def_instr(inv));
+            if (!contains(op, "_rotate_")) {
+                shuffle_inside(nir_iand_imm(&b_, inv, 3), nir_imm_int(&b_, 4), 3, is_down, local_quad);
+                return true;
+            }
+            // A constant distance has only two relative lane offsets, one for
+            // even and one for odd lanes: two shuffles with a uniform operand
+            // and a select. The general form below becomes a loop over the
+            // distinct offsets around every single value.
+            if (local_quad && !quad_shuffle_loops()) {
+                const unsigned down = static_cast<unsigned>(is_down ? distance : 4 - distance) & 3u;
+                auto from = [&](nir_def *c, unsigned mask) {
+                    nir_def *v = _nir_build_shuffle_xor(&b_, c, nir_imm_int(&b_, static_cast<int>(mask)));
+                    pair_quad_ops_.insert(nir_def_instr(v));
+                    return v;
+                };
+                nir_def *odd = nir_ine_imm(&b_, nir_iand_imm(&b_, inv, 1), 0);
+                out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
+                    if (!down) return c;
+                    if (down == 2) return from(c, 2);
+                    // down by one: 0<-1, 1<-2, 2<-3, 3<-0; by three the other way round
+                    nir_def *a = from(c, 1), *b = from(c, 3);
+                    return down == 1 ? nir_bcsel(&b_, odd, b, a) : nir_bcsel(&b_, odd, a, b);
+                });
+                return true;
+            }
             nir_def *ql = nir_iand_imm(&b_, inv, 3);
             nir_def *d = as_u32(a1());
             nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);

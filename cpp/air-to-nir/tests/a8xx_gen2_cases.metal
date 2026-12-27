@@ -136,6 +136,11 @@ kernel void alias_slots(device uint *a [[buffer(0)]], device uint *b [[buffer(1)
                         device uint *out [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     out[i] = a[i] + b[i] + out[i];
 }
+kernel void alias_bytes(device uchar4 *a [[buffer(0)]], device uchar *b [[buffer(1)]],
+                        uint i [[thread_position_in_grid]]) {
+    uchar3 v = a[i].xyz;
+    b[i] = (v.x + 2u*v.y + v.z) >> 2;
+}
 kernel void alias_fixed(device uint *a [[buffer(0)]], device uint *b [[buffer(1)]]) {
     b[0] = a[1] + 1u;
 }
