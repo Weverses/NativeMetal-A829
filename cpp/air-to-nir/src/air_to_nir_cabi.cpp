@@ -680,6 +680,8 @@ const char *nm_air_compiler_revision(void) {
         numeric("NM_AIR_UNROLL4_ALLOW_INNER_IF", "-innerif");
         numeric("NM_AIR_UNROLL4_CONTIG_MAX_LOADS", "-contig");
         if (const char *tune = std::getenv("NM_IR3_TUNE")) tag += std::string("-tune") + tune;
+        if (const char *adapt = std::getenv("NM_IR3_ADAPT_FETCH"); adapt && std::strcmp(adapt, "1") == 0)
+            tag += "-fetch1";
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
         if (no_f16div) tag += "-nof16div";

@@ -1,0 +1,95 @@
+Subject: [PATCH] ir3/sched: stagger vector fetches in compact A829 compute loops
+
+When much of a block is independent arithmetic, issuing all its reads
+before a single (sy) can leave the texture unit idle during the MAD tail.
+Let ready consumers compete with the next fetch in those blocks. This
+changes the tie-break priority only, not the dependency graph, waits or
+register allocator. The explicit NM_IR3_TUNE controls take precedence.
+
+Based on MIT-licensed Mesa 1b7dfc3d with patches 0003-0008.
+Generated-by: LLM
+---
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -78,6 +78,7 @@
+  *   hold  keep waiting users back while fetches remain, also after the
+  *         estimated latency, as long as the block added fewer than live scalars
+  */
++static bool adapt_fetch;
+ static struct {
+    int dep, max, hold, live;
+ } tune = {.dep = 1, .max = 8};
+@@ -87,6 +88,8 @@
+ {
+    const char *e = getenv("NM_IR3_TUNE");
+    const char *v;
++   const char *a = getenv("NM_IR3_ADAPT_FETCH");
++   adapt_fetch = a && a[0] == '1' && !a[1] && (!e || !e[0]);
+    if (e && (v = strstr(e, "dep=")))
+       tune.dep = atoi(v + 4);
+    if (e && (v = strstr(e, "max=")))
+@@ -99,6 +102,8 @@
+ 
+ struct ir3_sched_ctx {
+    struct ir3 *ir;
++   bool adapt_fetch;
++   bool stagger_fetch;
+    struct ir3_compiler *compiler;
+    struct ir3_block *block; /* the current block */
+    struct dag *dag;
+@@ -763,6 +768,14 @@
+     */
+    if ((ctx->sy_delay || (tune.hold && ctx->live < tune.live)) &&
+        ctx->remaining_tex) {
++      /* A dense loop can keep the texture unit busy during the arithmetic
++       * tail by letting a consumer release registers for the next fetch.
++       * This is a priority, not an edge or an actual wait. If no other
++       * work is ready, the non-deferring pass still admits the load.
++       */
++      if (ctx->stagger_fetch && is_sy_producer(instr) &&
++          ctx->sy_index != ctx->first_outstanding_sy_index)
++         return true;
+       if (sched_check_src_cond(instr, is_outstanding_sy, ctx))
+          return true;
+    }
+@@ -1316,12 +1329,31 @@
+ 
+    ctx->remaining_kills = 0;
+    ctx->remaining_tex = 0;
++   unsigned alu = 0, mad = 0, vec_fetch = 0;
+    foreach_instr_safe (instr, &ctx->unscheduled_list) {
++      if (ctx->adapt_fetch && block->loop_depth) {
++         if (is_alu(instr))
++            alu += 1 + instr->repeat;
++         if (instr->opc == OPC_MAD_F32)
++            mad += 1 + instr->repeat;
++         if (instr->opc == OPC_ISAM && (instr->flags & IR3_INSTR_V) &&
++             instr->dsts[0]->wrmask == 0xf)
++            vec_fetch++;
++      }
+       if (is_kill_or_demote(instr))
+          ctx->remaining_kills++;
+       if (is_sy_producer(instr))
+          ctx->remaining_tex++;
+    }
++
++   /* A829: a half wave of vec4 loads uses 8 texture clocks, with a
++    * best-case return in 54. Target compact FP32 loops with at least
++    * two return intervals of MADs and one of fetches. Address-heavy
++    * loops (more than two other ALU slots per fetch), mixed memory
++    * paths and short bursts keep the ordinary latency-hiding policy.
++    */
++   ctx->stagger_fetch = vec_fetch * 8 >= 54 && mad >= 2 * 54 &&
++                        vec_fetch == ctx->remaining_tex && alu - mad <= 2 * vec_fetch;
+ 
+    /* First schedule all meta:input and meta:phi instructions, followed by
+     * tex-prefetch.  We want all of the instructions that load values into
+@@ -1400,6 +1432,8 @@
+    ctx->compiler = ir->compiler;
+    static once_flag tune_once = ONCE_FLAG_INIT;
+    call_once(&tune_once, read_tune);
++   ctx->adapt_fetch = adapt_fetch && ir->type == MESA_SHADER_COMPUTE &&
++                      ir->compiler->dev_id->chip_id == 0x44030a20;
+ 
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
