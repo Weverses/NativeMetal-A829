@@ -6986,6 +6986,159 @@ void fold_small_integer_ops(nir_shader *nir) {
     }
 }
 
+// After ir3_finalize_nir the constant-index temporaries used by linked
+// filter functions are SSA, and the remaining taps are short diamonds.
+// A fixed resource handle is essential: clamping an address is not proof
+// that the descriptor itself (or a raw device pointer) can be speculated.
+struct SampleDiamond {
+    std::vector<nir_if *> inner_first;
+    unsigned loads = 0, uniforms = 0, ops = 0;
+    unsigned slot = UINT32_MAX;
+};
+
+// Only direct read-only, non-sparse level-zero texture fetches. Do not
+// turn an invalid LOD, an argument-buffer lookup or an implicit derivative
+// into an unconditional operation.
+bool inspect_texel(nir_tex_instr *tex, const LoweredReflectionMeta &meta, SampleDiamond &sample) {
+    if (tex->op != nir_texop_txf || tex->is_sparse || tex->is_array ||
+        tex->sampler_dim != GLSL_SAMPLER_DIM_2D) return false;
+    uint32_t slot = UINT32_MAX, set;
+    for (unsigned j = 0; j < tex->num_srcs; ++j) {
+        auto &src = tex->src[j];
+        switch (src.src_type) {
+            case nir_tex_src_texture_handle:
+                if (!extract_const_ssbo_slot_and_set(src.src, slot, set) || set) return false;
+                break;
+            case nir_tex_src_lod:
+                if (!nir_src_is_const(src.src) || nir_src_as_uint(src.src)) return false;
+                break;
+            case nir_tex_src_coord: break;
+            default: return false;
+        }
+    }
+    for (const auto &binding : meta.bindings) {
+        if (binding.kind == NM_AIR_BIND_TEXTURE && !binding.desc_set &&
+            binding.desc_slot == slot && binding.access == NM_AIR_ACCESS_READ) {
+            if (sample.slot == UINT32_MAX) sample.slot = slot;
+            return ++sample.loads <= 3;
+        }
+    }
+    return false;
+}
+
+bool inspect_sample(nir_if *nif, const LoweredReflectionMeta &meta, SampleDiamond &sample, unsigned depth = 0) {
+    if (depth >= 4 || nif->control == nir_selection_control_dont_flatten) return false;
+    auto *join = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+    if (!nir_block_first_instr(join) || nir_block_first_instr(join)->type != nir_instr_type_phi) return false;
+
+    unsigned active = 0;
+    for (auto *arm : {&nif->then_list, &nif->else_list}) {
+        unsigned before = sample.ops;
+        // Permit a chain of tests but not a collection of unrelated arms.
+        if (exec_list_length(arm) > 3) return false;
+        foreach_list_typed (nir_cf_node, node, node, arm) {
+            if (node->type == nir_cf_node_if) {
+                if (!inspect_sample(nir_cf_node_as_if(node), meta, sample, depth + 1)) return false;
+                continue;
+            }
+            if (node->type != nir_cf_node_block) return false;
+            auto *block = nir_cf_node_as_block(node);
+            nir_foreach_instr (ins, block) {
+                if (ins->type == nir_instr_type_load_const) continue;
+                if (++sample.ops > 36) return false;
+                if (ins->type == nir_instr_type_alu) continue;
+                if (ins->type == nir_instr_type_phi && !nir_cf_node_is_first(node)) continue;
+                if (ins->type == nir_instr_type_tex) {
+                    if (!inspect_texel(nir_instr_as_tex(ins), meta, sample)) return false;
+                    continue;
+                }
+                if (ins->type != nir_instr_type_intrinsic) return false;
+                auto *i = nir_instr_as_intrinsic(ins);
+                if (i->intrinsic == nir_intrinsic_bindless_resource_ir3) {
+                    if (!nir_src_is_const(i->src[0]) || nir_intrinsic_desc_set(i)) return false;
+                    continue;
+                }
+                if (i->intrinsic != nir_intrinsic_load_ssbo && i->intrinsic != nir_intrinsic_load_ubo)
+                    return false;
+                uint32_t slot, set;
+                if (!extract_const_ssbo_slot_and_set(i->src[0], slot, set) || set || slot >= 31) return false;
+                auto access = nir_intrinsic_access(i);
+                if (access & (ACCESS_VOLATILE | ACCESS_COHERENT)) return false;
+                if (i->intrinsic == nir_intrinsic_load_ubo) {
+                    if (!nir_src_is_const(i->src[1]) || ++sample.uniforms > 4) return false;
+                } else {
+                    if (!(access & ACCESS_CAN_REORDER) || !(access & ACCESS_NON_WRITEABLE) ||
+                        ++sample.loads > 3) return false;
+                    if (sample.slot == UINT32_MAX) sample.slot = slot;
+                }
+            }
+        }
+        active += sample.ops != before;
+    }
+    if (active != 1 || !sample.loads) return false;
+    sample.inner_first.push_back(nif);
+    return true;
+}
+
+void flatten_sample(nir_if *nif) {
+    auto *then_block = nir_if_first_then_block(nif);
+    auto *else_block = nir_if_first_else_block(nif);
+    assert(then_block == nir_if_last_then_block(nif) && else_block == nir_if_last_else_block(nif));
+    for (auto *block : {then_block, else_block}) {
+        nir_foreach_instr_safe (ins, block) {
+            nir_instr_set_speculated(ins);
+            nir_instr_move(nir_before_cf_node(&nif->cf_node), ins);
+        }
+    }
+    // Do not replace a skipped tap with a multiplication by zero: that
+    // changes NaN and signed zero. Select the same SSA values as the phi.
+    nir_builder b = nir_builder_at(nir_before_cf_node(&nif->cf_node));
+    auto *join = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+    nir_foreach_phi_safe (phi, join) {
+        auto *yes = nir_phi_get_src_from_block(phi, then_block)->src.ssa;
+        auto *no = nir_phi_get_src_from_block(phi, else_block)->src.ssa;
+        nir_def_replace(&phi->def, nir_bcsel(&b, nif->condition.ssa, yes, no));
+    }
+    nir_cf_node_remove(&nif->cf_node);
+}
+
+unsigned batch_filter_samples(nir_shader *nir, const LoweredReflectionMeta &meta, LoweringOptions::Samples policy) {
+    if (policy == LoweringOptions::Samples::Off) return 0;
+    unsigned changed = 0;
+    nir_foreach_function_impl (impl, nir) {
+        std::vector<SampleDiamond> samples;
+        std::unordered_set<nir_if *> nested;
+        std::unordered_map<unsigned, unsigned> counts;
+        nir_foreach_block (block, impl) {
+            auto *nif = nir_block_get_following_if(block);
+            if (!nif || nested.count(nif)) continue;
+            SampleDiamond sample;
+            if (!inspect_sample(nif, meta, sample)) continue;
+            nested.insert(sample.inner_first.begin(), sample.inner_first.end());
+            ++counts[sample.slot];
+            samples.push_back(std::move(sample));
+        }
+        unsigned group = 0;
+        for (const auto &sample : samples) {
+            if (counts[sample.slot] < 3) continue;
+            // On a pressure retry leave a branch between batches. A real
+            // control-flow boundary keeps later reads out of this batch.
+            if (policy == LoweringOptions::Samples::Bounded && ++group % 11 == 0) continue;
+            for (auto *nif : sample.inner_first) flatten_sample(nif);
+            ++changed;
+        }
+        nir_progress(!samples.empty(), impl, nir_metadata_none);
+    }
+    if (changed) {
+        nir_opt_copy_prop(nir);
+        nir_opt_cse(nir);
+        reuse_row_products(nir);
+        nir_opt_cse(nir);
+        nir_opt_dce(nir);
+    }
+    return changed;
+}
+
 void lower_byte_windows(nir_shader *nir) {
     bool found = false;
     std::unordered_set<nir_intrinsic_instr *> aligned;
@@ -11693,6 +11846,10 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
 
     struct ir3_shader_nir_options ir3_nir_opts{};
     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+    res.meta.samples_batched = batch_filter_samples(nir, res.meta, opts.samples);
+#ifndef NDEBUG
+    if (res.meta.samples_batched) nir_validate_shader(nir, "air-to-nir filter samples");
+#endif
     if (!legacy_v34_mode()) {
         disable_dynamic_ubo_push(nir);
         fold_bit_permutations_to_bfrev(nir);
@@ -12387,6 +12544,8 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
             run_post_unroll_frontend_tail(fb_nir);
             struct ir3_shader_nir_options fb_ir3_opts{};
             ir3_finalize_nir(compiler, &fb_ir3_opts, fb_nir);
+            res.meta.samples_batched = std::max(res.meta.samples_batched,
+                batch_filter_samples(fb_nir, res.meta, opts.samples));
             if (!legacy_v34_mode()) {
                 disable_dynamic_ubo_push(fb_nir);
                 fold_bit_permutations_to_bfrev(fb_nir);

@@ -167,6 +167,20 @@ int main(int argc, char **argv) {
                         facts.full_regs != a.reflection.full_reg_footprint || facts.half_regs != a.reflection.half_reg_footprint ||
                         facts.spill_bytes > a.reflection.pvtmem_size_bytes || facts.constlen != a.reflection.constlen_vec4s ||
                         !exact.disasm_bytes || !exact.disasm_utf8) fail("profile facts or disassembly");
+                    if (!std::strcmp(d.name, "filter36") || !std::strcmp(d.name, "nested36")) {
+                        const char *mode = std::getenv("NM_AIR_SAMPLES");
+                        const bool batched = !mode || mode[0] != '0';
+                        if (facts.spill_bytes || facts.isam_v < 36 || (facts.sy < 24) != batched)
+                            fail("bounded filter fetch batch");
+                    }
+                    if (!std::strcmp(d.name, "shuffle4") || !std::strcmp(d.name, "quad_lanes") ||
+                        !std::strcmp(d.name, "active4") || !std::strcmp(d.name, "dependent")) {
+                        const char *mode = std::getenv("NM_AIR_SHUFFLE_GROUP");
+                        const bool grouped = !mode || mode[0] != '0';
+                        const char *loops = !std::strcmp(d.name, "dependent") ? ", 3 loops" :
+                                             grouped ? ", 1 loops" : ", 4 loops";
+                        if (!std::strstr(exact.disasm_utf8, loops)) fail("shared shuffle loop or input dependency");
+                    }
                     if (!std::strcmp(d.name, "walk") &&
                         (!(facts.isam_v + facts.ldib + facts.ldg) || !(facts.stib + facts.stg) || !facts.sy))
                         fail("profile did not count memory instructions");

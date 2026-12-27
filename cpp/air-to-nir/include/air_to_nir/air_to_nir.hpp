@@ -58,6 +58,8 @@ struct LoweringOptions {
     NmAirProfile *profile = nullptr;
     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
     bool flat_cfg = false;      // as NM_AIR_DISABLE_STRUCTURED_CFG=1, for this shader
+    enum class Samples { Off, Full, Bounded };
+    Samples samples = Samples::Off;
     bool array_trees = false;   // as NM_AIR_ARRAY_REGISTERS=0, for this shader
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
@@ -131,6 +133,7 @@ struct LoweredReflectionMeta {
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
+    unsigned samples_batched = 0;
     bool arrays_in_registers = false; // a local array is indexed by relative register addressing
     bool group_independent = false;
     uint32_t pairing = NM_AIR_PAIR_NONE;

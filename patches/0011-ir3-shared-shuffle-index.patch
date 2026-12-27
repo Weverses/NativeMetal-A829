@@ -1,0 +1,117 @@
+--- a/src/freedreno/ir3/ir3_lower_subgroups.c
++++ b/src/freedreno/ir3/ir3_lower_subgroups.c
+@@ -807,26 +807,70 @@
+  *    }
+  * }
+  */
++#define MAX_SHUFFLES 8
++
++/* Same block, same active mask and exactly the same index definition.
++ * All data inputs must already be available at the first shuffle. Never
++ * move an operation across a barrier, discard or non-reorderable access.
++ */
++static unsigned
++gather_shuffles(nir_intrinsic_instr **group)
++{
++   nir_intrinsic_instr *first = group[0];
++   unsigned count = 1, limit = 64;
++   for (nir_instr *ins = nir_instr_next(&first->instr);
++        ins && count < MAX_SHUFFLES && limit; ins = nir_instr_next(ins), --limit) {
++      if (ins->type == nir_instr_type_alu || ins->type == nir_instr_type_load_const)
++         continue;
++      if (ins->type != nir_instr_type_intrinsic)
++         break;
++      nir_intrinsic_instr *sh = nir_instr_as_intrinsic(ins);
++      if (!filter_shuffle(ins, NULL)) {
++         if (!nir_intrinsic_can_reorder(sh))
++            break;
++         continue;
++      }
++      if (sh->intrinsic != first->intrinsic ||
++          sh->src[1].ssa != first->src[1].ssa)
++         continue;
++      nir_instr *input = nir_def_instr(sh->src[0].ssa);
++      if (input->block == first->instr.block &&
++          !nir_instr_is_before(input, &first->instr))
++         continue;
++      group[count++] = sh;
++   }
++   return count;
++}
++
+ static nir_def *
+-make_shuffle_uniform(nir_builder *b, nir_def *val, nir_def *index,
+-                     nir_intrinsic_op op)
+-{
++make_shuffle_uniform(nir_builder *b, nir_intrinsic_instr *first, nir_def *index,
++                     bool combine)
++{
++   nir_intrinsic_instr *group[MAX_SHUFFLES] = {first};
++   unsigned count = combine ? gather_shuffles(group) : 1;
+    nir_variable *done =
+       nir_local_variable_create(b->impl, glsl_bool_type(), "done");
+    nir_store_var(b, done, nir_imm_false(b), 1);
+-   nir_variable *result =
+-      nir_local_variable_create(b->impl, glsl_type_for_def(val), "result");
++   nir_variable *result[MAX_SHUFFLES];
++   for (unsigned i = 0; i < count; ++i) {
++      nir_def *val = group[i]->src[0].ssa;
++      result[i] = nir_local_variable_create(b->impl, glsl_type_for_def(val), "result");
++   }
+
+    nir_loop *loop = nir_push_loop(b);
+    {
+       nir_def *next_index = nir_read_invocation_cond_ir3(
+          b, index->bit_size, index, nir_inot(b, nir_load_var(b, done)));
+       next_index->divergent = false;
+-      nir_def *shuffled = shuffle_to_uniform(b, op, val, next_index);
++      nir_def *shuffled[MAX_SHUFFLES];
++      for (unsigned i = 0; i < count; ++i)
++         shuffled[i] = shuffle_to_uniform(b, first->intrinsic, group[i]->src[0].ssa,
++                                          next_index);
+
+       nir_if *nif = nir_push_if(b, nir_ieq(b, index, next_index));
+       {
+-         nir_store_var(b, result, shuffled, 1);
++         for (unsigned i = 0; i < count; ++i)
++            nir_store_var(b, result[i], shuffled[i], 1);
+          nir_store_var(b, done, nir_imm_true(b), 1);
+       }
+       nir_pop_if(b, nif);
+@@ -835,7 +879,12 @@
+    }
+    nir_pop_loop(b, loop);
+
+-   return nir_load_var(b, result);
++   /* The lowering iterator owns the first instruction. The remaining
++    * group members lie after its cursor and can be replaced directly.
++    */
++   for (unsigned i = 1; i < count; ++i)
++      nir_def_replace(&group[i]->def, nir_load_var(b, result[i]));
++   return nir_load_var(b, result[0]);
+ }
+
+ static nir_def *
+@@ -857,7 +906,7 @@
+       return shuffle_to_uniform(b, intrin->intrinsic, val, index);
+    }
+
+-   return make_shuffle_uniform(b, val, index, intrin->intrinsic);
++   return make_shuffle_uniform(b, intrin, index, data != NULL);
+ }
+
+ /* Lower (relative) shuffles to be able to use the shfl instruction. One quirk
+@@ -873,6 +922,11 @@
+    }
+
+    nir_divergence_analysis(nir);
++   const char *option = getenv("NM_AIR_SHUFFLE_GROUP");
++   uint32_t chip = shader->compiler->dev_id->chip_id;
++   bool combine = nir->info.stage == MESA_SHADER_COMPUTE &&
++                  (chip == 0x44030a20 || chip == 0x44050a31) &&
++                  (!option || option[0] != '0');
+    return nir_shader_lower_instructions(nir, filter_shuffle, lower_shuffle,
+-                                        NULL);
+-}
++                                        combine ? shader : NULL);
++}
