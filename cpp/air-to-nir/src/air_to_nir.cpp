@@ -8996,6 +8996,56 @@ private:
             out.ssa = nir_fmul(&b_, nir_fmul(&b_, nir_fmul(&b_, x, s1), s2), s3);
             return true;
         }
+        if ((starts_with(op, "air.asinh.") || starts_with(op, "air.acosh.") ||
+             starts_with(op, "air.atanh.")) && a0()) {
+            const bool acosh = starts_with(op, "air.acosh."), atanh = starts_with(op, "air.atanh.");
+            nir_def *x = a0()->bit_size == 16 ? nir_f2f32(&b_, a0()) : a0();
+            nir_def *a = nir_fabs(&b_, x);
+            nir_def *one = nir_imm_float(&b_, 1.0f);
+            constexpr double ln2 = 0.6931471805599453;
+            // log1p(t) for t >= 0. Near zero log(1+t) loses significant
+            // bits. For t <= 1 use 2 atanh(t/(2+t)); |q| <= 1/3, so the
+            // omitted tail after q^15 is bounded by 2*(1/3)^17/(17*(1-1/9)).
+            auto log1p_positive = [&](nir_def *t) {
+                nir_def *q = nir_fdiv(&b_, t, nir_fadd_imm(&b_, t, 2.0));
+                nir_def *q2 = nir_fmul(&b_, q, q);
+                nir_def *p = nir_imm_float(&b_, 1.0f / 15.0f);
+                for (int k = 13; k >= 1; k -= 2)
+                    p = nir_fadd_imm(&b_, nir_fmul(&b_, p, q2), 1.0 / k);
+                nir_def *small = nir_fmul(&b_, nir_fadd(&b_, q, q), p);
+                nir_def *large = nir_fmul_imm(&b_, nir_flog2(&b_, nir_fadd(&b_, one, t)), ln2);
+                return nir_bcsel(&b_, nir_fge(&b_, one, t), small, large);
+            };
+            nir_def *v;
+            if (atanh) {
+                nir_def *t = nir_fdiv(&b_, nir_fadd(&b_, a, a), nir_fsub(&b_, one, a));
+                v = nir_fmul_imm(&b_, log1p_positive(t), 0.5);
+                v = nir_bcsel(&b_, nir_feq(&b_, a, one), nir_imm_float(&b_, INFINITY), v);
+                v = nir_bcsel(&b_, nir_flt(&b_, one, a), nir_imm_float(&b_, NAN), v);
+            } else {
+                nir_def *t;
+                if (acosh) {
+                    nir_def *diff = nir_fsub(&b_, a, one);
+                    nir_def *root = nir_fsqrt(&b_, nir_fmul(&b_, diff, nir_fadd(&b_, a, one)));
+                    t = nir_fadd(&b_, diff, root);
+                } else {
+                    nir_def *square = nir_fmul(&b_, a, a);
+                    nir_def *root = nir_fsqrt(&b_, nir_fadd(&b_, square, one));
+                    t = nir_fadd(&b_, a, nir_fdiv(&b_, square, nir_fadd(&b_, one, root)));
+                }
+                // Avoid overflow in the square and in 2*a. Above 4096 the
+                // correction to log(2*a) is less than 1.5e-8 in magnitude.
+                nir_def *large = nir_fmul_imm(&b_, nir_fadd(&b_, nir_flog2(&b_, a), one), ln2);
+                v = nir_bcsel(&b_, nir_fge(&b_, a, nir_imm_float(&b_, 4096.0f)), large, log1p_positive(t));
+                if (acosh) v = nir_bcsel(&b_, nir_flt(&b_, x, one), nir_imm_float(&b_, NAN), v);
+            }
+            if (!acosh) {
+                v = nir_ior(&b_, v, nir_iand_imm(&b_, x, INT32_MIN));
+                v = nir_bcsel(&b_, nir_flt(&b_, a, nir_imm_float(&b_, 0x1p-12f)), x, v);
+            }
+            out.ssa = a0()->bit_size == 16 ? nir_f2f16(&b_, v) : v;
+            return true;
+        }
         // Hyperbolic math: air.tanh.* / air.sinh.* / air.cosh.* (covers air.fast_* variants)
         if (starts_with(op, "air.tanh.") && a0()) {
             nir_def *x = a0();

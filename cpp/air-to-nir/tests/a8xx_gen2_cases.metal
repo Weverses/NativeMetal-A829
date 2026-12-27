@@ -266,3 +266,9 @@ kernel void shared_exponent_color(device const rgb9e5<float3> *src [[buffer(0)]]
                                   device float3 *dst [[buffer(1)]]) {
     dst[0] = float3(src[0]);
 }
+
+kernel void inverse_hyperbolic(device const float4 *x [[buffer(0)]], device float4 *y [[buffer(1)]],
+                               device const half2 *h [[buffer(2)]], device half2 *r [[buffer(3)]]) {
+    y[0] = precise::asinh(x[0]); y[1] = precise::acosh(x[1]); y[2] = precise::atanh(x[2]);
+    r[0] = asinh(h[0]); r[1] = acosh(h[1]); r[2] = atanh(h[2]);
+}
