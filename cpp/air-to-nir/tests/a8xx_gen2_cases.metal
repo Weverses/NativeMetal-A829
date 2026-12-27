@@ -176,3 +176,13 @@ kernel void guarded_loop(constant OptionalInput &t [[buffer(0)]],
     for (uint k = i; k < t.n; ++k) v = (v + *t.p) ^ k;
     dst.write(uint4(v), uint2(i, 0));
 }
+
+kernel void integer_sat(device const int4 *a [[buffer(0)]], device int4 *d [[buffer(1)]]) {
+    d[0] = addsat(a[0], a[1]); d[1] = subsat(a[0], a[1]); d[2] = madsat(a[0], a[1], a[2]);
+    d[3] = min3(a[0], a[1], a[2]) + max3(a[0], a[1], a[2]);
+    d[4] = hadd(a[0], a[1]); d[5] = rhadd(a[0], a[1]); d[6] = madhi(a[0], a[1], a[2]);
+}
+kernel void integer_wide(device const ulong2 *a [[buffer(0)]], device ulong2 *d [[buffer(1)]]) {
+    d[0] = mulhi(a[0], a[1]); d[1] = madsat(a[0], a[1], a[2]);
+    d[2] = addsat(a[0], a[1]); d[3] = subsat(a[0], a[1]);
+}

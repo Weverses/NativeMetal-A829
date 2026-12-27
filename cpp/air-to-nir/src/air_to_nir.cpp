@@ -8636,28 +8636,91 @@ private:
             out.ssa = nir_isub(&b_, nir_umax(&b_, a0(), a1()), nir_umin(&b_, a0(), a1()));
             return true;
         }
-        // The upper half of a product. MPSMatrixRandomPhilox and other counter-based generators need it.
-        if ((starts_with(op, "air.mul_hi.u.") || starts_with(op, "air.mul_hi.s.")) && a0() && a1() && a0()->bit_size <= 32u) {
-            const bool is_signed = starts_with(op, "air.mul_hi.s.");
+        if ((starts_with(op, "air.min3.") || starts_with(op, "air.max3.")) && a0() && a1() && a2()) {
+            const bool sign = contains(op, ".s."), minimum = starts_with(op, "air.min3.");
+            auto combine = [&](nir_def *x, nir_def *y) {
+                if (minimum) return sign ? nir_imin(&b_, x, y) : nir_umin(&b_, x, y);
+                return sign ? nir_imax(&b_, x, y) : nir_umax(&b_, x, y);
+            };
+            out.ssa = combine(combine(a0(), a1()), a2());
+            return true;
+        }
+        if ((starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) && a0() && a1()) {
+            // Split out the common bits before shifting so x+y never wraps.
+            const bool round = starts_with(op, "air.rhadd.");
+            nir_def *diff = nir_ixor(&b_, a0(), a1());
+            nir_def *half = contains(op, ".s.") ? nir_ishr_imm(&b_, diff, 1) : nir_ushr_imm(&b_, diff, 1);
+            nir_def *sum = nir_iadd(&b_, nir_iand(&b_, a0(), a1()), half);
+            out.ssa = round ? nir_iadd(&b_, sum, nir_iand_imm(&b_, diff, 1)) : sum;
+            return true;
+        }
+        if ((starts_with(op, "air.add_sat.") || starts_with(op, "air.sub_sat.") ||
+             starts_with(op, "llvm.sadd.sat.") || starts_with(op, "llvm.uadd.sat.") ||
+             starts_with(op, "llvm.ssub.sat.") || starts_with(op, "llvm.usub.sat.")) && a0() && a1()) {
+            const bool sub = contains(op, "sub");
+            const bool sign = contains(op, ".s.") || starts_with(op, "llvm.s");
             nir_def *x = a0(), *y = a1();
             const unsigned bits = x->bit_size;
-            if (bits < 32u) {
-                nir_def *product = is_signed ? nir_imul(&b_, nir_i2i32(&b_, x), nir_i2i32(&b_, y))
-                                             : nir_imul(&b_, nir_u2u32(&b_, x), nir_u2u32(&b_, y));
-                out.ssa = nir_u2uN(&b_, nir_ushr_imm(&b_, product, bits), bits);
+            if (bits == 16 || bits == 32) {
+                if (sub) out.ssa = sign ? nir_isub_sat(&b_, x, y) : nir_usub_sat(&b_, x, y);
+                else out.ssa = sign ? nir_iadd_sat(&b_, x, y) : nir_uadd_sat(&b_, x, y);
                 return true;
             }
-            // Four 16x16 products; neither middle sum can overflow. The low word itself is not needed.
-            nir_def *xh = nir_ushr_imm(&b_, x, 16), *yh = nir_ushr_imm(&b_, y, 16);
-            nir_def *mid = nir_iadd(&b_, nir_umul_16x16(&b_, xh, y), nir_ushr_imm(&b_, nir_umul_16x16(&b_, x, y), 16));
-            nir_def *mid2 = nir_iadd(&b_, nir_umul_16x16(&b_, x, yh), nir_iand_imm(&b_, mid, 0xffff));
-            nir_def *hi = nir_iadd(&b_, nir_umul_16x16(&b_, xh, yh),
-                                   nir_iadd(&b_, nir_ushr_imm(&b_, mid, 16), nir_ushr_imm(&b_, mid2, 16)));
-            if (is_signed) {
-                hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, x, 31), y));
-                hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, y, 31), x));
+            nir_def *v = sub ? nir_isub(&b_, x, y) : nir_iadd(&b_, x, y);
+            if (!sign) {
+                out.ssa = nir_bcsel(&b_, sub ? nir_ult(&b_, x, y) : nir_ult(&b_, v, x),
+                                    nir_imm_intN_t(&b_, sub ? 0 : UINT64_MAX, bits), v);
+            } else {
+                nir_def *mask = nir_ixor(&b_, x, y);
+                if (!sub) mask = nir_inot(&b_, mask);
+                nir_def *overflow = nir_ilt_imm(&b_, nir_iand(&b_, mask, nir_ixor(&b_, x, v)), 0);
+                nir_def *limit = nir_ixor(&b_, nir_ishr_imm(&b_, x, bits - 1),
+                                          nir_imm_intN_t(&b_, (1ULL << (bits - 1)) - 1, bits));
+                out.ssa = nir_bcsel(&b_, overflow, limit, v);
             }
-            out.ssa = hi;
+            return true;
+        }
+        if ((starts_with(op, "air.mul_hi.") || starts_with(op, "air.mad_hi.") ||
+             starts_with(op, "air.mad_sat.")) && a0() && a1() && (starts_with(op, "air.mul_hi.") || a2())) {
+            const bool sign = contains(op, ".s.");
+            nir_def *x = a0(), *y = a1(), *z = a2();
+            const unsigned bits = x->bit_size;
+            nir_def *hi = nullptr;
+            if (bits < 32) {
+                nir_def *product = sign ? nir_imul(&b_, nir_i2i32(&b_, x), nir_i2i32(&b_, y))
+                                        : nir_imul(&b_, nir_u2u32(&b_, x), nir_u2u32(&b_, y));
+                hi = nir_u2uN(&b_, nir_ushr_imm(&b_, product, bits), bits);
+            } else if (bits == 32) {
+                // Four 16x16 products; neither middle sum can overflow.
+                nir_def *xh = nir_ushr_imm(&b_, x, 16), *yh = nir_ushr_imm(&b_, y, 16);
+                nir_def *mid = nir_iadd(&b_, nir_umul_16x16(&b_, xh, y), nir_ushr_imm(&b_, nir_umul_16x16(&b_, x, y), 16));
+                nir_def *mid2 = nir_iadd(&b_, nir_umul_16x16(&b_, x, yh), nir_iand_imm(&b_, mid, 0xffff));
+                hi = nir_iadd(&b_, nir_umul_16x16(&b_, xh, yh),
+                              nir_iadd(&b_, nir_ushr_imm(&b_, mid, 16), nir_ushr_imm(&b_, mid2, 16)));
+                if (sign) {
+                    hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, x, 31), y));
+                    hi = nir_isub(&b_, hi, nir_iand(&b_, nir_ishr_imm(&b_, y, 31), x));
+                }
+            } else {
+                hi = sign ? nir_imul_high(&b_, x, y) : nir_umul_high(&b_, x, y);
+            }
+            if (starts_with(op, "air.mul_hi.")) out.ssa = hi;
+            else if (starts_with(op, "air.mad_hi.")) out.ssa = nir_iadd(&b_, hi, z);
+            else {
+                // Saturate the complete double-width sum, not its product.
+                nir_def *lo = nir_imul(&b_, x, y);
+                nir_def *sum = nir_iadd(&b_, lo, z);
+                hi = nir_iadd(&b_, hi, nir_b2iN(&b_, nir_ult(&b_, sum, lo), bits));
+                if (sign) {
+                    hi = nir_iadd(&b_, hi, nir_ishr_imm(&b_, z, bits - 1));
+                    nir_def *fits = nir_ieq(&b_, hi, nir_ishr_imm(&b_, sum, bits - 1));
+                    nir_def *limit = nir_ixor(&b_, nir_ishr_imm(&b_, hi, bits - 1),
+                                              nir_imm_intN_t(&b_, (1ULL << (bits - 1)) - 1, bits));
+                    out.ssa = nir_bcsel(&b_, fits, sum, limit);
+                } else {
+                    out.ssa = nir_bcsel(&b_, nir_ieq_imm(&b_, hi, 0), sum, nir_imm_intN_t(&b_, UINT64_MAX, bits));
+                }
+            }
             return true;
         }
         if ((starts_with(op, "air.clz.") || starts_with(op, "llvm.ctlz.")) && a0()) {
