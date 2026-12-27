@@ -371,3 +371,54 @@ kernel void exponent_parts(device const float4 *x [[buffer(0)]], device const ha
     f[0] = frexp(x[0], fe); e[0] = fe; e[1] = ilogb(x[1]); f[1] = nextafter(x[0], x[1]);
     h[0] = frexp(y[0], he); i[0] = he; i[1] = ilogb(y[1]); h[1] = nextafter(y[0], y[1]);
 }
+
+kernel void bitfields_wide(device const long2 *x [[buffer(0)]], device long2 *out [[buffer(1)]],
+                           constant uint2 &range [[buffer(2)]]) {
+    out[0] = extract_bits(x[0], range.x, range.y);
+    out[1] = insert_bits(x[0], x[1], range.x, range.y);
+}
+#if __METAL_VERSION__ >= 410
+kernel void spread_bits(device const uint2 *x [[buffer(0)]], device ulong *d [[buffer(1)]],
+                        device uint2 *flat [[buffer(2)]]) {
+    d[0] = interleave(x[0]); flat[0] = deinterleave(d[1]);
+}
+#endif
+
+kernel void shared_exponent_color(device const rgb9e5<float3> *src [[buffer(0)]],
+                                  device float3 *dst [[buffer(1)]]) {
+    dst[0] = float3(src[0]);
+}
+
+kernel void inverse_hyperbolic(device const float4 *x [[buffer(0)]], device float4 *y [[buffer(1)]],
+                               device const half2 *h [[buffer(2)]], device half2 *r [[buffer(3)]]) {
+    y[0] = precise::asinh(x[0]); y[1] = precise::acosh(x[1]); y[2] = precise::atanh(x[2]);
+    r[0] = asinh(h[0]); r[1] = acosh(h[1]); r[2] = atanh(h[2]);
+}
+
+kernel void float_atomic_device(device atomic_float *sum [[buffer(0)]], device float *old [[buffer(1)]],
+                                uint i [[thread_position_in_grid]]) {
+    old[i] = atomic_fetch_add_explicit(sum, float(i), memory_order_relaxed);
+}
+kernel void float_atomic_shared(device float *out [[buffer(0)]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_float sum;
+    if (!i) atomic_store_explicit(&sum, 0.0f, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[i] = atomic_fetch_sub_explicit(&sum, 1.0f, memory_order_relaxed);
+}
+
+kernel void vector_trip(texture2d<half> src [[texture(0)]], texture2d<half,access::write> dst [[texture(1)]],
+                        constant int &radius [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::pixel, filter::nearest, address::clamp_to_edge);
+    half v = src.read(p).x;
+    if (radius > 0) {
+        int i = int(p.x) - radius;
+        do { v = min(v, src.sample(s, float2(i, p.y)).x); } while (++i < int(p.x));
+    }
+    dst.write(half4(v), p);
+}
+
+kernel void dispatched_group_counts(device uint2 *out [[buffer(0)]],
+                                    uint simds [[dispatch_simdgroups_per_threadgroup]],
+                                    ushort quads [[dispatch_quadgroups_per_threadgroup]]) {
+    out[0] = uint2(simds, quads);
+}
