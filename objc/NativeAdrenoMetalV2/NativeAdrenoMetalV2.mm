@@ -11284,7 +11284,9 @@ struct NMV2RenderSlotTable {
     BOOL _wroteSurface;            // this CB writes an IOSurface whose lock does not wait, and this is not WindowServer
 #if defined(NM_V2_HOST_TEST)
     std::atomic<uint32_t> _testTailWaitCalls;
+    std::atomic<uint32_t> _testResumeCalls;
 #endif
+    BOOL _computeResumeEligible;
     uint64_t _lastFence;           // the fence of its last submission, known before it reports scheduled
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
@@ -21317,6 +21319,16 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
 }
 
 #if defined(NM_V2_HOST_TEST)
+extern "C" bool nm_v2_host_test_has_waiter(id<MTLCommandBuffer> cb) {
+    NMV2CommandBuffer *b = (NMV2CommandBuffer *)cb;
+    [b->_waitCond lock];
+    const bool waiting = b->_waitCondWaiters != 0;
+    [b->_waitCond unlock];
+    return waiting;
+}
+extern "C" uint32_t nm_v2_host_test_resume_calls(id<MTLCommandBuffer> cb) {
+    return ((NMV2CommandBuffer *)cb)->_testResumeCalls.load();
+}
 extern "C" uint32_t nm_v2_host_test_tail_wait_calls(id<MTLCommandBuffer> cb) {
     return ((NMV2CommandBuffer *)cb)->_testTailWaitCalls.load();
 }
@@ -23728,6 +23740,7 @@ static BOOL nm_v2_cb_desc_table(
 
     NMV2_LOCK(self) {
         _lastFence = submittedFence ? submittedFence : lastAsyncSegFence;
+        _computeResumeEligible = _lastFence && _diagDispatchCount && !_diagDrawCount && !hasAnyPresent;
     }
 
     // Fix one immutable callback queue per CB for both scheduled and completed phases so
@@ -24207,7 +24220,29 @@ static BOOL nm_v2_cb_desc_table(
         (void)[self _waitForTail:fence device:st->_dev budget:nm_v2_fence_wait_timeout_ns() reason:"scheduled"];
     }
 }
+// Call on the resuming application thread, never just because the retirement
+// queue waited. The first consumer owns the hint. Never make the trap with
+// a command-buffer lock or the wait condition held.
+- (void)_noteComputeResume {
+    uint64_t fence;
+    NMV2_LOCK(self) {
+        if (!_computeResumeEligible || _status != MTLCommandBufferStatusCompleted) return;
+        _computeResumeEligible = NO;
+        fence = _lastFence;
+    }
+    if (!_deviceState || !_deviceState->_dev || nm_v2_is_window_server_proc()) return;
+#if defined(NM_V2_HOST_TEST)
+    ++_testResumeCalls;
+#endif
+    // Bound extra calls on tiny synchronous jobs; a lease spans many such jobs.
+    static thread_local uint64_t lastNs = 0;
+    const uint64_t nowNs = nm_v2_uptime_ns();
+    if (lastNs && nowNs - lastNs < 2000000ULL) return;
+    lastNs = nowNs;
+    (void)nm_v2_note_compute_resume(_deviceState->_dev, fence);
+}
 - (void)waitUntilCompleted {
+    BOOL blocked = NO;
     if ([self status] < MTLCommandBufferStatusCommitted) {
         if (_queue) {
             [_queue _commitBuffer:self preferInline:YES];
@@ -24228,11 +24263,13 @@ static BOOL nm_v2_cb_desc_table(
         } else if (reentrant ? _completionStatePublished : _completedHandlersDone) {
             break;
         }
+        if (!reentrant && !onPresentQ) blocked = YES;
         _waitCondWaiters += 1u;
         [_waitCond wait];
         _waitCondWaiters -= 1u;
     }
     [_waitCond unlock];
+    if (blocked) [self _noteComputeResume];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
@@ -24257,6 +24294,11 @@ static BOOL nm_v2_cb_desc_table(
     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+    if (tNMV2ActiveCompletedCB) {
+        // The drainer's scoped TLS pointer is live for the duration of this callback.
+        NMV2CommandBuffer *prior = (__bridge NMV2CommandBuffer *)tNMV2ActiveCompletedCB;
+        if (prior != self && prior->_deviceState == _deviceState) [prior _noteComputeResume];
+    }
     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
     enc->_cmdBuf = self;
     enc->_dispatchType = dispatchType;

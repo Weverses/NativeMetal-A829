@@ -1074,6 +1074,8 @@ pub struct NmV2Device {
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     wait_fence_handle: Option<(u32, u32)>,
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    resume_flags: u32,
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     queue_id: u32,
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
@@ -1374,6 +1376,12 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         retired_fence: Arc::clone(&retired_fence),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         wait_fence_handle,
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        resume_flags: if std::env::var("NM_GPU_WAIT_HINT").as_deref() == Ok("0") {
+            0
+        } else {
+            backend.params().flags
+        },
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         queue_id,
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -9952,6 +9960,30 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
             core::ptr::copy_nonoverlapping(g.last_frozen_batch_bytes.as_ptr(), out_buf, n);
         }
         NM_V2_OK
+    })
+}
+
+/// A completed client dependency, not the device retirement worker's wait.
+/// No device mutex, status-page update, resource retirement or retry here.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_note_compute_resume(dev: *mut NmV2Device, fence: u64) -> i32 {
+    guard_ffi(|| {
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        {
+            let Some(d) = (unsafe { dev.as_ref() }) else { return NM_V2_ERR_INVALID_ARG };
+            if let Some((connect, selector)) = d.wait_fence_handle {
+                if let Some(req) = backend_xnu_adreno::abi::NativeAdrenoAbiWaitFence::compute_resume(d.resume_flags, fence) {
+                    return match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+                        connect, selector, req.fence, req.timeout_ns,
+                    ) {
+                        Ok(()) => NM_V2_OK,
+                        Err(_) => NM_V2_ERR_FAULT,
+                    };
+                }
+            }
+        }
+        let _ = (dev, fence);
+        NM_V2_ERR_UNSUPPORTED
     })
 }
 

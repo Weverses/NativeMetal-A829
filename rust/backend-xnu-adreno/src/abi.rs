@@ -70,6 +70,8 @@ pub mod params_flags {
     /// Method 22 (`NativeAdrenoAbiBindSurface`) accepted: `IOSurfaceLock` of a bound surface, in any process, waits for
     /// the submissions whose manifest lists the import as written. Far from the bits upstream hands out in order.
     pub const SURFACE_SYNC: u32 = 1 << 16;
+    /// OPD2515: a zero-time WAIT_FENCE notification from the CPU resuming compute.
+    pub const COMPUTE_RESUME: u32 = 1 << 17;
 }
 
 pub mod manifest_flags {
@@ -372,6 +374,29 @@ pub struct NativeAdrenoAbiSubmitReply {
 pub struct NativeAdrenoAbiWaitFence {
     pub fence: u64,
     pub timeout_ns: u64,
+}
+
+impl NativeAdrenoAbiWaitFence {
+    /// An advisory record, never a substitute for a normal retirement wait.
+    pub fn compute_resume(flags: u32, fence: u64) -> Option<Self> {
+        if flags & params_flags::COMPUTE_RESUME == 0 || fence == 0 || fence > u32::MAX as u64 {
+            return None;
+        }
+        Some(Self { fence: (1u64 << 63) | fence, timeout_ns: 0 })
+    }
+}
+
+#[test]
+fn compute_resume_requires_query_and_a_real_fence() {
+    let make = NativeAdrenoAbiWaitFence::compute_resume;
+    assert_eq!(make(0, 7), None);
+    assert_eq!(make(0x0101_00ff, 7), None); // older OPD2515 with both surface extensions
+    assert_eq!(make(1 << 17, 0), None);
+    assert_eq!(make(1 << 17, 1 << 32), None);
+    let marker = make(1 << 17, 0xffff_ffff).unwrap();
+    assert_eq!(marker.fence, 0x8000_0000_ffff_ffff);
+    assert_eq!(marker.timeout_ns, 0);
+    assert_eq!(size_of::<NativeAdrenoAbiWaitFence>(), 16);
 }
 
 #[repr(C)]
