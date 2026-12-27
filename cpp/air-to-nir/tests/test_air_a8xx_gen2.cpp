@@ -209,6 +209,7 @@ int main(int argc, char **argv) {
                                        !std::strcmp(d.name, "regroup_quad_vec");
                     const bool ids = !independent && std::strcmp(d.name, "deep_barrier") &&
                         std::strcmp(d.name, "regroup_simd") && std::strcmp(d.name, "regroup_lane") &&
+                        std::strcmp(d.name, "regroup_vote") &&
                         std::strncmp(d.name, "regroup_quad", 12) && std::strcmp(d.name, "regroup_shared");
                     if (a.reflection.cs_pairing != (quads ? NM_AIR_PAIR_QUADS :
                                                     ids ? NM_AIR_PAIR_ELIGIBLE : NM_AIR_PAIR_NONE))
@@ -253,6 +254,45 @@ int main(int argc, char **argv) {
                             nm_air_shader_free(&safe);
                         }
                         nm_air_shader_free(&spec);
+                    }
+                    if (!std::strcmp(d.name, "regroup_ids") || quads || !std::strcmp(d.name, "regroup_vote")) {
+                        // Identical physical shape, different logical size. Flat
+                        // variants instead use the requested logical size as key.
+                        NmAirCacheKey last{};
+                        for (unsigned mode : {3u, 11u, 6u}) {
+                            auto trial = req;
+                            trial.flags |= mode * NM_AIR_FLAG_PAIR_X;
+                            trial.local_size_override[0] = 1;
+                            trial.local_size_override[1] = 8;
+                            trial.local_size_override[2] = mode == NM_AIR_PAIR_UNIFORM_Z ? 4 : 16;
+                            NmAirCompiledShader spec{};
+                            auto status = nm_air_compile(comp[0], &trial, &spec);
+                            if ((status == NM_AIR_OK) != ids) fail("wide or uniform-Z eligibility");
+                            if (status == NM_AIR_OK) {
+                                const auto &r = spec.reflection;
+                                const bool flat = mode == NM_AIR_PAIR_UNIFORM_Z;
+                                if (r.cs_pairing != mode || r.local_size[0] != 1 ||
+                                    r.local_size[1] != (flat ? 64 : 8) || r.local_size[2] != (flat ? 1 : 16))
+                                    fail("wide or uniform-Z geometry");
+                                const std::string dir = std::string(argv[ai]) + ".cache";
+                                NmAirCacheKey key{};
+                                NmAirCompiledShader warm{};
+                                if (nm_air_cache_compute_key(chips[0], &trial, &key) != NM_AIR_OK ||
+                                    !std::memcmp(&last, &key, sizeof(key)) ||
+                                    nm_air_cache_store(dir.c_str(), &key, &spec) < 0 ||
+                                    nm_air_cache_load(dir.c_str(), chips[0], &key, &warm) != NM_AIR_CACHE_HIT ||
+                                    warm.reflection.cs_pairing != mode) fail("packed cache identity");
+                                last = key;
+                                nm_air_shader_free(&warm);
+                                trial.flags = (trial.flags & ~NM_AIR_FLAG_ALIAS_VARIANT) | NM_AIR_FLAG_ALIAS_SAFE;
+                                NmAirCompiledShader safe{};
+                                if (nm_air_compile(comp[0], &trial, &safe) != NM_AIR_OK ||
+                                    safe.reflection.cs_pairing != mode || safe.reflection.cs_alias.reads)
+                                    fail("wide safe alias variant");
+                                nm_air_shader_free(&safe);
+                            }
+                            nm_air_shader_free(&spec);
+                        }
                     }
                     if (!std::strcmp(d.name, "regroup_quad_vec")) {
                         // The standalone entry path does not run the pairing scan.
@@ -333,6 +373,36 @@ int main(int argc, char **argv) {
                         warm.reflection.flags != a.reflection.flags ||
                         std::memcmp(&warm.reflection.cs_alias, &guard, sizeof(guard)))
                         fail("alias cache key / disk record");
+                    nm_air_shader_free(&warm);
+                    nm_air_shader_free(&fallback);
+                }
+                if (own && !std::strcmp(d.name, "loop_buffer_views")) {
+                    const auto &r = a.reflection;
+                    const auto &g = r.cs_alias;
+                    const char *mode = std::getenv("NM_AIR_CS_UNIFORM_LOADS");
+                    const bool enabled = !mode || mode[0] != '0';
+                    if (!r.cs_uniform_loads || !r.cs_divergent_loads ||
+                        g.ubo_views != (enabled ? 1u : 0u) || g.ssbo_views != (enabled ? 2u : 0u) ||
+                        g.view_slots != (enabled ? 0x30u : 0u) || r.pvtmem_size_bytes)
+                        fail("mixed loop views or counts");
+                    if (enabled && (!a.disasm_utf8 || !std::strstr(a.disasm_utf8, "ldc.u.offset0.4") ||
+                                    !std::strstr(a.disasm_utf8, "isam.v.")))
+                        fail("missing uniform or divergent load route");
+                    auto safe = req;
+                    safe.flags = (safe.flags & ~NM_AIR_FLAG_ALIAS_VARIANT) | NM_AIR_FLAG_ALIAS_SAFE;
+                    NmAirCompiledShader fallback{}, warm{};
+                    if (nm_air_compile(comp[0], &safe, &fallback) != NM_AIR_OK ||
+                        fallback.reflection.cs_alias.view_slots || fallback.reflection.cs_alias.reads)
+                        fail("view fallback still needs a guard");
+                    const std::string dir = std::string(argv[ai]) + ".cache";
+                    NmAirCacheKey key{};
+                    if (nm_air_cache_compute_key(chips[0], &req, &key) != NM_AIR_OK ||
+                        nm_air_cache_store(dir.c_str(), &key, &a) < 0 ||
+                        nm_air_cache_load(dir.c_str(), chips[0], &key, &warm) != NM_AIR_CACHE_HIT ||
+                        std::memcmp(&warm.reflection.cs_alias, &g, sizeof(g)) ||
+                        warm.reflection.cs_uniform_loads != r.cs_uniform_loads ||
+                        warm.reflection.cs_divergent_loads != r.cs_divergent_loads)
+                        fail("buffer view cache round trip");
                     nm_air_shader_free(&warm);
                     nm_air_shader_free(&fallback);
                 }

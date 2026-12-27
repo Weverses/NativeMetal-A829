@@ -295,6 +295,19 @@ kernel void thread_atomic_float(device const float *a [[buffer(0)]], device floa
     d[2] = atomic_load_explicit(&value, memory_order_relaxed);
 }
 
+// The first vote only feeds a discarded optimizer hint. The second
+// contributes to the output and must still exclude every regrouping.
+kernel void regroup_assume(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]],
+                           uint g [[threadgroup_position_in_grid]]) {
+    bool same = __metal_is_uniform((g & 1) != 0);
+    __builtin_assume(same);
+    out[p] = g;
+}
+kernel void regroup_vote(device uint *out [[buffer(0)]], uint p [[thread_position_in_grid]],
+                         uint g [[threadgroup_position_in_grid]]) {
+    out[p] = g + uint(__metal_is_uniform((p & 1) != 0));
+}
+
 // Logical 32-lane groups, including the CTAs that share a physical tile.
 kernel void regroup_ids(device uint *a [[buffer(0)]], device uint *out [[buffer(1)]],
                         uint3 p [[thread_position_in_grid]], uint3 n [[threads_per_grid]],
@@ -438,4 +451,19 @@ kernel void dispatched_group_counts(device uint2 *out [[buffer(0)]],
                                     uint simds [[dispatch_simdgroups_per_threadgroup]],
                                     ushort quads [[dispatch_quadgroups_per_threadgroup]]) {
     out[0] = uint2(simds, quads);
+}
+
+// A descriptor must be valid in both interpretations in the same dispatch:
+// varying and uniform uses share one source, as do a constant header and table.
+struct ViewTable { uint4 words[256]; };
+kernel void loop_buffer_views(device const uint4 *x [[buffer(0)]],
+                              constant ViewTable &t [[buffer(1)]],
+                              device uint4 *out [[buffer(2)]],
+                              constant uint &trips [[buffer(3)]],
+                              uint i [[thread_position_in_grid]]) {
+    uint4 sum = x[i & 255] ^ t.words[0];
+    for (uint k = 0; k < trips; ++k) {
+        sum = (sum ^ x[(k * 5) & 255]) + t.words[(k + i) & 255];
+    }
+    out[i] = sum;
 }

@@ -149,6 +149,7 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_needs_safe(id<MTLComputeCommandEncoder> encoder);
+extern "C" void nm_v2_host_test_desc_arena_poison_and_read(id<MTLCommandBuffer>, uint8_t **, uint64_t *);
 extern "C" void nm_v2_host_test_mark_simdgroups32(id<MTLFunction> fn);
 extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType,
                                                              const uint64_t slotMask[4], uint32_t maxSlot, BOOL fsUsesDescSet1);
@@ -1223,6 +1224,11 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     assert(mismatches == 0u);
     printf("PASS: library specialization cache hands out independent, complete clones\n");
 }
+static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    assert(iv != nullptr);
+    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
+}
 static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t len) {
     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
     if (!iv) fprintf(stderr, "missing ivar %s on %s\n", ivarName, class_getName(object_getClass(obj)));
@@ -2228,10 +2234,12 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     assert(pso && queue);
     const char *toggle = getenv("NM_CS_REGROUP");
     const bool on = !toggle || *toggle != '0';
+    id<MTLBuffer> viewInput = nil;
     auto check = [&](MTLSize grid, MTLSize requested, MTLSize chosen, bool uniform, bool indirect = false) {
         auto cb = [queue commandBuffer];
         auto e = [cb computeCommandEncoder];
         [e setComputePipelineState:pso];
+        if (viewInput) [e setBuffer:viewInput offset:0 atIndex:0];
         if (indirect) {
             uint32_t args[] = {0, 7, 3, 1};
             auto b = [dev newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
@@ -2293,6 +2301,9 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     // specializations; the compiler test checks actual IR and disk keys.
     const char *pair = getenv("NM_CS_PAIR32");
     const bool pairOn = !pair || *pair != '0';
+    const bool pairs64 = !getenv("NM_CS_PAIR64") || *getenv("NM_CS_PAIR64") != '0';
+    const bool four = !getenv("NM_CS_PACK4") || *getenv("NM_CS_PACK4") != '0';
+    const bool flat = getenv("NM_CS_UNIFORM_Z") && *getenv("NM_CS_UNIFORM_Z") == '1';
     auto prepare = [&](uint32_t mode, uint32_t regs, MTLSize shape, uint32_t axis) {
         auto ids = make_synthetic_ir3_function(dev, @"logical_ids", MTLFunctionTypeKernel);
         set_ivar_bytes(ids, "_csPairing", &mode, sizeof(mode));
@@ -2303,25 +2314,35 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
         set_ivar_bytes(pso, "_fullRegs", &regs, sizeof(regs));
         auto f = make_synthetic_ir3_function(dev, @"paired", MTLFunctionTypeKernel);
         auto v = [dev newComputePipelineStateWithFunction:f error:nullptr];
-        set_ivar_bytes(v, "_pairAxis", &axis, sizeof(axis));
+        set_ivar_bytes(v, "_pairMode", &axis, sizeof(axis));
         const uint64_t key = shape.width | (shape.height<<16) | (shape.depth<<32) | (uint64_t(axis)<<48);
         [(NSObject *)pso setValue:[@{@(key):v} mutableCopy] forKey:@"tpgSpecCache"];
+        return v;
     };
-    const MTLSize t{1,8,4}, z{1,8,8}, y{1,16,4};
-    prepare(NM_AIR_PAIR_ELIGIBLE, 32, z, 3);
-    check({1,1280,12}, t, pairOn ? z : t, true);   // two plus one
-    check({1,1280,12}, t, pairOn ? z : t, false);
-    check({1,1280,16}, t, pairOn ? z : t, true);
-    check({1,8,8}, t, pairOn ? z : t, true);       // even a tiny Z pair
+    const MTLSize t{1,8,4}, z{1,8,8}, y{1,16,4}, wide{1,8,16}, flatY{1,64,1};
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? t : z, flat ? 6 : 3);
+    check({1,1280,12}, t, pairOn ? (flat ? flatY : z) : t, true);
+    check({1,1280,12}, t, pairOn ? (flat ? flatY : z) : t, false);
     check({1,1279,12}, t, t, false);               // ragged logical grid
     check({0,0,0}, t, t, false, true);
     check({4,48,5}, {4,8,1}, {4,8,1}, true);     // no variant; no change to grid or last size
-    prepare(NM_AIR_PAIR_ELIGIBLE, 25, y, 2);
-    check({1,1024,4}, t, pairOn ? y : t, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, z, 3);
+    check({1,8,8}, t, pairOn ? z : t, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? t : four ? wide : z, flat ? 6 : four ? 11 : 3);
+    for (NSUInteger n : {16u, 20u, 24u, 28u, 128u})
+        check({1,384,n}, t, pairOn ? (flat ? flatY : four ? wide : z) : t, n != 24);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? z : wide, flat ? 6 : 3);
+    check({1,384,40}, z, pairs64 ? (flat ? flatY : wide) : z, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 12, {128,1,1}, 1);
+    check({8256,1,1}, {64,1,1}, pairs64 ? MTLSizeMake(128,1,1) : MTLSizeMake(64,1,1), false);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 12, {8,16,1}, 2);
+    check({64,136,1}, {8,8,1}, pairs64 ? MTLSizeMake(8,16,1) : MTLSizeMake(8,8,1), true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 25, flat ? t : y, flat ? 6 : 2);
+    check({1,1024,4}, t, pairOn ? (flat ? flatY : y) : t, true);
     check({1,1032,4}, t, t, true);
-    check({1,256,4}, t, t, true);
-    prepare(NM_AIR_PAIR_ELIGIBLE, 32, y, 2);
-    check({1,768,4}, t, pairOn ? y : t, false);
+    check({1,256,4}, t, pairOn && flat ? flatY : t, true);
+    prepare(NM_AIR_PAIR_ELIGIBLE, 32, flat ? t : y, flat ? 6 : 2);
+    check({1,768,4}, t, pairOn ? (flat ? flatY : y) : t, false);
     check({1,864,4}, t, t, true);
     prepare(NM_AIR_PAIR_QUADS, 21, y, 2);
     check({1,768,4}, t, t, false);                // would interleave the halves
@@ -2334,6 +2355,25 @@ static void test_regroup_direct_grid(id<MTLDevice> dev) {
     check({2080,1,1}, {32,1,1}, pairOn ? MTLSizeMake(64,1,1) : MTLSizeMake(32,1,1), true);
     prepare(NM_AIR_PAIR_ELIGIBLE, 8, {8,8,1}, 1);
     check({480,8,1}, q, q, true);                 // not a line
+    if (getenv("NM_CS_UNIFORM_Z") && !strcmp(getenv("NM_CS_UNIFORM_Z"), "auto")) {
+        auto trial = prepare(NM_AIR_PAIR_ELIGIBLE, 32, t, NM_AIR_PAIR_UNIFORM_Z);
+        const uint32_t varying = 28, fixed = 16, remaining = 12;
+        set_ivar_bytes(pso, "_divergentLoads", &varying, sizeof(varying));
+        set_ivar_bytes(trial, "_uniformLoads", &fixed, sizeof(fixed));
+        set_ivar_bytes(trial, "_divergentLoads", &remaining, sizeof(remaining));
+        NmAirCsAlias guard{};
+        guard.mode = NM_AIR_FLAG_ALIAS_VARIANT;
+        guard.ubo_views = 1;
+        guard.view_slots = 4;
+        set_ivar_bytes(trial, "_alias", &guard, sizeof(guard));
+        viewInput = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        check({1,384,8}, t, pairOn ? flatY : t, true);
+        viewInput = [dev newBufferWithLength:0x80000 options:MTLResourceStorageModeShared];
+        check({1,384,8}, t, t, true); // view too large, ordinary pair not cached
+        viewInput = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        set_ivar_bytes(trial, "_divergentLoads", &varying, sizeof(varying));
+        check({1,384,8}, t, t, false); // no reduction in divergent loads
+    }
     printf("PASS: direct grid regroup %s, PM4 local/last sizes, offsets, exact coverage and indirect exclusion\n", on?"on":"off");
 }
 
@@ -3991,6 +4031,49 @@ static void test_guarded_buffer_dispatch(id<MTLDevice> dev) {
     auto q = [dev newCommandQueue];
     auto cb = [q commandBuffer];
     auto e = [cb computeCommandEncoder];
+    // Alternate descriptors have their own guard even without alias pairs.
+    auto viewed = make("view_range", 0);
+    NmAirCsAlias views{};
+    views.mode = NM_AIR_FLAG_ALIAS_VARIANT;
+    views.ubo_views = 1;
+    views.view_slots = 4;
+    set_ivar_bytes(viewed, "_alias", &views, sizeof(views));
+    [e setComputePipelineState:viewed];
+    assert(nm_v2_host_test_needs_safe(e));
+    auto large = [dev newBufferWithLength:0x80000 options:MTLResourceStorageModeShared];
+    [e setBuffer:large offset:0 atIndex:0];
+    assert(nm_v2_host_test_needs_safe(e)); // one vec4 over the descriptor limit
+    [e setBufferOffset:16 atIndex:0];
+    assert(!nm_v2_host_test_needs_safe(e)); // exactly 0x7fff vec4
+    [e setBufferOffset:20 atIndex:0];
+    assert(nm_v2_host_test_needs_safe(e)); // short enough but not aligned
+    [e setBufferOffset:large.length atIndex:0];
+    assert(nm_v2_host_test_needs_safe(e));
+    const uint32_t bytes[] = {11, 22, 33, 44};
+    [e setBytes:bytes length:sizeof(bytes) atIndex:0];
+    assert(!nm_v2_host_test_needs_safe(e));
+    [e setBuffer:b offset:0 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    uint8_t *arena = nullptr;
+    uint64_t end = 0;
+    nm_v2_host_test_desc_arena_poison_and_read(cb, &arena, &end);
+    assert(arena && end >= 3 * 64);
+    // The first slice of this command buffer need not start at zero in
+    // the shared chunk. The local cursor points just past that slice.
+    uint64_t cursor;
+    get_ivar_bytes(cb, "_cbDescLocalCur", &cursor, sizeof(cursor));
+    if (cursor) {
+        assert(cursor >= end);
+        uint32_t high;
+        memcpy(&high, arena + cursor - end + 2 * 64 + 4, sizeof(high));
+        assert((high >> 17) == 1); // slot 2, one uint4 in the UBO size field
+    } else {
+        assert(end >= 4096); // page-aligned slices bypass the local cursor
+    }
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    cb = [q commandBuffer];
+    e = [cb computeCommandEncoder];
     [e setComputePipelineState:known];
     [e setBuffer:a offset:0 atIndex:0];
     assert(nm_v2_host_test_needs_safe(e)); // unbound destination
@@ -5217,11 +5300,6 @@ static void test_r13_compute_bindless_skip_and_async_gl_commit(id<MTLDevice> dev
 }
 
 
-static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t len) {
-    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
-    assert(iv != nullptr);
-    memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
-}
 
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
     NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
