@@ -45,8 +45,10 @@ No hardware performance counter selection is required.
 ## Phases and interpretation
 
 By default an idle gap **over one second** between the last completion and
-the next commit starts a phase. To use your program's log instead, pass
-`--phases starts.txt`, with increasing Unix seconds and names, e.g.:
+the next commit starts a phase. Pass `--phases run.log` for a program log
+with lines like `[4729.096] Running Warm-up` timestamped in **uptime seconds**
+(`CLOCK_UPTIME_RAW`). Other output in that log is ignored. Alternatively
+pass `--phases starts.txt` with increasing **Unix seconds** and names, e.g.:
 
 ```text
 1798300000.012 Warm-up

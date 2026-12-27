@@ -57,6 +57,9 @@ class Report(unittest.TestCase):
             self.assertIn("Phase First phase: 3.000 ms wall | 1 commit | 333.3 commits/s", out)
             self.assertIn("GPU busy 2.000 ms (66.67%)", out)
             self.assertIn("Phase Second: 1007.000 ms wall | 2 commits", out)
+            marks.write_text("output\n[0.100]   Running First phase\n[0.250] ready\n[1.103] Running Second\n")
+            self.assertEqual(r.read_phases(marks, 1700000000 * r.SECOND),
+                             [(100 * MS, "First phase"), (1103 * MS, "Second")])
             with path.open("ab") as f:
                 f.write(b"!")
             with self.assertRaisesRegex(ValueError, "truncated record"):

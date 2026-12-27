@@ -8,6 +8,7 @@ from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
 from pathlib import Path
+import re
 import struct
 from typing import NamedTuple
 
@@ -143,15 +144,26 @@ def read_trace(path):
 
 def read_phases(path, epoch):
     markers = []
-    for n, line in enumerate(path.read_text().splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        try:
-            seconds, name = line.split(maxsplit=1)
-            start = int(Decimal(seconds) * SECOND) - epoch
-        except (ValueError, InvalidOperation, OverflowError) as exc:
-            raise ValueError(f"{path}:{n}: expected Unix seconds and a name") from exc
+    lines = path.read_text(errors="replace").splitlines()
+    # A timestamped program log uses the same CLOCK_UPTIME_RAW as the driver.
+    running = re.compile(r"^\[\s*(\d+(?:\.\d+)?)\]\s+Running\s+(.+?)\s*$")
+    log = any(running.match(line) for line in lines)
+    for n, line in enumerate(lines, 1):
+        if log:
+            match = running.match(line)
+            if not match:
+                continue
+            seconds, name = match.groups()
+            start = int(Decimal(seconds) * SECOND)
+        else:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                seconds, name = line.split(maxsplit=1)
+                start = int(Decimal(seconds) * SECOND) - epoch
+            except (ValueError, InvalidOperation, OverflowError) as exc:
+                raise ValueError(f"{path}:{n}: expected Unix seconds and a name") from exc
         if markers and start <= markers[-1][0]:
             raise ValueError(f"{path}:{n}: phase times must increase")
         markers.append((start, name))
@@ -291,7 +303,7 @@ def report_pipelines(rows, capture):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
-    parser.add_argument("--phases", type=Path, help="one 'Unix_seconds phase name' per line, in time order")
+    parser.add_argument("--phases", type=Path, help="Unix_seconds name list or [uptime_seconds] Running name log")
     args = parser.parse_args()
     try:
         capture = read_profile(args.trace)
