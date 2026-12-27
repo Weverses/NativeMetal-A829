@@ -186,3 +186,12 @@ kernel void integer_wide(device const ulong2 *a [[buffer(0)]], device ulong2 *d 
     d[0] = mulhi(a[0], a[1]); d[1] = madsat(a[0], a[1], a[2]);
     d[2] = addsat(a[0], a[1]); d[3] = subsat(a[0], a[1]);
 }
+
+kernel void bfloat_convert(device const ulong4 *a [[buffer(0)]], device const float4 *x [[buffer(1)]],
+                           device bfloat4 *d [[buffer(2)]], device int4 *i [[buffer(3)]]) {
+    d[0] = bfloat4(a[0]); d[1] = bfloat4(long4(a[1])); d[2] = bfloat4(x[0]);
+    i[0] = int4(d[0] + d[2]);
+}
+kernel void bfloat_multiply_add(device const bfloat *a [[buffer(0)]], device bfloat *d [[buffer(1)]]) {
+    d[0] = a[0] * a[1] + a[2];
+}

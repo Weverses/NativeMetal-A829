@@ -2788,6 +2788,31 @@ private:
         return nir_u2u16(&b_, nir_bcsel(&b_, is_nan, nan16, res16));
     }
 
+    // Keep the top eight bits, one round bit and a sticky bit. Converting
+    // directly via rounded f32 can turn a near tie into a tie for wide ints.
+    nir_def *integer_to_bf16(nir_def *v, bool sign) {
+        if (v->bit_size == 1) {
+            nir_def *f = nir_b2f32(&b_, v);
+            return f32_to_bf16(sign ? nir_fneg(&b_, f) : f);
+        }
+        if (v->bit_size <= 16)
+            return f32_to_bf16(sign ? nir_i2f32(&b_, v) : nir_u2f32(&b_, v));
+        nir_def *mag = sign ? nir_iabs(&b_, v) : v;
+        nir_def *msb = nir_ufind_msb(&b_, nir_u2u32(&b_, mag));
+        if (v->bit_size == 64) {
+            nir_def *hi = nir_u2u32(&b_, nir_ushr_imm(&b_, mag, 32));
+            msb = nir_bcsel(&b_, nir_ine_imm(&b_, hi, 0),
+                            nir_iadd_imm(&b_, nir_ufind_msb(&b_, hi), 32), msb);
+        }
+        nir_def *shift = nir_imax(&b_, nir_iadd_imm(&b_, msb, -9), nir_imm_int(&b_, 0));
+        nir_def *top = nir_ushr(&b_, mag, shift);
+        nir_def *lost = nir_ine(&b_, nir_ishl(&b_, top, shift), mag);
+        nir_def *jam = nir_ior(&b_, nir_u2u32(&b_, top), nir_b2i32(&b_, lost));
+        nir_def *f = nir_iadd(&b_, nir_u2f32(&b_, jam), nir_ishl_imm(&b_, shift, 23));
+        if (sign) f = nir_bcsel(&b_, nir_ilt_imm(&b_, v, 0), nir_fneg(&b_, f), f);
+        return f32_to_bf16(f);
+    }
+
     uint32_t nir_bit_size_for_scalar(const AirType &t) const {
         switch (t.kind) {
             case TypeKind::BFloat16: return 16u;
@@ -6392,18 +6417,14 @@ private:
             case 4: // FPToSI
                 out.ssa = nir_f2iN(&b_, src_is_bf16 ? bf16_to_f32(s) : s, dbs);
                 return true;
-            case 5: { // UIToFP
-                nir_def *fpv = (sbs == 1) ? nir_b2fN(&b_, s, dst_is_bf16 ? 32u : dbs)
-                                          : nir_u2fN(&b_, s, dst_is_bf16 ? 32u : dbs);
-                out.ssa = dst_is_bf16 ? f32_to_bf16(fpv) : fpv;
+            case 5: // UIToFP
+                out.ssa = dst_is_bf16 ? integer_to_bf16(s, false) :
+                          (sbs == 1) ? nir_b2fN(&b_, s, dbs) : nir_u2fN(&b_, s, dbs);
                 return true;
-            }
-            case 6: { // SIToFP
-                nir_def *fpv = (sbs == 1) ? nir_fneg(&b_, nir_b2fN(&b_, s, dst_is_bf16 ? 32u : dbs))
-                                          : nir_i2fN(&b_, s, dst_is_bf16 ? 32u : dbs);
-                out.ssa = dst_is_bf16 ? f32_to_bf16(fpv) : fpv;
+            case 6: // SIToFP
+                out.ssa = dst_is_bf16 ? integer_to_bf16(s, true) :
+                          (sbs == 1) ? nir_fneg(&b_, nir_b2fN(&b_, s, dbs)) : nir_i2fN(&b_, s, dbs);
                 return true;
-            }
             case 7: { // FPTrunc
                 if (dst_is_bf16) out.ssa = src_is_bf16 ? s : f32_to_bf16(s);
                 else if (src_is_bf16) { nir_def *f32 = bf16_to_f32(s); out.ssa = (dbs == 32u) ? f32 : nir_f2fN(&b_, f32, dbs); }
@@ -6481,8 +6502,12 @@ private:
             return bw;
         };
         const uint32_t dbs = parse_bits(dty);
-        nir_def *x = src;
+        nir_def *x = contains(parts[5], "bf16") ? bf16_to_f32(src) : src;
 
+        if (dcls == "f" && contains(dty, "bf16")) {
+            if (rmode != RoundMode::None && rmode != RoundMode::Rte) return nullptr;
+            return scls == "f" ? f32_to_bf16(x) : integer_to_bf16(x, scls == "s");
+        }
         if (dcls == "f") {
             if (scls == "f") {
                 return (x->bit_size == dbs) ? x : nir_f2fN(&b_, x, dbs);
@@ -7575,7 +7600,17 @@ private:
                 any_bf16 = is_bf16_type(args[i].type_id);
             }
             if (any_bf16) {
+                if (starts_with(name, "llvm.fmuladd.") && is_bf16_type(inst.type_id) &&
+                    args.size() == 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
+                    // fmuladd permits two rounded operations; do not apply
+                    // this expansion to llvm.fma, which requires fusion.
+                    nir_def *prod = nir_fmul(&b_, bf16_to_f32(args[0].ssa), bf16_to_f32(args[1].ssa));
+                    nir_def *rounded = bf16_to_f32(f32_to_bf16(prod));
+                    out.ssa = f32_to_bf16(nir_fadd(&b_, rounded, bf16_to_f32(args[2].ssa)));
+                    return true;
+                }
                 const bool bf16_aware =
+                    starts_with(name, "air.convert.") ||
                     starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
                     starts_with(name, "llvm.assume") || starts_with(name, "llvm.experimental.noalias") ||
                     starts_with(name, "air.alias") ||
