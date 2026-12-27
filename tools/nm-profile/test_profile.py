@@ -54,13 +54,56 @@ class Report(unittest.TestCase):
                     f.write(r.RECORD.pack(*b._replace(start=b.start * 12 // 625, end=b.end * 12 // 625)))
             self.assertEqual(r.read_trace(path)[0], rows)
             out = subprocess.check_output([sys.executable, r.__file__, path, "--phases", marks], text=True)
-            self.assertIn("Phase First phase: 3.000 ms wall | 1 commits | 333.3 commits/s", out)
+            self.assertIn("Phase First phase: 3.000 ms wall | 1 commit | 333.3 commits/s", out)
             self.assertIn("GPU busy 2.000 ms (66.67%)", out)
             self.assertIn("Phase Second: 1007.000 ms wall | 2 commits", out)
             with path.open("ab") as f:
                 f.write(b"!")
             with self.assertRaisesRegex(ValueError, "truncated record"):
                 r.read_trace(path)
+
+    def test_exact_top_twenty_and_grids(self):
+        # Two phases. Repeated pipeline 21 wins the first; the smallest
+        # of 21 pipelines is omitted but still counts towards the denominator.
+        def frame(kind, data):
+            return r.FRAME.pack(kind, len(data)) + data
+
+        data = bytearray(r.HEADER.pack(b"NMPROF2", 19_200_000, 0, 0))
+        for i in range(1, 22):
+            data += frame(2, r.PIPELINE.pack(i, *range(1, 17)) + f"kernel_{i:02}".encode())
+        def add(cb, ids, base, ms):
+            raw = bytearray()
+            tick = base + 1
+            for i in ids:
+                length = i * 192
+                indirect = int(i == 21 and tick == base + 1)
+                grid = 3 if indirect else 61
+                raw += r.DISPATCH.pack(i, tick, tick + length, grid, 2, 1, 32, 1, 1, indirect, 0)
+                tick += length + 10
+            b = r.RECORD.pack(cb, ms*MS, ms*MS, base, tick, (ms+5)*MS, len(ids), 0, 0, 0, r.SAMPLED, 1)
+            return frame(1, b + raw)
+        data += add(1, [21] + list(range(1, 22)), 19200, 1)
+        data += add(2, [1], 19200 * 2001, 2001)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "trace"
+            path.write_bytes(data)
+            out = subprocess.check_output([sys.executable, r.__file__, path], text=True)
+            one, two = out.split("Phase 2:")
+            self.assertIn("serialized dispatches", one)
+            self.assertEqual(one.count("µs/call"), 20)
+            self.assertNotIn("kernel_01", one)
+            self.assertIn("16.67%", one)
+            self.assertLess(one.index("kernel_21"), one.index("kernel_20"))
+            self.assertIn("210.000 µs/call  p000021 kernel_21", one)
+            self.assertIn("grid 96×2×1  tg 32×1×1 indirect", one)
+            self.assertIn("grid 61×2×1", one)
+            self.assertIn("spill 5 B  const 6 vec4", one)
+            self.assertIn("isam 7  isam.v 8  ldib 9  ldg 10  ldl/stl 11/12  stib/stg 13/14  (sy) 15  (ss) 16", one)
+            self.assertIn("100.00%", two)
+            self.assertIn("kernel_01", two)
+            path.write_bytes(data[:-1])
+            with self.assertRaisesRegex(ValueError, "truncated frame"):
+                r.read_profile(path)
 
     def test_reject_lost_or_partial_capture(self):
         with tempfile.TemporaryDirectory() as d:
@@ -74,10 +117,12 @@ class Report(unittest.TestCase):
 
 @unittest.skipUnless(HOST, "needs the mock front end")
 class Capture(unittest.TestCase):
-    def capture(self, case, enabled=True):
+    def capture(self, case, enabled=True, exact=False):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "capture"
             env = dict(os.environ, NM_V2_MOCK_DEVICE="a829", NMV2_OBJC_TEST_FILTER=case)
+            env.pop("NM_PROFILE_DISASM", None)
+            env["NM_PROFILE_LEVEL"] = "2" if exact else "1"
             if enabled:
                 env["NM_PROFILE"] = str(path)
             else:
@@ -87,10 +132,21 @@ class Capture(unittest.TestCase):
             if not enabled:
                 self.assertFalse(path.exists())
                 return
-            rows, _ = r.read_trace(path)
+            trace = r.read_profile(path)
+            self.assertEqual(trace.exact, exact)
+            rows = trace.rows
             # Mock transport retires a NOP. Never invent timestamps from the host.
             self.assertTrue(all(not b.start and not b.end and b.status != r.SAMPLED for b in rows))
-            return rows
+            return trace if exact else rows
+
+    def test_exact_direct_indirect_and_reuse(self):
+        trace = self.capture("r13_compute_bindless", exact=True)
+        self.assertEqual([name for name, _ in trace.pipelines.values()], ["test_r13_cs"])
+        self.assertEqual([len(trace.dispatches[i]) for i in range(1, 4)], [10, 3, 1])
+        steps = trace.dispatches[2]
+        self.assertEqual([d.indirect for d in steps], [False, True, False])
+        self.assertEqual(steps[0].grid, (64, 1, 1))
+        self.assertTrue(all(d.group == (64, 1, 1) and not d.start and not d.end for d in steps))
 
     def test_batches_and_disabled_path(self):
         self.capture("r14_batched_indexed", enabled=False)
