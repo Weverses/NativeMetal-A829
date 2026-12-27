@@ -742,6 +742,7 @@ public:
 
         // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
         if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
+        if (entry_.stage == AirStage::Compute) finalize_compute_grid();
 
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
@@ -3309,6 +3310,71 @@ private:
         return nir_vec(&b_, lanes, target_comps);
     }
 
+    // All linked bodies are now in the NIR. Keep the two Metal grid values
+    // distinct until this point: after expanding them a workgroup ID or
+    // local ID in the shader would be indistinguishable from our own.
+    void finalize_compute_grid() {
+        bool independent = b_.shader->info.workgroup_size_variable &&
+            !meta_.uses_subgroups && !meta_.uses_simdgroup_matrix && !meta_.uses_shared_mem &&
+            !b_.shader->info.shared_size && !imageblock_stride_ && !meta_.has_imageblock_write &&
+            opts_.visible_function_tables.empty();
+        for (const auto &arg : entry_.inputs) {
+            if (arg.kind == AirArgKind::Imageblock || arg.kind == AirArgKind::VisibleFunctionTable)
+                independent = false;
+        }
+        nir_foreach_function_impl (impl, b_.shader) {
+            bool changed = false;
+            nir_foreach_block (block, impl) {
+                nir_foreach_instr_safe (instr, block) {
+                    if (instr->type == nir_instr_type_call || instr->type == nir_instr_type_cmat_call)
+                        independent = false;
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    auto *intr = nir_instr_as_intrinsic(instr);
+                    if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP)) independent = false;
+                    switch (intr->intrinsic) {
+                    case nir_intrinsic_load_local_invocation_id:
+                    case nir_intrinsic_load_local_invocation_index:
+                    case nir_intrinsic_load_workgroup_id:
+                    case nir_intrinsic_load_workgroup_index:
+                    case nir_intrinsic_load_workgroup_size:
+                    case nir_intrinsic_load_base_workgroup_id:
+                    case nir_intrinsic_load_num_workgroups:
+                    case nir_intrinsic_load_subgroup_id:
+                    case nir_intrinsic_load_subgroup_invocation:
+                    case nir_intrinsic_load_subgroup_size:
+                    case nir_intrinsic_load_num_subgroups:
+                    case nir_intrinsic_load_shared:
+                    case nir_intrinsic_store_shared:
+                    case nir_intrinsic_shared_atomic:
+                    case nir_intrinsic_shared_atomic_swap:
+                    case nir_intrinsic_barrier:
+                        independent = false;
+                        break;
+                    case nir_intrinsic_load_global_invocation_id: {
+                        b_.cursor = nir_before_instr(instr);
+                        nir_def *base = scale_workgroups(nir_load_workgroup_id(&b_));
+                        nir_def_replace(&intr->def, nir_iadd(&b_, base, nir_load_local_invocation_id(&b_)));
+                        changed = true;
+                        break;
+                    }
+                    case nir_intrinsic_load_global_size: {
+                        b_.cursor = nir_before_instr(instr);
+                        // DP base_group carries the exact dispatchThreads extent, not a position offset.
+                        nir_def *exact = nir_load_base_workgroup_id(&b_, 32);
+                        nir_def *full = scale_workgroups(nir_load_num_workgroups(&b_));
+                        nir_def_replace(&intr->def, nir_bcsel(&b_, nir_ine_imm(&b_, exact, 0), exact, full));
+                        changed = true;
+                        break;
+                    }
+                    default: break;
+                    }
+                }
+            }
+            nir_progress(changed, impl, nir_metadata_control_flow);
+        }
+        meta_.group_independent = independent;
+    }
+
     nir_def *scale_workgroups(nir_def *groups) {
         // Only the local size is bounded (at most 1024). Keep the group ID
         // or count full-width and let fixed sizes fold to shifts as before.
@@ -3892,13 +3958,9 @@ private:
                 av.ssa = (nc < 4u) ? nir_channels(&b_, &tex->def, (1u << nc) - 1u) : &tex->def;
                 break;
             }
-            case AirArgKind::ThreadPosInGrid: {
-                nir_def *gid = nir_iadd(&b_,
-                                        scale_workgroups(nir_load_workgroup_id(&b_)),
-                                        nir_load_local_invocation_id(&b_));
-                av.ssa = cast_sysval_to_type(gid, tid);
+            case AirArgKind::ThreadPosInGrid:
+                av.ssa = cast_sysval_to_type(nir_load_global_invocation_id(&b_, 32), tid);
                 break;
-            }
             case AirArgKind::ThreadPosInThreadgroup:
                 av.ssa = cast_sysval_to_type(nir_load_local_invocation_id(&b_), tid);
                 break;
@@ -3974,13 +4036,9 @@ private:
                 av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), tid);
                 break;
             }
-            case AirArgKind::GridSize: {
-                nir_def *bg = nir_load_base_workgroup_id(&b_, 32);
-                nir_def *uniform_grid = scale_workgroups(nir_load_num_workgroups(&b_));
-                nir_def *grid_sz = nir_bcsel(&b_, nir_ine_imm(&b_, bg, 0), bg, uniform_grid);
-                av.ssa = cast_sysval_to_type(grid_sz, tid);
+            case AirArgKind::GridSize:
+                av.ssa = cast_sysval_to_type(nir_load_global_size(&b_, 32), tid);
                 break;
-            }
             case AirArgKind::VertexInput: {
                 uint32_t nc = 1, bs = 32;
                 bool fp = false;
@@ -9171,8 +9229,7 @@ private:
             nir_def *res32 = nullptr;
             if (starts_with(op, "air.get_global_id.")) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
-                nir_def *gid = nir_iadd(&b_, scale_workgroups(nir_load_workgroup_id(&b_)),
-                                        nir_load_local_invocation_id(&b_));
+                nir_def *gid = nir_load_global_invocation_id(&b_, 32);
                 res32 = pick_dim(gid, 0u);
             } else if (starts_with(op, "air.get_local_id.")) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
@@ -9197,8 +9254,7 @@ private:
             } else if (starts_with(op, "air.get_local_linear_id")) {
                 res32 = nir_load_local_invocation_index(&b_);
             } else {
-                nir_def *gid = nir_iadd(&b_, scale_workgroups(nir_load_workgroup_id(&b_)),
-                                        nir_load_local_invocation_id(&b_));
+                nir_def *gid = nir_load_global_invocation_id(&b_, 32);
                 nir_def *gs = scale_workgroups(nir_load_num_workgroups(&b_));
                 nir_def *gx = nir_channel(&b_, gid, 0);
                 nir_def *gy = nir_channel(&b_, gid, 1);

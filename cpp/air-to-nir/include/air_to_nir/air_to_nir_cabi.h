@@ -109,6 +109,7 @@ enum NmAirReflectionFlags {
     /* Upstream's bits 23 and 24 are taken above, so these two of the Gen8 port moved here. */
     NM_AIR_REFL_PREAMBLE_CONSTS        = 1u << 29, /* load_shader_consts_via_preamble (immediates embedded in IR3 bin) */
     NM_AIR_REFL_QCTDD10982019_PVTMEM2X = 1u << 30, /* A830 erratum: double per-SP pvtmem size in per-wave layout */
+    NM_AIR_REFL_CS_GROUP_INDEPENDENT   = 1u << 31, /* driver may retile a direct grid */
 };
 
 typedef enum NmAirBindingKind {

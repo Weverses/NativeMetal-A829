@@ -128,6 +128,7 @@ struct LoweredReflectionMeta {
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
+    bool group_independent = false;
     bool has_imageblock_write = false;
     bool uses_simdgroup_matrix = false;
     // Every buffer argument is marked as not overlapping any other: a buffer the kernel only reads cannot change while it runs.
