@@ -34,7 +34,7 @@ constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN |
-    NM_AIR_FLAG_BINNING_PASS;
+    NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -382,6 +382,10 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.cs_wgid_constid);
     put_u32(b, r.cs_wgsize_constid);
     put_u32(b, r.cs_num_workgroups_constid);
+    put_u32(b, r.cs_alias.mode);
+    put_u32(b, r.cs_alias.reads);
+    put_u32(b, r.cs_alias.writes);
+    for (uint32_t extent : r.cs_alias.extent) put_u32(b, extent);
 
     put_u32(b, r.vs_vertex_id_regid);
     put_u32(b, r.vs_instance_id_regid);
@@ -456,7 +460,13 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
          rd.get_u32(r.constant_data_size);
 
     ok = ok && rd.get_u32(r.cs_local_id_regid) && rd.get_u32(r.cs_wgid_constid) &&
-         rd.get_u32(r.cs_wgsize_constid) && rd.get_u32(r.cs_num_workgroups_constid);
+         rd.get_u32(r.cs_wgsize_constid) && rd.get_u32(r.cs_num_workgroups_constid) &&
+         rd.get_u32(r.cs_alias.mode) && rd.get_u32(r.cs_alias.reads) && rd.get_u32(r.cs_alias.writes);
+    if ((r.cs_alias.mode != 0 && r.cs_alias.mode != NM_AIR_FLAG_ALIAS_SAFE && r.cs_alias.mode != NM_AIR_FLAG_ALIAS_VARIANT) ||
+        (r.cs_alias.mode != NM_AIR_FLAG_ALIAS_VARIANT && r.cs_alias.reads) ||
+        (r.cs_alias.reads & r.cs_alias.writes) || ((r.cs_alias.reads | r.cs_alias.writes) >> 31) ||
+        !!r.cs_alias.reads != !!r.cs_alias.writes) return false;
+    for (auto &extent : r.cs_alias.extent) ok = ok && rd.get_u32(extent);
 
     ok = ok && rd.get_u32(r.vs_vertex_id_regid) && rd.get_u32(r.vs_instance_id_regid) &&
          rd.get_u32(r.vs_pos_regid) && rd.get_u32(r.vs_psize_regid) &&

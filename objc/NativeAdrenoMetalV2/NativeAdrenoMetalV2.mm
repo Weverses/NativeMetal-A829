@@ -10380,6 +10380,12 @@ struct NMV2ArgBufTable {
     NSMutableDictionary<NSNumber *, id> *_tpgSpecCache;
     NMV2Lock _lock;
     BOOL _isTpgSpecialized;
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+    NmAirCsAlias _alias;
+    dispatch_once_t _aliasSafeOnce;
+    NMV2ComputePipelineState *_aliasSafePipeline;
+    NSError *_aliasSafeError;
+#endif
 }
 @property(readonly, nullable) NSString *label;
 - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
@@ -11429,6 +11435,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     uint32_t _lastDpWords[12];
     uint32_t _csBufMask;
     uint32_t _csDirtyBufMask;
+    __unsafe_unretained NMV2ComputePipelineState *_aliasCheckedPipeline;
+    BOOL _aliasOverlap;
     uint64_t _csTexMaskLo;
     uint64_t _csTexMaskHi;
     uint16_t _csSampMask;
@@ -11641,6 +11649,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                  preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                          aliasSafe:(BOOL)aliasSafe
                                                               error:(NSError **)error;
 @end
 
@@ -17418,7 +17427,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           uint32_t rasterSampleCount = 1u,
                                           const uint32_t *localSizeOverride = nullptr,
                                           NSArray *preloadedLibraries = nil,
-                                          uint32_t extraAirFlags = 0u) {
+                                          uint32_t extraAirFlags = 0u,
+                                          BOOL aliasSafe = NO) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -17503,6 +17513,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             req.function_name = bundle.internNS(entrySym);
         }
         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | (extraAirFlags & NM_AIR_FLAG_SAFE_CONSTLEN);
+        static const bool aliasVariants = [] {
+            const char *e = getenv("NM_AIR_ALIAS_VARIANTS");
+            return !e || e[0] != '0';
+        }();
+        if (aliasVariants && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID &&
+            fn->_functionType == MTLFunctionTypeKernel)
+            req.flags |= aliasSafe ? NM_AIR_FLAG_ALIAS_SAFE : NM_AIR_FLAG_ALIAS_VARIANT;
         const BOOL singleSampleMode = nm_v2_single_sample_enabled(st ? st->_devInfo.chip_id : 0u);
         if (singleSampleMode) {
             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
@@ -20015,6 +20032,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                     preloadedLibraries:_preloadedLibraries
                                                                  label:_label
                                                      localSizeOverride:ls
+                                                             aliasSafe:NO
                                                                  error:&specErr];
     NMV2ComputePipelineState *result =
         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
@@ -27946,6 +27964,55 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 @end
 
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+// Compare the descriptor addresses, not object identity: heap views can share
+// a BO. Host imports can also have two GPU VAs for one physical range.
+static bool nm_v2_alias_overlap(NMV2ComputeCommandEncoder *enc, const NmAirCsAlias &guard) {
+    for (uint32_t reads = guard.reads; reads; reads &= reads - 1) {
+        const unsigned r = __builtin_ctz(reads);
+        __unsafe_unretained NMV2Buffer *a = enc->_boundBuffers[r];
+        for (uint32_t writes = guard.writes; writes; writes &= writes - 1) {
+            const unsigned w = __builtin_ctz(writes);
+            __unsafe_unretained NMV2Buffer *b = enc->_boundBuffers[w];
+            // Missing bindings and non-buffer slots are never proof of disjointness.
+            if (!a || !b || !a->_res.gpu_va || !b->_res.gpu_va) return true;
+            const uint64_t ao = enc->_boundOffsets[r], bo = enc->_boundOffsets[w];
+            if (ao >= a->_length || bo >= b->_length) return true;
+            const uint64_t an = guard.extent[r] ?: (a->_length - ao);
+            const uint64_t bn = guard.extent[w] ?: (b->_length - bo);
+            if (an > a->_length - ao || bn > b->_length - bo) return true;
+            if (a == b && (!guard.extent[r] || !guard.extent[w])) return true;
+            if (nm_v2_u64_ranges_overlap(a->_res.gpu_va + ao, an, b->_res.gpu_va + bo, bn)) return true;
+            // A NoCopy view of an owned buffer's contents may get a second
+            // GPU mapping. Only the imported side has a physical range record.
+            if (a->_res.cpu_ptr && b->_res.cpu_ptr &&
+                nm_v2_u64_ranges_overlap((uintptr_t)a->_res.cpu_ptr + ao, an,
+                                         (uintptr_t)b->_res.cpu_ptr + bo, bn)) return true;
+            if (a->_physRange.byteExtent && b->_physRange.byteExtent) {
+                NMV2PhysRange ar{}, br{};
+                if (!nm_v2_buffer_sub_phys_range(a, ao, an, &ar) ||
+                    !nm_v2_buffer_sub_phys_range(b, bo, bn, &br) ||
+                    nm_v2_phys_ranges_may_overlap(ar, br)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePipelineState *pipeline) {
+    if (!pipeline->_alias.reads) return false;
+    if (enc->_aliasCheckedPipeline != pipeline) {
+        enc->_aliasOverlap = nm_v2_alias_overlap(enc, pipeline->_alias);
+        enc->_aliasCheckedPipeline = pipeline;
+        if (nm_v2_log_cache_enabled()) {
+            nm_v2_diag_logf("CS-ALIAS reads=%08x writes=%08x safe=%d",
+                            pipeline->_alias.reads, pipeline->_alias.writes, enc->_aliasOverlap);
+        }
+    }
+    return enc->_aliasOverlap;
+}
+#endif
+
 @implementation NMV2ComputeCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -28071,6 +28138,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     _pipeline = pso;
+    _aliasCheckedPipeline = nil;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     if (pso->_pvtmemBO) {
         nm_v2_cb_retain_fast(_cmdBuf, pso->_pvtmemBO);
@@ -28208,6 +28276,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _boundSizes[index] = 0;
         _csBufMask &= ~bit;
         _csDirtyBufMask |= bit;
+        _aliasCheckedPipeline = nil;
         return;
     }
     __unsafe_unretained NMV2Buffer *b = nm_v2_as_buffer(buffer);
@@ -28221,6 +28290,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _boundSizes[index] = newSize;
         _csBufMask |= bit;
         _csDirtyBufMask |= bit;
+        _aliasCheckedPipeline = nil;
         return;
     }
     if (_boundInlineBytes[index]) _boundInlineBytes[index] = nil;
@@ -28230,6 +28300,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _boundSizes[index] = newSize;
     _csBufMask |= bit;
     _csDirtyBufMask |= bit;
+    _aliasCheckedPipeline = nil;
     if (_cmdBuf) {
         nm_v2_cb_retain_fast(_cmdBuf, b);
     }
@@ -28243,6 +28314,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _boundOffsets[index] = (uint64_t)offset;
         _boundSizes[index] = newSize;
         _csDirtyBufMask |= (1u << (uint32_t)index);
+        _aliasCheckedPipeline = nil;
     }
 }
 - (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
@@ -28265,6 +28337,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!bytes || length == 0) {
         _csBufMask &= ~bit;
         _csDirtyBufMask |= bit;
+        _aliasCheckedPipeline = nil;
         return;
     }
     if (length > 4096) {
@@ -28276,6 +28349,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         _csBufMask &= ~bit;
         _csDirtyBufMask |= bit;
+        _aliasCheckedPipeline = nil;
         return;
     }
     if (_cmdBuf) {
@@ -28290,6 +28364,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
             _csBufMask &= ~bit;
             _csDirtyBufMask |= bit;
+            _aliasCheckedPipeline = nil;
             return;
         }
         if (_boundTransientBuffers[index] != tbo) {
@@ -28299,10 +28374,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _boundSizes[index] = (uint64_t)length;
         _csBufMask |= bit;
         _csDirtyBufMask |= bit;
+        _aliasCheckedPipeline = nil;
     } else {
         _boundInlineBytes[index] = [NSData dataWithBytes:bytes length:length];
         _csBufMask |= bit;
         _csDirtyBufMask |= bit;
+        _aliasCheckedPipeline = nil;
     }
 }
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -28577,19 +28654,47 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     NMV2ComputePipelineState *origPipe = _pipeline;
-    BOOL swappedSpecPipe = NO;
+    NMV2ComputePipelineState *activePipe = origPipe;
     if (!origPipe->_isTpgSpecialized && origPipe->_pvtmemSizePerItem != 0u &&
         origPipe->_hasAirCompiled && origPipe->_function) {
-        NMV2ComputePipelineState *activePipe =
-            [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup];
-        if (activePipe != nil && activePipe != origPipe) {
-            swappedSpecPipe = YES;
-            _pipeline = activePipe;
-            _computePipelineDirty = YES;
-            _csBindlessDirty = YES;
-            _hasLastDpWords = NO;
-            nm_v2_cb_retain_fast(_cmdBuf, activePipe);
+        activePipe = [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup];
+    }
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+    // Test the actual specialization before recording hazards or binding any
+    // descriptors. A shared PSO owns its fallback; bindings belong to the encoder.
+    if (nm_v2_needs_alias_safe(self, activePipe)) {
+        NMV2ComputePipelineState *fast = activePipe;
+        dispatch_once(&fast->_aliasSafeOnce, ^{
+            const uint32_t ls[3] = {(uint32_t)threadsPerThreadgroup.width, (uint32_t)threadsPerThreadgroup.height,
+                                    (uint32_t)threadsPerThreadgroup.depth};
+            NSError *error = nil;
+            fast->_aliasSafePipeline = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)fast->_device
+                _newComputePipelineStateWithFunction:fast->_function
+                                     linkedFunctions:fast->_linkedFunctionsDescriptor
+                                  preloadedLibraries:fast->_preloadedLibraries
+                                               label:fast->_label
+                                   localSizeOverride:fast->_isTpgSpecialized ? ls : nullptr
+                                           aliasSafe:YES
+                                               error:&error];
+            fast->_aliasSafeError = error;
+        });
+        activePipe = fast->_aliasSafePipeline;
+        if (!activePipe || activePipe->_alias.reads) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = fast->_aliasSafeError ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                    @"Cannot compile an overlapping-buffer compute pipeline");
+            }
+            return;
         }
+    }
+#endif
+    const BOOL swappedSpecPipe = activePipe != origPipe;
+    if (swappedSpecPipe) {
+        _pipeline = activePipe;
+        _computePipelineDirty = YES;
+        _csBindlessDirty = YES;
+        _hasLastDpWords = NO;
+        nm_v2_cb_retain_fast(_cmdBuf, activePipe);
     }
     struct RestoreSpecPipe {
         NMV2ComputeCommandEncoder *enc;
@@ -39122,6 +39227,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                    preloadedLibraries:preloadedLibraries
                                                 label:label
                                     localSizeOverride:nullptr
+                                            aliasSafe:NO
                                                 error:error];
 }
 
@@ -39130,6 +39236,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                  preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                          aliasSafe:(BOOL)aliasSafe
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
@@ -39160,12 +39267,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
     }
     const BOOL needsCloneCompile =
-        hasAirSource && (hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
+        hasAirSource && (aliasSafe || hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
     if (needsCloneCompile) {
         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
         if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
                                            hasLocalOverride ? localSizeOverride : nullptr,
-                                           preloadedLibraries)) {
+                                           preloadedLibraries, 0u, aliasSafe)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -39224,6 +39331,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_hasBindingReflection ? 1u : 0u,
         };
         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
+        // A different group shape or alias contract can have the exact same
+        // register footprint. Neither may reuse the other pipeline.
+        if (hasLocalOverride) CC_SHA256_Update(&ctx, localSizeOverride, 3 * sizeof(uint32_t));
+#if NM_V2_HAS_AIR_COMPILER
+        if (fn->_hasAirCompiled) {
+            const auto &guard = fn->_airCompiled.reflection.cs_alias;
+            if (guard.mode) CC_SHA256_Update(&ctx, &guard, sizeof(guard));
+        }
+#endif
         const uint64_t rwTexMasks[2] = { fn->_rwTexSlotMaskLo, fn->_rwTexSlotMaskHi };
         CC_SHA256_Update(&ctx, rwTexMasks, (CC_LONG)sizeof(rwTexMasks));
         if (fn->_mipWrites.count) {
@@ -39389,6 +39505,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
+#if NM_V2_HAS_AIR_COMPILER
+    if (isAirCompiled) pso->_alias = fn->_airCompiled.reflection.cs_alias;
+#endif
     __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
     NMV2_LOCK(st) {
         const NSUInteger maxEntries = nm_v2_pipeline_cache_max_entries();
@@ -41637,6 +41756,11 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> devic
     fn->_glirCompiled = YES;
     CC_SHA256(name, (CC_LONG)strlen(name), fn->_bitCodeHash);
     return (id<MTLFunction>)fn;
+}
+
+extern "C" BOOL nm_v2_host_test_needs_safe(id<MTLComputeCommandEncoder> encoder) {
+    NMV2ComputeCommandEncoder *enc = (NMV2ComputeCommandEncoder *)encoder;
+    return nm_v2_needs_alias_safe(enc, enc->_pipeline);
 }
 
 // As the compiler reports a compute kernel with SIMD-group operations (NM_AIR_REFL_USES_SIMDGROUP_MATRIX).

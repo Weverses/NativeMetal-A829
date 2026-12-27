@@ -688,6 +688,11 @@ public:
             return out;
         }
 
+        // The AIR walk above cannot see every write in linked/stitched callees.
+        // For both dispatch-checked modes defer the read-only decision to the
+        // complete NIR. The normal no-write and no-alias proofs still run there.
+        if (opts_.alias_mode && entry_.stage == AirStage::Compute) module_has_device_writes_ = true;
+
         // Lower entry function body (with return emission -> NIR outputs).
         AirVal ret_dummy;
         if (!lower_function(*entry_fn, root_vals, true, ret_dummy) || status_ != NM_AIR_OK) {
@@ -3563,6 +3568,8 @@ private:
                         eff_len = std::min(max_len, 16u);
                     }
                     eff_len = std::max(1u, std::min(eff_len, max_len));
+                    // A no-alias attribute on an array is not a proof about its pointees.
+                    if (opts_.alias_mode) meta_.buffers_no_alias = false;
                     av.ptr.kind = PtrKind::BufferArray;
                     av.ptr.array_length = eff_len;
                     av.ptr.access = arg.access ? arg.access

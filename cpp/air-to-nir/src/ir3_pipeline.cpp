@@ -4713,6 +4713,92 @@ bool opt_sink_loop_sfu_into_if(nir_shader *nir) {
     return any_progress;
 }
 
+// Run after constant folding and dead-code elimination, before any retry clones.
+// Device-pointer arrays lower to one bindless SSBO per element. A read_write
+// declaration does not tell us which of those elements this specialization writes.
+NmAirCsAlias promote_guarded_reads(nir_shader *nir, const LoweredReflectionMeta &meta) {
+    uint32_t buffers = 0;
+    for (const auto &b : meta.bindings) {
+        if (b.kind == NM_AIR_BIND_ARGUMENT_BUFFER || b.kind == NM_AIR_BIND_ARGBUF_TP_PTR ||
+            b.kind == NM_AIR_BIND_VISIBLE_FN_TABLE) return {};
+        if (b.kind != NM_AIR_BIND_BUFFER_DEVICE) continue;
+        if (b.desc_set || b.metal_index != b.desc_slot || b.desc_slot >= 31) return {};
+        buffers |= 1u << b.desc_slot;
+    }
+    if (!buffers) return {};
+
+    NmAirCsAlias alias{};
+    uint32_t unknown_extent = 0;
+    std::vector<std::pair<nir_intrinsic_instr *, uint32_t>> loads;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                auto *intr = nir_instr_as_intrinsic(instr);
+                const bool load = intr->intrinsic == nir_intrinsic_load_ssbo;
+                const bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
+                switch (intr->intrinsic) {
+                    case nir_intrinsic_load_ssbo:
+                    case nir_intrinsic_store_ssbo:
+                    case nir_intrinsic_ssbo_atomic:
+                    case nir_intrinsic_ssbo_atomic_swap:
+                        break;
+                    // The encoder cannot compare an arbitrary pointer or a
+                    // writable image view against all of the buffer slots.
+                    case nir_intrinsic_load_global:
+                    case nir_intrinsic_load_global_offset:
+                    case nir_intrinsic_store_global:
+                    case nir_intrinsic_store_global_offset:
+                    case nir_intrinsic_global_atomic:
+                    case nir_intrinsic_global_atomic_swap:
+                    case nir_intrinsic_image_store:
+                    case nir_intrinsic_image_atomic:
+                    case nir_intrinsic_image_atomic_swap:
+                    case nir_intrinsic_bindless_image_store:
+                    case nir_intrinsic_bindless_image_atomic:
+                    case nir_intrinsic_bindless_image_atomic_swap:
+                        return {};
+                    default:
+                        continue;
+                }
+                uint32_t slot, set;
+                if (!extract_const_ssbo_slot_and_set(intr->src[store ? 1 : 0], slot, set) ||
+                    set || slot >= 31 || !(buffers & (1u << slot))) return {};
+                const uint32_t bit = 1u << slot;
+                if (!load) alias.writes |= bit;
+                if (load && !(nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_CAN_REORDER))) {
+                    alias.reads |= bit;
+                    loads.emplace_back(intr, bit);
+                }
+                // A dynamic byte offset or atomic makes the entire slot unbounded.
+                // Track a conservative upper bound, never infer one from buffer_size.
+                const nir_src &offset = intr->src[store ? 2 : 1];
+                if ((!load && !store) || !nir_src_is_const(offset)) {
+                    unknown_extent |= bit;
+                    continue;
+                }
+                const nir_def *value = load ? &intr->def : intr->src[0].ssa;
+                const uint64_t end = (uint64_t(nir_src_as_uint(offset)) << nir_intrinsic_offset_shift(intr)) +
+                                     value->num_components * (value->bit_size / 8u);
+                if (end > UINT32_MAX) unknown_extent |= bit;
+                else alias.extent[slot] = std::max(alias.extent[slot], uint32_t(end));
+            }
+        }
+    }
+    alias.reads &= ~alias.writes;
+    if (!alias.reads || !alias.writes) return {};
+    for (unsigned i = 0; i < 31; ++i) {
+        const uint32_t bit = 1u << i;
+        if ((unknown_extent & bit) || !((alias.reads | alias.writes) & bit)) alias.extent[i] = 0;
+    }
+    for (const auto &[intr, bit] : loads) {
+        if (alias.reads & bit)
+            nir_intrinsic_set_access(intr, static_cast<gl_access_qualifier>(
+                nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+    }
+    return alias;
+}
+
 void narrow_readonly_buffer_bindings(nir_shader *nir, LoweredReflectionMeta &meta) {
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_NARROW_RW_BINDINGS");
@@ -11223,6 +11309,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.error_detail = std::move(budget_err);
         return res;
     }
+    const NmAirCsAlias alias = opts.alias_mode == NM_AIR_FLAG_ALIAS_VARIANT && opts.bindless && entry.stage == AirStage::Compute
+        ? promote_guarded_reads(nir, res.meta) : NmAirCsAlias{};
     narrow_readonly_buffer_bindings(nir, res.meta);
     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
     NmAirReflection ubo_div_refl{};
@@ -12705,6 +12793,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     NmAirReflection &refl = res.reflection;
     std::memset(&refl, 0, sizeof(refl));
+    refl.cs_alias = alias;
+    refl.cs_alias.mode = opts.alias_mode;
     refl.idiv_ubo_count = ubo_div_refl.idiv_ubo_count;
     for (uint32_t ui = 0u; ui < ubo_div_refl.idiv_ubo_count && ui < NM_AIR_MAX_UBO_DIV_SPECS; ++ui) {
         refl.idiv_ubo_slots[ui] = ubo_div_refl.idiv_ubo_slots[ui];

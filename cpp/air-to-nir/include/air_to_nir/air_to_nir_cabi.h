@@ -18,7 +18,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
 #define NM_AIR_CHIP_ADRENO_829      UINT32_C(0x44030a20) /* a8xx_gen2, two slices; Mesa 0x44030a20 */
-#define NM_AIR_CABI_VERSION         UINT32_C(7) /* v7: vertex input numeric class in NmAirIoSlot (#110); runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
+#define NM_AIR_CABI_VERSION         UINT32_C(8) /* Guarded compute variants and their byte ranges. */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -66,6 +66,8 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
     NM_AIR_FLAG_SAFE_CONSTLEN    = 1u << 10, /* ir3 key.safe_constlen: cap the stage's const file at max_const_safe (Mesa ir3_trim_constlen) */
     NM_AIR_FLAG_BINNING_PASS     = 1u << 11, /* Compile position-only VSC binning VS variant (ir3 v->binning); upstream's bit 10 is SAFE_CONSTLEN here */
+    NM_AIR_FLAG_ALIAS_VARIANT    = 1u << 12, /* Caller checks reflection.cs_alias before every dispatch. */
+    NM_AIR_FLAG_ALIAS_SAFE       = 1u << 13, /* Conservative counterpart; no binding assumptions. */
 };
 
 /* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */
@@ -356,6 +358,16 @@ typedef struct NmAirUboRange {
     uint32_t dst_offset_bytes;
 } NmAirUboRange;
 
+/* If reads is nonzero, dispatch this variant only after proving every read range
+ * disjoint from every write range. A zero extent means the bound buffer tail,
+ * never the pointee size reported by AIR. Slot 31 is the internal VA table. */
+typedef struct NmAirCsAlias {
+    uint32_t mode;       /* ALIAS_VARIANT, ALIAS_SAFE, or 0 for the original compiler contract. */
+    uint32_t reads;
+    uint32_t writes;
+    uint32_t extent[31];
+} NmAirCsAlias;
+
 typedef struct NmAirReflection {
     uint32_t chip_id;
     uint32_t stage;              /* NmAirShaderStage */
@@ -459,6 +471,7 @@ typedef struct NmAirReflection {
     uint32_t            idiv_ubo_count;
     uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
+    NmAirCsAlias cs_alias;
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {

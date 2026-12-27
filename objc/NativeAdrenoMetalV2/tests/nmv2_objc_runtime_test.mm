@@ -148,6 +148,7 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
                                                               MTLFunctionType fnType);
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
+extern "C" BOOL nm_v2_host_test_needs_safe(id<MTLComputeCommandEncoder> encoder);
 extern "C" void nm_v2_host_test_mark_simdgroups32(id<MTLFunction> fn);
 extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType,
                                                              const uint64_t slotMask[4], uint32_t maxSlot, BOOL fsUsesDescSet1);
@@ -3658,6 +3659,77 @@ static void test_kernel_surface_sync_replaces_the_wait() {
     printf("PASS: a kernel that waits in the IOSurface lock takes the wait over, except for shadows\n");
 }
 
+static void test_guarded_buffer_dispatch(id<MTLDevice> dev) {
+    if (!nmv2_mock_is_a829()) return;
+    auto make = [&](const char *name, uint32_t bound) {
+        id<MTLFunction> fn = nm_v2_host_test_make_reflected_fn(dev, name, MTLFunctionTypeKernel, nullptr, 1u, NO);
+        const uint32_t used = 3, written = 2;
+        set_ivar_bytes(fn, "_usedBufSlotMask", &used, sizeof(used));
+        set_ivar_bytes(fn, "_rwBufSlotMask", &written, sizeof(written));
+        auto pso = [dev newComputePipelineStateWithFunction:fn error:nullptr];
+        assert(pso);
+        NmAirCsAlias guard{NM_AIR_FLAG_ALIAS_VARIANT, 1, 2, {bound, bound}};
+        set_ivar_bytes(pso, "_alias", &guard, sizeof(guard));
+        return pso;
+    };
+    auto known = make("known_range", 256), dynamic = make("dynamic_range", 0);
+    auto a = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    auto b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    auto q = [dev newCommandQueue];
+    auto cb = [q commandBuffer];
+    auto e = [cb computeCommandEncoder];
+    [e setComputePipelineState:known];
+    [e setBuffer:a offset:0 atIndex:0];
+    assert(nm_v2_host_test_needs_safe(e)); // unbound destination
+    [e setBuffer:a offset:256 atIndex:1];
+    assert(!nm_v2_host_test_needs_safe(e)); // exact adjacency
+    [e setBufferOffset:128 atIndex:1];
+    assert(nm_v2_host_test_needs_safe(e));
+    [e setBufferOffset:0 atIndex:1];
+    assert(nm_v2_host_test_needs_safe(e));
+    [e setBufferOffset:512 atIndex:1];
+    assert(!nm_v2_host_test_needs_safe(e));
+    [e setComputePipelineState:dynamic];
+    assert(nm_v2_host_test_needs_safe(e)); // same object, unknown extent
+    auto view = [dev newBufferWithBytesNoCopy:a.contents length:a.length
+                                      options:MTLResourceStorageModeShared deallocator:nil];
+    assert(view && view != a);
+    [e setBuffer:view offset:0 atIndex:1];
+    assert(nm_v2_host_test_needs_safe(e)); // distinct objects, same storage
+    [e setBuffer:b offset:0 atIndex:1];
+    assert(!nm_v2_host_test_needs_safe(e));
+    [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [e setBuffer:b offset:0 atIndex:0];
+    [e setBuffer:a offset:0 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [e endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+
+    // Follow the real host planner through the Gen8 emitter, not a hand-built barrier.
+    std::vector<uint32_t> words(16384);
+    uint32_t count = 0, dispatches = 0;
+    assert(nm_v2_host_test_emit_last_batch_pm4(dev, words.data(), words.size(), &count));
+    bool waited = false, invalidated = false;
+    for (uint32_t i = 0; i < count;) {
+        const uint32_t h = words[i++], type = h >> 28;
+        assert(type == 4 || type == 7);
+        const uint32_t len = type == 4 ? h & 0x7f : h & 0x7fff;
+        assert(i + len <= count);
+        i += len;
+        if (type != 7) continue;
+        const uint32_t op = (h >> 16) & 0x7f;
+        if (op == CP_EXEC_CS) {
+            if (++dispatches == 2) assert(waited && invalidated);
+        } else if (dispatches == 1) {
+            if (op == CP_WAIT_FOR_IDLE) waited = true;
+            if (op == CP_CCHE_INVALIDATE && waited) invalidated = true;
+        }
+    }
+    assert(dispatches == 2);
+    printf("PASS: guarded slot ranges, rebinds and compute write -> cached read WFI/CCHE invalidate\n");
+}
+
 // MetalPerformanceShaders lays its partial results out by threadExecutionWidth.
 static void test_simdgroups_of_32_threads_are_reported(id<MTLDevice> dev) {
     for (bool groups : {false, true}) {
@@ -6369,6 +6441,7 @@ int main() {
         NMV2_RUN_TEST(test_surface_tail_deadlines);
         NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
         NMV2_RUN_TEST(test_kernel_surface_sync_replaces_the_wait);
+        NMV2_RUN_TEST(test_guarded_buffer_dispatch, dev);
         NMV2_RUN_TEST(test_simdgroups_of_32_threads_are_reported, dev);
         NMV2_RUN_TEST(test_w4_pso_lru_and_air_mem_cache, dev);
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
