@@ -38,6 +38,7 @@ struct IbLimits {
     /* iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers). */
     uint64_t border_table_va = 0ULL;
     uint32_t border_table_bytes = 0u;
+    uint32_t profile_dispatches = 0; // level 2: 32 bytes per dispatch after the batch pair
     uint64_t profile_va = 0; // two leased, coherent u64s for the entire batch, never IB2
 };
 
@@ -362,6 +363,7 @@ public:
     // Finalize current segment and move out completed SegmentedBatch.
     NmEmitStatus finish(SegmentedBatch &out);
     NmEmitStatus emit_timestamp(uint64_t va);
+    NmEmitStatus profile_dispatch(uint32_t index, bool end, uint64_t indirect_va = 0);
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 24;

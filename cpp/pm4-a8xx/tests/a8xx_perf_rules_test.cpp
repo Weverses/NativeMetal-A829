@@ -2296,6 +2296,46 @@ void test_profile(const std::vector<uint8_t> &batch) {
     }
 }
 
+void test_exact(const std::vector<uint8_t> &batch, uint64_t indirect) {
+    auto cfg = live_cfg(NM_ADRENO829_CHIP_ID);
+    constexpr uint64_t va = 0x1ffffffd0ULL;
+    NmPm4SegmentedResult r{};
+    auto emit_exact = [&](unsigned n) {
+        return nm_pm4_a8xx_emit_batch_inprocess_borrowed_exact(
+            batch.data(), batch.size(), kAsGen, &cfg, nullptr, va, n, &r);
+    };
+    CHECK(emit_exact(1) == NM_EMIT_ERR_BOUNDS_OVERFLOW, "exact profile overran scratch");
+    CHECK(emit_exact(3) == NM_EMIT_OK && r.word_count, "exact A829 stream");
+    if (!r.word_count) return;
+    std::vector<uint32_t> words(r.words, r.words + r.word_count);
+    nm_pm4_a8xx_release_borrowed();
+    const auto *w = words.data();
+    const uint32_t counter = 0x8e7 | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_IS_64B;
+    auto addr = [&](size_t i) { return w[i] | (uint64_t(w[i+1]) << 32); };
+    unsigned execs = 0, copies = 0, reads = 0;
+    for (size_t i = 0; i < words.size();) {
+        const bool pkt7 = (w[i] >> 28) == 7;
+        const uint32_t op = pkt7 ? (w[i] >> 16) & 0x7f : UINT32_MAX;
+        if (op == CP_REG_TO_MEM) ++reads;
+        if (op == CP_MEM_TO_MEM && i + 5 < words.size()) {
+            CHECK(addr(i+2) == va + 16 + 2*32 + 16 + copies*4 && addr(i+4) == indirect + copies*4,
+                  "indirect group counts must be sampled from the dispatch argument");
+            ++copies;
+        }
+        if ((op == CP_EXEC_CS || op == CP_EXEC_CS_INDIRECT) && i >= 7 && i + 11 < words.size()) {
+            const uint64_t sample = va + 16 + execs*32;
+            CHECK(w[i-4] == pm4_pkt7_hdr(CP_REG_TO_MEM, 3) && w[i-3] == counter && addr(i-2) == sample,
+                  "missing dispatch start %u", execs);
+            CHECK(w[i+5] == pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0) && w[i+6] == pm4_pkt7_hdr(CP_BARRIER, 1) &&
+                  w[i+7] == 1 && w[i+8] == pm4_pkt7_hdr(CP_REG_TO_MEM, 3) && w[i+9] == counter &&
+                  addr(i+10) == sample + 8, "missing dispatch end %u", execs);
+            ++execs;
+        }
+        i += 1 + (w[i] & (pkt7 ? 0x7fffu : 0x7fu));
+    }
+    CHECK(reads == 8 && execs == 3 && copies == 3, "exact packet counts %u/%u/%u", reads, execs, copies);
+}
+
 void test_gen8_bindless_invalidation() {
     constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
     constexpr uint32_t kRegSpUpdateCntlA8xx = 0xab1fu;
@@ -2476,6 +2516,18 @@ void test_gen8_bindless_invalidation() {
         cmds.push_back(cmds.back());
         rels.push_back(NmRelocEntry{2, 1, 0, kBl0Va, 1, 0});
         test_profile(build_batch(cmds, ress, rels, {}));
+        NmCommandRecord indirect{};
+        indirect.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+        indirect.resource_start = 1;
+        indirect.resource_count = 1;
+        indirect.inline_args[0] = kBl0Va;
+        indirect.inline_args[1] = 4 | (2ULL << 32);
+        indirect.inline_args[2] = 1 | (0xfcULL << 32);
+        cmds.push_back(indirect);
+        rels.push_back(NmRelocEntry{3, 1, 0, kBl0Va, 1, 0});
+        test_exact(build_batch(cmds, ress, rels, {}), kBl0Va);
+        cmds.pop_back();
+        rels.pop_back();
         cmds.pop_back();
         rels.pop_back();
         const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
