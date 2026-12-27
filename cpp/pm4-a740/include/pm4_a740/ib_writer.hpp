@@ -38,6 +38,7 @@ struct IbLimits {
     /* iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers). */
     uint64_t border_table_va = 0ULL;
     uint32_t border_table_bytes = 0u;
+    uint64_t profile_va = 0; // two leased, coherent u64s for the entire batch, never IB2
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -360,11 +361,12 @@ public:
 
     // Finalize current segment and move out completed SegmentedBatch.
     NmEmitStatus finish(SegmentedBatch &out);
+    NmEmitStatus emit_timestamp(uint64_t va);
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 24;
     uint32_t post_barrier_reserve_dwords() const {
-        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : 0u;
+        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords + (limits_.profile_va ? 7u : 0u) : 0u;
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
@@ -391,7 +393,7 @@ private:
     }
 
     NmEmitStatus open_segment(bool is_continuation);
-    NmEmitStatus close_current_segment(bool emit_post_barrier);
+    NmEmitStatus close_current_segment(bool final_segment);
     NmEmitStatus claim_ib1_words(uint32_t count);
     void append_claimed_words(const uint32_t *words, uint32_t count);
 #if NM_PM4_GEN8

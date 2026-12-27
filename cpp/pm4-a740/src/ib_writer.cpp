@@ -262,6 +262,14 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
         if (st != NM_EMIT_OK) {
             return st;
         }
+        if (!is_continuation && limits_.profile_va) {
+            // BR thread only. A write to dedicated scratch must not mark CCU/UCHE dirty
+            // or change the barrier choices of the work we are measuring.
+            in_barrier_emit_ = true;
+            st = emit_timestamp(limits_.profile_va);
+            in_barrier_emit_ = false;
+            if (st != NM_EMIT_OK) return st;
+        }
     }
 
     if (is_continuation) {
@@ -311,11 +319,19 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     return NM_EMIT_OK;
 }
 
-NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
+NmEmitStatus IbWriter::emit_timestamp(uint64_t va) {
+    const auto r2m = CP_REG_TO_MEM_0(
+        .reg = nm::kPm4Gen8 ? REG_A8XX_CP_ALWAYS_ON_COUNTER : REG_A6XX_CP_ALWAYS_ON_COUNTER,
+        .cnt = 2, .is_64b = true);
+    const uint32_t pkt[] = {uint32_t(r2m.value), uint32_t(va), uint32_t(va >> 32)};
+    return emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+}
+
+NmEmitStatus IbWriter::close_current_segment(bool final_segment) {
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_OK;
     }
-    if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
+    if (limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
         // Flush all dirty CCU color/depth, A7XX blit/resolve, and A750 UCHE cache lines to DRAM
         // before this segment/command-buffer finishes, because the next segment/CB opens with
@@ -325,6 +341,17 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
         // (Mesa tu_EndCommandBuffer); upstream bd92010 went back to clean + invalidate for the A7XX.
         NmEmitStatus st = emit_a740_barrier(true, !nm::kPm4Gen8, true);
         if (st != NM_EMIT_OK) return st;
+        if (final_segment && limits_.profile_va) {
+            // Reuse the post-barrier WFI. A8XX also needs CP_BARRIER before
+            // reading the counter (Mesa tu_query_pool.cc: emit_counter_barrier).
+            const uint32_t one = 1;
+            st = emit_pkt7(CP_BARRIER, &one, 1);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_timestamp(limits_.profile_va + 8);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
     segment_open_ = false;
     return NM_EMIT_OK;
@@ -392,7 +419,7 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         if (fresh_bo_dw > limits_.max_dwords_per_ib) {
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
-        NmEmitStatus st = close_current_segment(true);
+        NmEmitStatus st = close_current_segment(false);
         if (st != NM_EMIT_OK) return st;
         st = open_segment(true);
         if (st != NM_EMIT_OK) return st;
@@ -452,7 +479,7 @@ NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t ne
     if (!exceeds_cur || batch_.segments.size() >= limits_.max_segments) {
         return NM_EMIT_OK;
     }
-    NmEmitStatus st = close_current_segment(true);
+    NmEmitStatus st = close_current_segment(false);
     if (st != NM_EMIT_OK) return st;
     st = open_segment(true);
     if (st != NM_EMIT_OK) return st;

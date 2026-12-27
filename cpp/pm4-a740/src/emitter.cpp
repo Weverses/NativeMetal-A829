@@ -7935,18 +7935,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
 
-                // CP_ALWAYS_ON_COUNTER moved on gen8: 0x0980 up to A7XX, 0x08e7 on A8XX (a6xx.xml).
-                const auto r2m0 = CP_REG_TO_MEM_0(
-                    .reg = nm::kPm4Gen8 ? REG_A8XX_CP_ALWAYS_ON_COUNTER : REG_A6XX_CP_ALWAYS_ON_COUNTER,
-                    .cnt = 2,
-                    .is_64b = true,
-                );
-                const uint32_t pkt[3] = {
-                    static_cast<uint32_t>(r2m0.value),
-                    static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
-                    static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
-                };
-                st = writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+                st = writer.emit_timestamp(dst_va);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }
@@ -8310,7 +8299,8 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                                   const NmPm4OqConfig *oq_config,
                                   int verify_checksum,
                                   bool borrow_tls,
-                                  NmPm4SegmentedResult *out_result) {
+                                  NmPm4SegmentedResult *out_result,
+                                  uint64_t profile_va = 0) {
     if (!out_result) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -8328,6 +8318,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
     try {
 #endif
         nm::pm4::IbLimits limits{};
+        limits.profile_va = profile_va;
         if (config) {
             if (config->max_dwords_per_ib > 0) limits.max_dwords_per_ib = config->max_dwords_per_ib;
             if (config->max_bo_refs_per_ib > 0) limits.max_bo_refs_per_ib = config->max_bo_refs_per_ib;
@@ -8499,6 +8490,19 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
     return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, oq_config, 0,
                                 true, out_result);
 }
+
+#if NM_PM4_GEN8
+NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_profiled(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    uint64_t profile_va, NmPm4SegmentedResult *out_result) {
+    if (!config || config->chip_id != NM_ADRENO829_CHIP_ID ||
+        !profile_va || (profile_va & 7) || profile_va > UINT64_MAX - 15)
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, oq_config,
+                                0, true, out_result, profile_va);
+}
+#endif
 
 void nm_pm4_a740_release_borrowed(void) {
     if (g_tls_emit_borrowed) {
