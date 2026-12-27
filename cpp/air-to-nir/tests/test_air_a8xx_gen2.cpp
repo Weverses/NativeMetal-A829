@@ -179,6 +179,25 @@ int main(int argc, char **argv) {
                         if (strided && facts.isam_v != (enabled ? 5u : 1u)) fail("strided bulk and tail loads");
                         if (facts.spill_bytes || facts.max_waves != 32u) fail("counted loop lost occupancy");
                     }
+                    if (!std::strncmp(d.name, "grouped_", 8)) {
+                        auto enabled = [](const char *key) {
+                            const char *v = std::getenv(key);
+                            return !v || v[0] != '0';
+                        };
+                        const bool extended = enabled("NM_AIR_LOOPS") && enabled("NM_AIR_LOOPS3");
+                        const bool packed = std::strstr(exact.disasm_utf8, "(u32)(xyzw)") != nullptr;
+                        unsigned adds = 0;
+                        for (const char *p = exact.disasm_utf8; (p = std::strstr(p, "atomic.b.add.")); ++p)
+                            ++adds;
+                        if (!std::strcmp(d.name, "grouped_row") && packed != extended)
+                            fail("clamp interior vectorization");
+                        if (!std::strcmp(d.name, "grouped_fixed") && extended && facts.isam_v != 5)
+                            fail("non-unit fixed trip count did not keep four copies and a scalar tail");
+                        if (!std::strcmp(d.name, "grouped_votes") && adds != (extended ? 5u : 1u))
+                            fail("unexpected number of ordered atomic additions");
+                        if (!std::strcmp(d.name, "grouped_used") && adds != 1)
+                            fail("unrolled a consumed atomic result");
+                    }
                     nm_air_shader_free(&exact);
                 }
                 if (own && (!std::strncmp(d.name, "regroup_", 8) || !std::strcmp(d.name, "grid_high_bit") ||

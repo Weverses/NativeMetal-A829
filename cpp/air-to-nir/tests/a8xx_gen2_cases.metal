@@ -304,3 +304,34 @@ kernel void regroup_quad_op(device uint *out [[buffer(0)]], uint p [[thread_posi
                             uint g [[threadgroup_position_in_grid]]) {
     out[p] = g + quad_shuffle_down(p, 1);
 }
+
+// The interior of a row is contiguous; the scalar tail must still clamp.
+kernel void grouped_row(const device uint *x [[buffer(0)]], device uint *y [[buffer(1)]],
+                        constant uint2 &shape [[buffer(2)]], uint g [[thread_position_in_grid]]) {
+    uint s = 0;
+    for (uint i = 0; i < shape.x; ++i)
+        s += x[clamp(int(g) + int(i) - int(shape.x / 2), 0, int(shape.y) - 1)];
+    y[g] = s;
+}
+// A non-power-of-two latch with 43 iterations, including a three-element tail.
+kernel void grouped_fixed(const device uint *x [[buffer(0)]], device uint *y [[buffer(1)]],
+                          uint g [[thread_position_in_grid]]) {
+    uint s = 0;
+    for (uint i = 0; i < 129; i += 3) s += x[g+i] * (i ^ 17u);
+    y[g] = s;
+}
+kernel void grouped_votes(const device uint *x [[buffer(0)]], device uint *y [[buffer(1)]],
+                          constant uint &n [[buffer(2)]], device atomic_uint *bins [[buffer(3)]],
+                          uint g [[thread_position_in_grid]]) {
+    for (uint i = 0; i < n; ++i) {
+        uint z = x[g+i];
+        y[g*n+i] = z;
+        atomic_fetch_add_explicit(bins + (z & 255), 1u, memory_order_relaxed);
+    }
+}
+kernel void grouped_used(device atomic_uint *bins [[buffer(0)]], device uint *y [[buffer(1)]],
+                         constant uint &n [[buffer(2)]], uint g [[thread_position_in_grid]]) {
+    uint s = 0;
+    for (uint i = 0; i < n; ++i) s += atomic_fetch_add_explicit(bins+g, 1u, memory_order_relaxed);
+    y[g] = s;
+}

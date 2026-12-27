@@ -2857,11 +2857,16 @@ struct CountedLoopCost {
     nir_if *early_exit = nullptr;
     bool early_then = false;
 
-    unsigned factor() const {
-        if (!cacheable || !loads || loads > 4 || instructions > 44 || branches > 2) return 0;
+    unsigned writes = 0, atomics = 0, shared = 0;
+
+    unsigned factor(bool fixed = false) const {
+        if (!cacheable || !(loads + writes) || branches > 2) return 0;
+        if (writes > 4 || atomics > 1 || (writes && (early_exit || branches))) return 0;
+        if (loads > (fixed ? 6u : 4u) || instructions > (fixed ? 80u : 44u)) return 0;
         if (early_exit && (!bounded || branches || instructions > 20 || loads > 2)) return 0;
         for (unsigned k : {4u, 2u}) {
-            if (instructions * k <= 96 && loads * k <= 8 && carried + words * k <= 24)
+            if (instructions * k <= (fixed ? 160u : 96u) && loads * k <= (fixed ? 12u : 8u) &&
+                writes * k <= 8 && carried + words * k <= 24)
                 return k;
         }
         return 0;
@@ -2870,7 +2875,7 @@ struct CountedLoopCost {
 
 bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                               bool &out_break_in_then, bool &out_bottom_tested,
-                              bool ro_only, unsigned max_inner_ifs, unsigned max_loads, CountedLoopCost &cost) {
+                              bool ro_only, unsigned max_inner_ifs, unsigned max_loads, bool extend, CountedLoopCost &cost) {
     out_exit_if = nullptr;
     out_break_in_then = false;
     out_bottom_tested = false;
@@ -2946,6 +2951,33 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                 if (ins->type == nir_instr_type_intrinsic) {
                     auto *intr = nir_instr_as_intrinsic(ins);
                     const nir_intrinsic_op op = intr->intrinsic;
+                    if (extend && (op == nir_intrinsic_store_ssbo || op == nir_intrinsic_store_shared ||
+                                   op == nir_intrinsic_load_shared || op == nir_intrinsic_ssbo_atomic ||
+                                   op == nir_intrinsic_shared_atomic)) {
+                        // These operations can be copied in source order, but
+                        // never executed after a break or moved out of an if.
+                        if (nir_intrinsic_access(intr) & ACCESS_VOLATILE) return false;
+                        const bool atomic = op == nir_intrinsic_ssbo_atomic || op == nir_intrinsic_shared_atomic;
+                        if (atomic && (!nir_def_is_unused(&intr->def) ||
+                                       nir_intrinsic_atomic_op(intr) != nir_atomic_op_iadd)) return false;
+                        if (op == nir_intrinsic_store_ssbo || op == nir_intrinsic_ssbo_atomic) {
+                            uint32_t slot, set;
+                            if (!extract_const_ssbo_slot_and_set(intr->src[atomic ? 0 : 1], slot, set) ||
+                                set || slot >= 31) return false;
+                        } else {
+                            ++cost.shared;
+                        }
+                        cost.bounded = false;
+                        if (op == nir_intrinsic_load_shared) {
+                            ++load_cnt;
+                            cost.words += intr->def.num_components;
+                        } else {
+                            ++cost.writes;
+                            cost.atomics += atomic;
+                        }
+                        ++instr_cnt;
+                        continue;
+                    }
                     if (op == nir_intrinsic_load_ssbo) {
                         const auto access = nir_intrinsic_access(intr);
                         cost.cacheable &= (access & ACCESS_CAN_REORDER) && !(access & (ACCESS_COHERENT | ACCESS_VOLATILE));
@@ -3008,8 +3040,8 @@ bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
     cost.instructions = instr_cnt;
     cost.loads = load_cnt;
     cost.branches = inner_if_cnt;
-    const unsigned max_instr = ro_only ? 44u : 48u;
-    if (top_exits.empty() || top_exits.size() > 2 || load_cnt == 0u || load_cnt > max_loads ||
+    const unsigned max_instr = extend ? 80u : (ro_only ? 44u : 48u);
+    if (top_exits.empty() || top_exits.size() > 2 || !(load_cnt + cost.writes) || load_cnt > max_loads ||
         instr_cnt < 3u || instr_cnt > max_instr) return false;
     if (top_exits.size() == 2) {
         cost.early_exit = top_exits.front();
@@ -3072,12 +3104,130 @@ void expose_counted_loads(nir_loop *loop, nir_if *exit_if) {
     }
 }
 
+// A unit-step clamped address is affine throughout the interior. Prove
+// this once per invocation rather than sampling beyond either endpoint.
+// Leave the original loop (including every clamp) for the edges and tail.
+struct InteriorAddress {
+    nir_alu_instr *outer = nullptr, *inner = nullptr;
+    unsigned input = 0;
+    nir_def *valid = nullptr;
+    nir_alu_instr *product = nullptr;
+    nir_def *first = nullptr, *stride = nullptr;
+};
+
+InteriorAddress find_interior_address(nir_builder *b, nir_block *pre, nir_block *header,
+                                      nir_def *iv, nir_def *init, nir_def *trips) {
+    auto invariant = [&](nir_def *def) {
+        return def->num_components == 1 && (def_strictly_dominates_block(def, pre) ||
+                                           nir_def_instr(def)->type == nir_instr_type_load_const);
+    };
+    auto value = [&](nir_def *def) {
+        return nir_def_instr(def)->type == nir_instr_type_load_const
+            ? nir_imm_int(b, nir_instr_as_load_const(nir_def_instr(def))->value[0].u32) : def;
+    };
+    // Only follow address arithmetic to an actual scalar buffer fetch.
+    auto feeds_load = [&](auto &&self, nir_def *def, unsigned depth) -> bool {
+        nir_foreach_use (use, def) {
+            auto *user = nir_src_use_instr(use);
+            if (user->block != header) continue;
+            if (user->type == nir_instr_type_intrinsic) {
+                auto *i = nir_instr_as_intrinsic(user);
+                if (i->intrinsic == nir_intrinsic_load_ssbo && i->def.num_components == 1 &&
+                    &i->src[1] == use) return true;
+            }
+            if (!depth || user->type != nir_instr_type_alu) continue;
+            auto *alu = nir_instr_as_alu(user);
+            if ((alu->op == nir_op_iadd || alu->op == nir_op_ishl || alu->op == nir_op_imul) &&
+                self(self, &alu->def, depth - 1)) return true;
+        }
+        return false;
+    };
+    nir_foreach_instr (ins, header) {
+        if (ins->type != nir_instr_type_alu) continue;
+        auto *upper = nir_instr_as_alu(ins);
+        const bool sign = upper->op == nir_op_imin;
+        const bool mul_only = upper->op == nir_op_imul;
+        if ((!sign && upper->op != nir_op_umin && !mul_only) || upper->def.num_components != 1 ||
+            upper->def.bit_size != 32) continue;
+        auto varying = [&](nir_alu_instr *alu) { return unsigned(invariant(alu->src[0].src.ssa)); };
+        unsigned side = varying(upper);
+        nir_def *hi = upper->src[1 - side].src.ssa;
+        nir_def *raw = upper->src[side].src.ssa;
+        if (!invariant(hi) || raw->num_components != 1) continue;
+        auto *lower = upper;
+        nir_def *lo = nullptr;
+        if (!mul_only && nir_def_instr(raw)->type == nir_instr_type_alu) {
+            auto *alu = nir_instr_as_alu(nir_def_instr(raw));
+            if (alu->op == (sign ? nir_op_imax : nir_op_umax)) {
+                lower = alu;
+                side = varying(lower);
+                lo = lower->src[1 - side].src.ssa;
+                raw = lower->src[side].src.ssa;
+                if (!invariant(lo) || raw->num_components != 1) continue;
+            }
+        }
+        nir_def *bias = nullptr;
+        if (raw != iv) {
+            if (nir_def_instr(raw)->type != nir_instr_type_alu) continue;
+            auto *sum = nir_instr_as_alu(nir_def_instr(raw));
+            if (sum->op != nir_op_iadd) continue;
+            const auto which = varying(sum);
+            bias = sum->src[1 - which].src.ssa;
+            if (sum->src[which].src.ssa != iv || !invariant(bias)) continue;
+        }
+        if (!feeds_load(feeds_load, &upper->def, 4)) continue;
+        auto ge = [&](nir_def *x, nir_def *y) { return sign ? nir_ige(b, x, y) : nir_uge(b, x, y); };
+        nir_def *first = bias ? nir_iadd(b, init, value(bias)) : init;
+        if (mul_only) return {nullptr, nullptr, 0, nullptr, upper, first, value(hi)};
+        nir_def *last = nir_iadd(b, first, nir_iadd_imm(b, trips, -1));
+        // The distance is < 2^32. A wrap in the chosen ordering therefore
+        // makes last < first, even when the bias addition itself wrapped.
+        nir_def *valid = nir_iand(b, ge(last, first), ge(value(hi), last));
+        if (lo) valid = nir_iand(b, valid, ge(first, value(lo)));
+        nir_foreach_use (use, &upper->def) {
+            auto *user = nir_src_use_instr(use);
+            if (user->block != header || user->type != nir_instr_type_alu) continue;
+            auto *mul = nir_instr_as_alu(user);
+            if (mul->op != nir_op_imul || mul->def.num_components != 1) continue;
+            auto *stride = mul->src[use == &mul->src[0].src ? 1 : 0].src.ssa;
+            if (invariant(stride) && feeds_load(feeds_load, &mul->def, 3))
+                return {upper, lower, side, valid, mul, first, value(stride)};
+        }
+        return {upper, lower, side, valid};
+    }
+    return {};
+}
+
+// A float induction or a runtime stride need not have a computable
+// integer trip count. Duplicate the *entire* iteration, including the
+// original exit, so no store or atomic executes for a nonexistent lane.
+void pair_checked_iterations(nir_loop *loop, nir_block *after) {
+    nir_convert_loop_to_lcssa(loop);
+    nir_lower_phis_to_regs_block(after, true);
+    foreach_list_typed (nir_cf_node, node, node, &loop->body) {
+        if (node->type == nir_cf_node_block)
+            nir_lower_phis_to_regs_block(nir_cf_node_as_block(node), true);
+    }
+    nir_cf_list original;
+    nir_cf_extract(&original, nir_before_block(nir_loop_first_block(loop)),
+                   nir_after_block(nir_loop_last_block(loop)));
+    auto *remap = _mesa_pointer_hash_table_create(nullptr);
+    nir_cf_list_clone_and_reinsert(&original, &loop->cf_node,
+                                   nir_after_block(nir_loop_last_block(loop)), remap);
+    _mesa_hash_table_destroy(remap, nullptr);
+    nir_cf_reinsert(&original, nir_after_block(nir_loop_last_block(loop)));
+}
+
 bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
     static const bool enable_counted = [] {
         const char *e = std::getenv("NM_AIR_LOOPS");
         return !e || e[0] != '0';
     }();
     const bool gen2 = enable_counted && (chip_id == NM_AIR_CHIP_ADRENO_829 || chip_id == NM_AIR_CHIP_ADRENO_840);
+    static const bool loops3 = [] {
+        const char *e = std::getenv("NM_AIR_LOOPS3");
+        return !e || e[0] != '0';
+    }();
     unsigned growth_budget = 320;
     static const bool s_enable_all = []() {
         const char *e = std::getenv("NM_AIR_OPT_UNROLL4");
@@ -3247,6 +3397,23 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
         collect_loops_in_cf_list(&impl->body, loops, true);
         if (loops.empty()) continue;
 
+        // Many sibling loops keep unrelated state live across the whole
+        // function. The per-loop word estimate misses this pressure, and
+        // aligned private-memory sizes can hide a larger spill footprint.
+        // Keep the previous choices on these large generated functions.
+        const bool extend = gen2 && loops3 && loops.size() <= 8;
+        // Snapshot before changing CFG: Mesa counts completed backedges.
+        // The prefix before a bottom test executes once more than that.
+        std::unordered_map<nir_if *, uint32_t> exact_backedges;
+        if (extend) {
+            nir_metadata_require(impl, nir_metadata_loop_analysis, (nir_variable_mode)0, 0);
+            for (nir_loop *loop : loops) {
+                auto *info = loop->info;
+                if (info && info->exact_trip_count_known && !info->complex_loop &&
+                    info->limiting_terminator && !info->guessed_trip_count && info->max_trip_count < UINT32_MAX)
+                    exact_backedges.emplace(info->limiting_terminator->nif, info->max_trip_count);
+            }
+        }
         nir_builder b = nir_builder_create(impl);
         bool impl_changed = false;
         bool dom_dirty = false;
@@ -3272,7 +3439,8 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
             CountedLoopCost cost;
             if (!check_unroll_loop_safety(loop, exit_if, break_in_then, bottom_tested, ro_only,
                                           gen2 ? std::max(2u, max_inner_ifs) : max_inner_ifs,
-                                          gen2 ? std::max(4u, max_loads) : max_loads, cost)) continue;
+                                          gen2 ? std::max(extend ? 6u : 4u, max_loads) : max_loads,
+                                          extend, cost)) continue;
 
             nir_def *cond_def = exit_if->condition.ssa;
             bool has_inot = false;
@@ -3287,6 +3455,16 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
             if (!cins || cins->type != nir_instr_type_alu) continue;
             nir_alu_instr *cmp_alu = nir_instr_as_alu(cins);
             const nir_op cmp_op = cmp_alu->op;
+            const bool float_bound = cmp_op == nir_op_flt || cmp_op == nir_op_fge ||
+                                     cmp_op == nir_op_feq || cmp_op == nir_op_fneu;
+            const bool checked_pair = extend && cost.writes && !cost.branches && !cost.early_exit &&
+                                      bottom_tested && cost.factor() && cost.instructions <= growth_budget;
+            if (float_bound && checked_pair) {
+                pair_checked_iterations(loop, after_blk);
+                growth_budget -= cost.instructions;
+                impl_changed = dom_dirty = any_progress = true;
+                continue;
+            }
             if (cmp_op != nir_op_ieq && cmp_op != nir_op_ine &&
                 cmp_op != nir_op_ult && cmp_op != nir_op_uge &&
                 cmp_op != nir_op_ilt && cmp_op != nir_op_ige) continue;
@@ -3298,7 +3476,11 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                                   (cmp_op == nir_op_ine && !break_when_true);
             const bool upper_bound = ((cmp_op == nir_op_ult || cmp_op == nir_op_ilt) && !break_when_true) ||
                                      ((cmp_op == nir_op_uge || cmp_op == nir_op_ige) && break_when_true);
-            const bool counted = gen2 && (equality || upper_bound);
+            auto fixed = exact_backedges.find(exit_if);
+            uint32_t fixed_trips = fixed != exact_backedges.end() && !cost.early_exit
+                ? fixed->second + unsigned(bottom_tested) : 0u;
+            const bool counted = gen2 && (equality || upper_bound || fixed_trips);
+            if (!counted && (cost.writes || cost.shared)) continue;
             if (cost.early_exit && (!counted || !bottom_tested)) continue;
             if (!counted && (cost.split_latch || cost.branches > max_inner_ifs || cost.loads > max_loads ||
                              (ro_only && cost.instructions > 36u))) continue;
@@ -3308,7 +3490,10 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                 return def_strictly_dominates_block(src.src.ssa, pre_blk) ||
                        (counted && nir_src_is_const(src.src));
             };
-            const unsigned iv_side = counted && equality && invariant(cmp_alu->src[0]) ? 1u : 0u;
+            const bool descending = extend && upper_bound && !fixed_trips && !cost.early_exit &&
+                                    nir_src_is_const(cmp_alu->src[0].src);
+            const unsigned iv_side = counted && (equality || fixed_trips || descending) &&
+                                     invariant(cmp_alu->src[0]) ? 1u : 0u;
             auto &limit = cmp_alu->src[1u - iv_side];
             if (!invariant(limit) || cmp_alu->src[iv_side].swizzle[0] != 0 ||
                 (!counted && limit.swizzle[0] != 0)) continue;
@@ -3340,6 +3525,23 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                 else if (balu->src[1].src.ssa == &phi->def) sdef = balu->src[0].src.ssa;
                 if (!sdef || nir_def_instr(sdef)->type != nir_instr_type_load_const) continue;
                 uint32_t sv = nir_instr_as_load_const(nir_def_instr(sdef))->value[0].u32;
+                if (descending) {
+                    // The canonical "limit >= iv" latch can describe a
+                    // descending unsigned loop Mesa did not count. Include
+                    // the final prefix; reject a wrap before the last test.
+                    if (lhs != &phi->def || int32_t(sv) >= 0 || !nir_src_is_const(init_src->src)) continue;
+                    const bool sign = cmp_op == nir_op_ige || cmp_op == nir_op_ilt;
+                    auto widen = [sign](uint32_t v) -> int64_t { return sign ? int64_t(int32_t(v)) : int64_t(v); };
+                    const int64_t begin = widen(nir_src_as_uint(init_src->src));
+                    const int64_t end = widen(nir_instr_as_load_const(nir_def_instr(rhs))->value[limit.swizzle[0]].u32);
+                    if (begin <= end) continue;
+                    const int64_t step = -int64_t(int32_t(sv));
+                    const int64_t advances = (begin - end + step - 1) / step;
+                    if (begin - advances * step < (sign ? INT32_MIN : 0) ||
+                        advances + bottom_tested > UINT32_MAX) continue;
+                    fixed_trips = uint32_t(advances + bottom_tested);
+                    break;
+                }
                 if (sv == 0 || (!counted && sv > 1024) || (sv & (sv - 1u)) != 0u) continue;
 
                 bool is_pre_inc = false;
@@ -3362,10 +3564,18 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                 cmp_pre_inc = is_pre_inc;
                 break;
             }
-            if (!matched_phi) continue;
+            if (!matched_phi && !fixed_trips) {
+                if (checked_pair) {
+                    pair_checked_iterations(loop, after_blk);
+                    growth_budget -= cost.instructions;
+                    impl_changed = dom_dirty = any_progress = true;
+                }
+                continue;
+            }
             uint32_t unroll_k = 4u;
             if (counted) {
-                unroll_k = cost.factor();
+                unroll_k = cost.factor(fixed_trips != 0);
+                if (fixed_trips && unroll_k > fixed_trips) unroll_k = fixed_trips >= 2 ? 2 : 0;
                 if (!unroll_k || cost.instructions * unroll_k > growth_budget) continue;
             } else if (gate_ro_noif) {
                 if (!loop_eligible_for_ro_noif_unroll(loop, matched_phi)) continue;
@@ -3417,7 +3627,9 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                 return nir_u2u32(&b, nir_ushr_imm(&b, num64, step_shift));
             };
             nir_def *trips = nullptr;
-            if (counted) {
+            if (fixed_trips) {
+                trips = nir_imm_int(&b, fixed_trips);
+            } else if (counted) {
                 if (nir_src_is_const(limit.src))
                     rhs = nir_imm_int(&b, nir_instr_as_load_const(nir_def_instr(rhs))->value[limit.swizzle[0]].u32);
                 else
@@ -3503,6 +3715,15 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
             nir_def *bulk = cost.early_exit ? nir_iadd_imm(&b, trips, -1) : trips;
             nir_def *rem_quads = nir_ushr_imm(&b, bulk, unroll_shift);
             nir_def *rem_tail = nir_iand_imm(&b, trips, unroll_k - 1u);
+            InteriorAddress interior;
+            if (extend && matched_phi && step_val == 1 && bottom_tested && !cost.writes &&
+                !cost.branches && !cost.early_exit && cost.bounded && cost.loads <= 3) {
+                interior = find_interior_address(&b, pre_blk, header_blk, &matched_phi->def, init_def, trips);
+                if (interior.valid) {
+                    rem_quads = nir_bcsel(&b, interior.valid, rem_quads, nir_imm_int(&b, 0));
+                    rem_tail = nir_bcsel(&b, interior.valid, rem_tail, nir_imm_int(&b, 1));
+                }
+            }
 
             if (counted && cost.branches && cost.bounded) expose_counted_loads(loop, exit_if);
             nir_convert_loop_to_lcssa(loop);
@@ -3572,10 +3793,27 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
 
             b.cursor = nir_before_impl(impl);
             nir_def *q_reg = nir_decl_reg(&b, 1, 32, 0);
+            nir_def *product_reg = interior.product ? nir_decl_reg(&b, 1, 32, 0) : nullptr;
             b.cursor = nir_before_cf_node(&loop->cf_node);
             nir_store_reg(&b, rem_quads, q_reg);
+            // (first + k) * stride is affine modulo 2^32 even for a
+            // negative stride. One recurrence per group, not k separate
+            // multiply chains or k loop-carried registers.
+            nir_def *offsets[5]{};
+            if (product_reg) {
+                nir_store_reg(&b, nir_imul(&b, interior.first, interior.stride), product_reg);
+                for (unsigned k = 1; k <= unroll_k; ++k)
+                    offsets[k] = nir_imul_imm(&b, interior.stride, k);
+            }
             nir_if *qguard = nir_push_if(&b, nir_ine_imm(&b, rem_quads, 0));
             nir_loop *fast_loop = nir_push_loop(&b);
+            if (fixed_trips) fast_loop->control = nir_loop_control_dont_unroll;
+            if (product_reg) {
+                offsets[0] = nir_load_reg(&b, product_reg);
+                for (unsigned k = 1; k <= unroll_k; ++k)
+                    offsets[k] = nir_iadd(&b, offsets[0], offsets[k]);
+                nir_store_reg(&b, offsets[unroll_k], product_reg);
+            }
             for (int k = 0; k < static_cast<int>(unroll_k); ++k) {
                 struct hash_table *remap = _mesa_pointer_hash_table_create(nullptr);
                 nir_cf_list_clone_and_reinsert(&lp_header, &fast_loop->cf_node,
@@ -3583,6 +3821,18 @@ bool opt_partial_unroll_4x(nir_shader *nir, uint32_t chip_id) {
                 if (!bottom_tested || !exec_list_is_empty(&lp_body.list)) {
                     nir_cf_list_clone_and_reinsert(&lp_body, &fast_loop->cf_node,
                                                    nir_after_block(nir_loop_last_block(fast_loop)), remap);
+                }
+                if (interior.valid || product_reg) {
+                    // Look up the cloned source *after* lowering phis to
+                    // registers. Never rewrite the scalar tail's definitions.
+                    auto clone = [&](nir_alu_instr *a) {
+                        return static_cast<nir_def *>(_mesa_hash_table_search(remap, &a->def)->data);
+                    };
+                    if (interior.valid) {
+                        auto *input = nir_instr_as_alu(nir_def_instr(clone(interior.inner)));
+                        nir_def_rewrite_uses(clone(interior.outer), input->src[interior.input].src.ssa);
+                    }
+                    if (product_reg) nir_def_rewrite_uses(clone(interior.product), offsets[k]);
                 }
                 _mesa_hash_table_destroy(remap, nullptr);
             }
