@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname "$0")/.."
-src=../../OPPO-Pad-Mini-npu/tools/tablet/OPDNativeNPU
+src=${OPD2515_ROOT:-../../OPPO-Pad-Mini-npu}/tools/tablet/OPDNativeNPU
 if [[ $# != 0 ]]; then echo "usage: tools/check-npu-client (source: $src)" >&2; exit 64; fi
 dst=objc/NativeAdrenoMetalV2/npu
 for f in opd_npu_client.{h,cpp}; do cmp "$src/client/$f" "$dst/$f"; done

@@ -12,7 +12,7 @@ import sys
 import time
 
 os.chdir(Path(__file__).resolve().parents[1])
-runtime = Path('../../OPPO-Pad-Mini-npu')
+runtime = Path(os.environ.get('OPD2515_ROOT') or '../../OPPO-Pad-Mini-npu')
 if len(sys.argv) != 1:
     sys.exit(f'usage: tools/test-npu (source: {runtime})')
 out = Path('build/npu')

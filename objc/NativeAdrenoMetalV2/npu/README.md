@@ -42,10 +42,13 @@ The FP32↔FP16 layout conversion uses interleaved NEON loads and stores for two
 
 ## Reproduce on a Mac
 
-From this checkout, with the matching companion Pad Mini sources available:
+From this checkout, point `OPD2515_ROOT` at the absolute path of the matching
+[Pad Mini source tree](https://github.com/Weverses/OPPO-Pad-Mini-macOS-Release/tree/feat/ane-live-text).
+Without it both checks use the original `../../OPPO-Pad-Mini-npu` checkout.
 
 ```sh
-tools/check-npu-client                   # compare against ../../OPPO-Pad-Mini-npu
+export OPD2515_ROOT=/absolute/path/to/OPPO-Pad-Mini-macOS-Release
+tools/check-npu-client
 nice tools/test-npu
 nice tools/build-npu-check               # build/npu/npu_metal_check and -v1
 nice tools/test-a829
