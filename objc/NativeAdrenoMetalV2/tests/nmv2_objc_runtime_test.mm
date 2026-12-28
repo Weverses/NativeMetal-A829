@@ -119,7 +119,7 @@ static const char *nmv2_expected_family_name(void) {
 }
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
-extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
+extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *source, NSString *__autoreleasing *outCacheKeyArgs);
 extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
 extern "C" void nm_v2_host_test_memory_pressure(id<MTLDevice> device, BOOL fire, uint64_t *outEvents, uint64_t *outBytes);
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
@@ -1652,17 +1652,31 @@ static void test_imagefilter_library_spi_fails_cleanly(id<MTLDevice> dev) {
 // Request 5 end to end (needs the air-to-nir build and the host's MTLCompiler service): two stitchable functions
 // compiled from source are linked into ciKernelMain, as CoreImage's legacy filter graphs are.
 static void test_imagefilter_request5_links_ci_kernel_main(id<MTLDevice> dev) {
-    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-                    @"[[stitchable]] float4 nm_ci_invert(float4 c) { return float4(1.0f - c.rgb, c.a); }\n"
-                    @"[[stitchable]] float4 nm_ci_gain(float4 c, float g) { return float4(c.rgb * g, c.a); }\n";
+    NSString *gainSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                        @"[[stitchable]] float4 nm_ci_gain(float4 c, float g) { return float4(c.rgb * g, c.a); }\n";
     NSError *err = nil;
-    id<MTLLibrary> srcLib = [dev newLibraryWithSource:src options:nil error:&err];
-    if (!srcLib) {
+    id<MTLLibrary> gainLib = [dev newLibraryWithSource:gainSrc options:nil error:&err];
+    if (!gainLib) {
         printf("SKIP: image-filter request 5 (no MSL compiler: %s)\n", err.localizedDescription.UTF8String ?: "-");
         return;
     }
-    id<MTLFunction> invert = [srcLib newFunctionWithName:@"nm_ci_invert"];
-    id<MTLFunction> gain = [srcLib newFunctionWithName:@"nm_ci_gain"];
+    // 26C5035r embeds the runtime declarations and guards the offline-only includes.
+    // The public include alone would not exercise the missing private-header failure.
+    NSString *invertSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                          @"#ifndef __BUILDING_RUNTIME_COMPILE_HEADER__\n"
+                          @"#include \"CIKernelMetalLib.h\"\n#include \"CIKernelMetalLibPrivate.h\"\n#endif\n"
+                          @"#ifdef _BUILDING_CORE_IMAGE_LIB_\nnamespace coreimage { typedef float4 sample_t; }\n#endif\n"
+                          @"[[stitchable]] float4 nm_ci_invert(coreimage::sample_t c) { return float4(1.0f - c.rgb, c.a); }\n";
+    MTLCompileOptions *ci = [MTLCompileOptions new];
+    SEL setArgs = sel_registerName("setAdditionalCompilerArguments:");
+    assert([ci respondsToSelector:setArgs]);
+    ((void (*)(id, SEL, id))objc_msgSend)(ci, setArgs,
+        @"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__");
+    id<MTLLibrary> invertLib = [dev newLibraryWithSource:invertSrc options:ci error:&err];
+    if (!invertLib) fprintf(stderr, "Core Image request 13: %s\n", err.localizedDescription.UTF8String ?: "-");
+    assert([(id)invertLib isKindOfClass:objc_getClass("NMV2Library")]);
+    id<MTLFunction> invert = [invertLib newFunctionWithName:@"nm_ci_invert"];
+    id<MTLFunction> gain = [gainLib newFunctionWithName:@"nm_ci_gain"];
     assert(invert != nil && gain != nil);
     // invert(constant 0) feeds gain(previous output, constant 1).
     const TestImageFilterArgument argsInvert[] = {{3, {0, 0}}};
@@ -2686,7 +2700,7 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     opt24.preserveInvariance = YES;
     opt24.preprocessorMacros = @{@"Z_KEY": @2, @"A_KEY": @"hello world"};
     NSString *ck24 = nil;
-    NSString *args24 = nm_v2_host_test_msl_compile_args(opt24, &ck24);
+    NSString *args24 = nm_v2_host_test_msl_compile_args(opt24, nil, &ck24);
     assert([args24 containsString:@"-std=macos-metal2.4"]);
     assert([args24 containsString:@"-fpreserve-invariance"]);
     assert([args24 containsString:@"-fmodules-cache-path="]);
@@ -2697,8 +2711,32 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
 
     MTLCompileOptions *opt31 = [[MTLCompileOptions alloc] init];
     opt31.languageVersion = MTLLanguageVersion3_1;
-    NSString *args31 = nm_v2_host_test_msl_compile_args(opt31, nil);
+    NSString *args31 = nm_v2_host_test_msl_compile_args(opt31, nil, nil);
     assert([args31 containsString:@"-std=metal3.1"]);
+    NSString *ciInclude = @"-I/System/Library/Frameworks/CoreImage.framework/Headers";
+    assert(![args31 containsString:ciInclude]);
+    NSString *ciKey = nil;
+    NSString *ciArgs = nm_v2_host_test_msl_compile_args(nil, @"#include \"CIKernelMetalLib.h\"\n", &ciKey);
+    assert([ciArgs containsString:ciInclude] && [ciKey containsString:ciInclude]);
+    assert(![ciKey containsString:@"_BUILDING_CORE_IMAGE_LIB_"]);
+    const SEL extra = sel_registerName("setAdditionalCompilerArguments:");
+    if ([opt31 respondsToSelector:extra]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(opt31, extra, @"-D_BUILDING_CORE_IMAGE_LIB_ -DUNRELATED=1");
+        nm_v2_host_test_msl_compile_args(opt31, nil, &ciKey);
+        assert([ciKey containsString:ciInclude] && [ciKey containsString:@"-D_BUILDING_CORE_IMAGE_LIB_"]);
+        assert(![ciKey containsString:@"UNRELATED"]);
+        assert(![ciKey containsString:@"__BUILDING_RUNTIME_COMPILE_HEADER__"]);
+        ((void (*)(id, SEL, id))objc_msgSend)(opt31, extra,
+            @"-w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__ -I/tmp/unrelated");
+        NSString *runtimeKey = nil;
+        NSString *runtimeArgs = nm_v2_host_test_msl_compile_args(opt31, nil, &runtimeKey);
+        assert([runtimeKey containsString:@"-D__BUILDING_RUNTIME_COMPILE_HEADER__"]);
+        assert([runtimeArgs containsString:runtimeKey] && ![runtimeKey containsString:@"unrelated"]);
+        opt31.preprocessorMacros = @{@"__BUILDING_RUNTIME_COMPILE_HEADER__": @0};
+        nm_v2_host_test_msl_compile_args(opt31, nil, &runtimeKey);
+        assert([runtimeKey containsString:@"-D__BUILDING_RUNTIME_COMPILE_HEADER__=0"]);
+        assert([runtimeKey componentsSeparatedByString:@"__BUILDING_RUNTIME_COMPILE_HEADER__"].count == 2);
+    }
 
     // 4. Real setPurgeableState: on standalone owned Buffer (> 64 KiB so not slab-allocated).
     // iceland NMUP7 (0052): sections 4, 5, 6, 8, 9 and 10 expect the purge where it is on (gen8 by default, or

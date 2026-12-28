@@ -38200,7 +38200,7 @@ static NSString *nm_v2_msl_modules_cache_dir(void) {
     return sDir;
 }
 
-static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **outCacheKeyArgs) {
+static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString *source, NSString **outCacheKeyArgs) {
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:@"--driver-mode=metal", @"-x", @"metal", nil];
     const NSUInteger version = (options && options.languageVersion)
         ? (NSUInteger)options.languageVersion
@@ -38250,6 +38250,27 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **o
             if (!name || !val) continue;
             [args addObject:nm_v2_msl_quote_arg([NSString stringWithFormat:@"-D%@=%@", name, val])];
         }
+    }
+    // Core Image embeds its headers in runtime MSL. Without the second define,
+    // request 13 tries to include the offline-only CIKernelMetalLibPrivate.h.
+    // Forward just the two build markers, before deriving the library cache key.
+    const SEL extraSel = sel_registerName("additionalCompilerArguments");
+    BOOL buildingCoreImage = NO;
+    if ([options respondsToSelector:extraSel]) {
+        id extra = ((id (*)(id, SEL))objc_msgSend)(options, extraSel);
+        if ([extra isKindOfClass:[NSString class]]) {
+            NSArray *flags = [extra componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            for (NSString *name in @[@"_BUILDING_CORE_IMAGE_LIB_", @"__BUILDING_RUNTIME_COMPILE_HEADER__"]) {
+                NSString *flag = [@"-D" stringByAppendingString:name];
+                if (![flags containsObject:flag] && ![flags containsObject:[flag stringByAppendingString:@"=1"]]) continue;
+                if ([name isEqualToString:@"_BUILDING_CORE_IMAGE_LIB_"]) buildingCoreImage = YES;
+                if (!macros[name]) [args addObject:flag];
+            }
+        }
+    }
+    // Standalone CIKL sources may still include the public header by basename.
+    if (buildingCoreImage || macros[@"_BUILDING_CORE_IMAGE_LIB_"] || [source containsString:@"CIKernelMetalLib.h"]) {
+        [args addObject:@"-I/System/Library/Frameworks/CoreImage.framework/Headers"];
     }
     if (outCacheKeyArgs) {
         *outCacheKeyArgs = [args componentsJoinedByString:@" "];
@@ -38392,7 +38413,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         : nil;
     if (srcUtf8 && srcUtf8.length > 0) {
         NSString *cacheKeyArgs = nil;
-        NSString *compileArgs = nm_v2_msl_compile_args(options, &cacheKeyArgs);
+        NSString *compileArgs = nm_v2_msl_compile_args(options, source, &cacheKeyArgs);
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
@@ -41896,9 +41917,9 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
     return ok;
 }
 
-extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs) {
+extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *source, NSString *__autoreleasing *outCacheKeyArgs) {
     NSString *ck = nil;
-    NSString *full = nm_v2_msl_compile_args(options, &ck);
+    NSString *full = nm_v2_msl_compile_args(options, source, &ck);
     if (outCacheKeyArgs) *outCacheKeyArgs = ck;
     return full;
 }

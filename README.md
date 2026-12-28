@@ -6,6 +6,8 @@
 
 ## 真机验证
 
+2026-12-28，在 leap11 上修复了 [Core Image 运行时编译](A829.md#core-image-runtime-compilation-26c5035r)。OPD2515 的反色测试从无输出变为 16,384 个像素全部正确。搭配[平板端集成分支](https://github.com/Weverses/OPPO-Pad-Mini-macOS-Release/tree/feat/ane-live-text)的内核配置，「预览」和「照片」均能显示大图并复制实况文本。系统识字依赖平板端的临时 ANE 服务，与默认关闭的 [MPS 计算卸载](objc/NativeAdrenoMetalV2/npu/README.md)分开测试。
+
 2026-12-25，在一台已安装 macOS 27.3（26C5035r）的 OPD2515 上，用 Pad Mini 内核 `a801d574` 和 [NativeMetal `ec0c8b7`](https://github.com/Weverses/NativeMetal-A829/commit/ec0c8b730cad2b79f5f29fc88271d4528b8e250b) 从内存启动。系统默认使用 `NMAdrenoMetal`，未启用额外提频。
 
 | 检查 | 结果 |
