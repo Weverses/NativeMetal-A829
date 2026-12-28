@@ -26446,6 +26446,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
         fn->_airStageInputAttributes = src->_airStageInputAttributes;
         fn->_hasAirStageInputAttributes = src->_hasAirStageInputAttributes;
+        fn->_vertexAttributes = src->_vertexAttributes;
     }
     fn->_ir3Bytecode = src->_ir3Bytecode;
     fn->_immWordsData = src->_immWordsData;
@@ -26466,6 +26467,11 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_vsWritesPsize = src->_vsWritesPsize;
     fn->_vsClipMask = src->_vsClipMask;
     fn->_shaderFlags = src->_shaderFlags;
+    fn->_stageInLayout = src->_stageInLayout;
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
     fn->_csLocalIdRegid = src->_csLocalIdRegid;
     fn->_csWgidConstid = src->_csWgidConstid;
     fn->_csWgsizeConstid = src->_csWgsizeConstid;
@@ -54076,7 +54082,9 @@ static void nm_v2_fill_base_limits(id device);
     }
     NMV2Argument *arg = [(id)bufferBinding isKindOfClass:[NMV2Argument class]] ? (NMV2Argument *)bufferBinding : nil;
     id<MTLArgumentEncoder> enc = (arg && arg->_makeArgumentEncoder) ? arg->_makeArgumentEncoder() : nil;
-    if (!enc && bufferBinding) {  // A binding whose type did not come from our own reflection
+    // A reflected constant struct (for example a Core Image gain map) is not an
+    // argument buffer. Only infer layouts for external bindings or indirect structs.
+    if (!enc && bufferBinding && (!arg || [arg->_bufferStructType isIndirectArgumentBuffer])) {
         MTLStructType *st = [bufferBinding bufferStructType];
         if (st) {
             enc = [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self
@@ -54088,7 +54096,7 @@ static void nm_v2_fill_base_limits(id device);
     static std::atomic<bool> sFirst{false};
     if (enc && !sFirst.exchange(true, std::memory_order_relaxed)) {
         os_log(nm_v2_os_log(), "nmv2-vfx first argument encoder from a buffer binding: index=%lu bytes=%lu",
-               (unsigned long)arg->_index, (unsigned long)enc.encodedLength);
+               (unsigned long)bufferBinding.index, (unsigned long)enc.encodedLength);
     }
     if (!enc) {
         nm_v2_oslog_err("newArgumentEncoderWithBufferBinding: -> nil (%s index=%lu)",
