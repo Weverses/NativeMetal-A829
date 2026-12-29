@@ -11107,9 +11107,12 @@ nmv2_ios_root_unlocked:
                     nm_pm4_a8xx_get_generic_clear_stats(&clears);
                     const auto a = nm_pm4_a8xx_tail_stats(3), b = nm_pm4_a8xx_tail_stats(6);
                     os_log(nm_v2_os_log(), "nmv2-app-clear submits=%u hw=%llu fallback=%llu "
-                           "tail3=%llu/%llu/%llu/%llu tail6=%llu/%llu/%llu/%llu", n,
+                           "tail3=%llu/%llu/%llu/%llu tail6=%llu/%llu/%llu/%llu "
+                           "skip=%u/%u lrz=%llu/%llu", n,
                            (unsigned long long)clears.hw_clears, (unsigned long long)clears.fallback_clears,
-                           a.valid, a.selected, a.binned, a.sys_fetch, b.valid, b.selected, b.binned, b.sys_fetch);
+                           a.valid, a.selected, a.binned, a.sys_fetch, b.valid, b.selected, b.binned, b.sys_fetch,
+                           a.rejects, b.rejects, nm_pm4_a8xx_get_a829_tail_lrz_seeds(),
+                           nm_pm4_a8xx_get_a829_tail_lrz_reuses());
                 }
                 os_log(nm_v2_os_log(), "nmv2-commit offload_at=%u inline=%llu queued=%llu", nm_v2_commit_offload_ops(NO),
                        (unsigned long long)self->_diagInlineSubmitCount.load(std::memory_order_relaxed),

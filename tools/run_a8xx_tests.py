@@ -63,6 +63,7 @@ RULES = [
     ("perfctr-off", "NM_A840_PERFCTR=0"),
     ("prefix-off", "NATIVE_METAL_A829_LRZ_PREFIX=0"),
     ("prefix-on", ""),
+    ("tail-cost", ""),
     ("tail-lrz-off", "NATIVE_METAL_A829_TAIL_LRZ=0 NM_A829_TAIL_FETCH=0"),
     ("tail-lrz-sys", "NATIVE_METAL_A829_TAIL_LRZ=1 NM_A829_TAIL_FETCH=0"),
     ("tail-lrz-gmem", "NATIVE_METAL_A829_TAIL_LRZ=1 NM_A829_TAIL_FETCH=1"),

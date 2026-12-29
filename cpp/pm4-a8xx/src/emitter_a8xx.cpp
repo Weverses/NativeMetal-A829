@@ -264,6 +264,7 @@ static bool a829_tail_gmem_wins(const NmRenderPassBeginPayload &rp, const NmA740
 
 struct TailCounts {
     std::atomic<uint64_t> valid{0}, selected{0}, binned{0}, sys_fetch{0};
+    std::atomic<uint32_t> rejects{0};
 };
 static TailCounts a829_tail[9]; // by colour attachment count
 
@@ -1736,7 +1737,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // Like Turnip's tu_render_pass_patch_input_gmem, distinguish a read of
     // earlier outputs from a feedback loop. The planner's automatic barrier
     // excludes UAV writes; also prove the attachment ranges and output masks.
+    enum TailReject : uint32_t {
+        NotCandidate = 1, ExtraPipe = 2, Feedback = 4, Barrier = 8, DrawOrder = 16,
+        Viewports = 32, OtherCommand = 64, DrawCount = 128, Aliased = 256
+    };
     struct TailFetch {
+        uint32_t reason = NotCandidate;
         uint32_t end = UINT32_MAX, fetch_bind = UINT32_MAX;
         uint32_t reads = 0, writes = 0, draws = 0, produced = 0;
         bool valid = false, admit = false;
@@ -1761,12 +1767,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             const auto &c = commands[j];
             switch (c.opcode) {
             case NM_CMD_BIND_RENDER_PIPELINE: {
-                if (t.reads || c.payload_bytes < sizeof(NmRenderPipelinePayload)) return TailFetch{};
+                if (t.reads || c.payload_bytes < sizeof(NmRenderPipelinePayload)) return TailFetch{.reason = ExtraPipe};
                 const auto &p = bound_pipeline(c);
                 output = p.output_mask();
                 if (const uint32_t reads = bind_fb_fetch_mask(c)) {
                     if (!output || (reads & output) || (reads & ~t.produced) ||
-                        ((reads | output) & ~pass_color_mask(rp))) return TailFetch{};
+                        ((reads | output) & ~pass_color_mask(rp))) return TailFetch{.reason = Feedback};
                     t.fetch_bind = j;
                     t.reads = reads;
                     t.writes = output;
@@ -1776,12 +1782,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_BARRIER:
                 if (barrier || !t.draws || c.inline_args[0] != 1u || c.inline_args[1] ||
                     c.inline_args[2] || c.inline_args[3] != NM_BARRIER_AUTO_FB_FETCH || c.inline_args[4])
-                    return TailFetch{};
+                    return TailFetch{.reason = Barrier};
                 barrier = true;
                 break;
             case NM_CMD_DRAW_PRIMITIVES:
             case NM_CMD_DRAW_INDEXED_PRIMITIVES:
-                if (consumed || barrier != (t.reads != 0u)) return TailFetch{};
+                if (consumed || barrier != (t.reads != 0u)) return TailFetch{.reason = DrawOrder};
                 consumed = barrier;
                 if (!consumed) {
                     t.produced |= output;
@@ -1793,9 +1799,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 break;
             case NM_CMD_SET_VIEWPORT_SCISSOR: {
                 NmViewportScissorPayload v{};
-                if (c.payload_bytes != sizeof(v)) return TailFetch{};
+                if (c.payload_bytes != sizeof(v)) return TailFetch{.reason = Viewports};
                 std::memcpy(&v, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(v));
-                if (v.viewport_index || v.viewport_count > 1) return TailFetch{};
+                if (v.viewport_index || v.viewport_count > 1) return TailFetch{.reason = Viewports};
                 const uint32_t w = rp.render_width, h = rp.render_height;
                 area = uint64_t(std::min<uint32_t>(v.scissor_w, w - std::min<uint32_t>(w, v.scissor_x))) *
                        std::min<uint32_t>(v.scissor_h, h - std::min<uint32_t>(h, v.scissor_y));
@@ -1812,10 +1818,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_NOP:
                 break;
             default: // Includes queries, fences, indirect draws and timestamps.
-                return TailFetch{};
+                return TailFetch{.reason = OtherCommand};
             }
         }
-        t.valid = consumed && t.draws >= 4 && t.draws <= 2048 && distinct_fb_targets(rp);
+        if (!consumed || t.draws < 4 || t.draws > 2048) return TailFetch{.reason = DrawCount};
+        if (!distinct_fb_targets(rp)) return TailFetch{.reason = Aliased};
+        t.reason = 0;
+        t.valid = true;
         return t;
     };
 
@@ -1908,7 +1917,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     static const bool sTailLrz = [] {
         const char *opt = std::getenv("NATIVE_METAL_A829_TAIL_LRZ");
         const char *legacy = std::getenv("NATIVE_METAL_DISABLE_LRZ_V126");
-        return opt && !std::strcmp(opt, "1") && !(legacy && legacy[0] && legacy[0] != '0');
+        return (!opt || std::strcmp(opt, "0")) && !(legacy && legacy[0] && legacy[0] != '0');
     }();
     // A disjoint final color read is not a depth dependency. Prove the WHOLE
     // pass before preserving a slot: either opaque monotone CLEAR writes, or
@@ -6194,8 +6203,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         cur_pass_state.oq_scratch_va = limits.oq_scratch_va;
                         cur_pass_state.oq_slots = &cur_pass_oq.slots;
                     }
-                    if (limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_tex_count)
-                        a829_tail[rp.color_count].sys_fetch.fetch_add(1, std::memory_order_relaxed);
+                    if (limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_tex_count) {
+                        auto &stats = a829_tail[rp.color_count];
+                        stats.sys_fetch.fetch_add(1, std::memory_order_relaxed);
+                        if (tail.reason) stats.rejects.fetch_or(tail.reason, std::memory_order_relaxed);
+                    }
                     batch_sysmem_emitted += 1ULL;
                     // census: a SYSMEM pass without a draw (log only). The body runs from the pass's
                     // command to its END_PASS; one draw ends the scan.
@@ -9670,7 +9682,8 @@ NmA829TailStats nm_pm4_a8xx_tail_stats(unsigned mrt) {
     if (mrt > 8) return {};
     const auto &s = nm::pm4_a8xx::a829_tail[mrt];
     return {s.valid.load(std::memory_order_relaxed), s.selected.load(std::memory_order_relaxed),
-            s.binned.load(std::memory_order_relaxed), s.sys_fetch.load(std::memory_order_relaxed)};
+            s.binned.load(std::memory_order_relaxed), s.sys_fetch.load(std::memory_order_relaxed),
+            s.rejects.load(std::memory_order_relaxed)};
 }
 
 void nm_pm4_a8xx_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {

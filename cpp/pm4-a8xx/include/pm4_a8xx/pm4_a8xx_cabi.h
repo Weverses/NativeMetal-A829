@@ -60,6 +60,7 @@ void nm_pm4_a8xx_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
  * every SYSMEM input pass, even ones ineligible for terminal binning. */
 typedef struct NmA829TailStats {
     uint64_t valid, selected, binned, sys_fetch;
+    uint32_t rejects; /* OR of TailReject reasons for SYSMEM input passes */
 } NmA829TailStats;
 NmA829TailStats nm_pm4_a8xx_tail_stats(unsigned mrt);
 

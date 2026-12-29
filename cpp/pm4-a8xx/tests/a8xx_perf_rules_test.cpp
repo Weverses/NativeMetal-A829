@@ -2012,6 +2012,7 @@ struct TablePass {
     uint32_t barrier_before = UINT32_MAX;
     bool raster_feedback = false, depth_load = false, combined_stencil = false;
     uint32_t index_count = 0;
+    bool tiny_scissor = false;
     uint32_t tail_mrt = 0; // 3 or 6: D32, one disjoint final fetch and its automatic dependency
 };
 std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear, TablePass pass = {}) {
@@ -2117,8 +2118,8 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     vp.width = static_cast<float>(W);
     vp.height = static_cast<float>(H);
     vp.zfar = 1.0f;
-    vp.scissor_w = W;
-    vp.scissor_h = H;
+    vp.scissor_w = pass.tiny_scissor ? 64 : W;
+    vp.scissor_h = pass.tiny_scissor ? 64 : H;
     vp.viewport_count = 1;
     vp.guardband_horz = 511;
     vp.guardband_vert = 511;
@@ -3755,6 +3756,27 @@ void test_lrz_prefix(bool enabled) {
     check("load", {solid, solid, fetch}, 0, {true, UINT32_MAX, false, true});
     check("short slot", {solid, solid, fetch}, 0, sys, 1, a829, 2u << 20);
     check("A840", {solid, solid, fetch}, 0, sys, 1, NM_ADRENO840_CHIP_ID);
+}
+
+void test_tail_cost() {
+    TableDraw write, fetch;
+    fetch.pipe = TableDraw::ReadsPicture;
+    fetch.zwrite = false;
+    auto cfg = live_cfg(NM_ADRENO829_CHIP_ID);
+    cfg.vsc_bo_va = 0x126000000ULL;
+    cfg.vsc_bo_bytes = 8u << 20;
+    for (bool tiny : {false, true}) {
+        TablePass pass{.depth_load = true, .index_count = 128, .tiny_scissor = tiny, .tail_mrt = 3};
+        const auto batch = make_table_batch({write, write, write, fetch}, 1.f, pass);
+        const auto before = nm_pm4_a8xx_tail_stats(3);
+        NmPm4SegmentedResult out{};
+        const auto st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &out);
+        const auto after = nm_pm4_a8xx_tail_stats(3);
+        CHECK(st == NM_EMIT_OK && after.valid - before.valid == 1 && after.selected - before.selected == !tiny &&
+              after.binned - before.binned == !tiny && after.sys_fetch - before.sys_fetch == tiny,
+              "terminal bandwidth selection tiny=%d status=%d", tiny, int(st));
+        nm_pm4_a8xx_result_free(&out);
+    }
 }
 
 // Follow IB2 calls instead of interpreting texture descriptors as packets.
@@ -5929,7 +5951,7 @@ int main(int argc, char **argv) {
     static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm", "fbd-ref", "fbd-reuse", "cost-on", "cost-off",
                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
-                                         "tail-lrz-sys", "tail-lrz-gmem", "tail-lrz-off", "prefix-on", "prefix-off", "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                         "tail-cost", "tail-lrz-sys", "tail-lrz-gmem", "tail-lrz-off", "prefix-on", "prefix-off", "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
@@ -5944,7 +5966,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr,
                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
                      "fbd-all|fbd-spm|fbd-ref|fbd-reuse|cost-on|cost-off|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
-                     "tail-lrz-sys|tail-lrz-gmem|tail-lrz-off|prefix-on|prefix-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
+                     "tail-cost|tail-lrz-sys|tail-lrz-gmem|tail-lrz-off|prefix-on|prefix-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
                      argv[0]);
         return 2;
     }
@@ -6116,6 +6138,12 @@ int main(int argc, char **argv) {
         std::printf("PASS: perf counters %s: %s\n", argv[1],
                     perfctr_on ? "A829 reads only the timestamp; A840 reads the full catalogue; A740 rejects"
                                : "NM_A840_PERFCTR=0: A829, A840 and A740 reject the command");
+        return 0;
+    }
+    if (!std::strcmp(argv[1], "tail-cost")) {
+        test_tail_cost();
+        if (g_fail) return 1;
+        std::printf("PASS: A829 terminal bandwidth selection\n");
         return 0;
     }
     if (!std::strcmp(argv[1], "tail-lrz-sys") || !std::strcmp(argv[1], "tail-lrz-gmem") ||
