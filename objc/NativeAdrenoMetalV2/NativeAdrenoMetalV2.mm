@@ -18524,18 +18524,20 @@ static BOOL nm_v2_reuse_ubwc(NMV2DeviceState *st, MTLTextureDescriptor *desc, ui
 }
 
 // Only standalone sampled mips have this exact TILE_ALL layout and a single
-// cache token. Imported, aliased and compressed textures stay on the blit path.
+// cache token. Imported, aliased and UBWC textures stay on the blit path.
 // The caller has validated the mip, region and client row length.
 template<bool upload>
 static bool nm_v2_a829_transfer_mip(NMV2Texture *tex, uint32_t chip, NSUInteger level,
                                     MTLRegion region, const void *input, void *output, size_t stride) {
     if (chip != NM_ADRENO829_CHIP_ID || tex->_layout != NM_LAYOUT_TILED_6_3 ||
-        !tex->_hasMipLayout || tex->_nmPixelFormat != NM_FMT_RGBA8_UNORM) return false;
+        !tex->_hasMipLayout) return false;
+    const bool bc = nm_a829_tiled_bc_format(tex->_nmPixelFormat);
+    if (!bc && tex->_nmPixelFormat != NM_FMT_RGBA8_UNORM) return false;
     static const bool enabled = [] {
         const char *e = getenv("NM_A829_DIRECT_TILED");
         return e && !strcmp(e, "1");
     }();
-    if (!enabled || tex->_parentTexture || tex->_parentBuffer || tex->_heap || tex->_iosurface ||
+    if ((!bc && !enabled) || tex->_parentTexture || tex->_parentBuffer || tex->_heap || tex->_iosurface ||
         tex->_iosurfaceShadowRoot || tex->_physRange.byteExtent || tex->_rootRes.token_id ||
         tex->_desc.storageMode != MTLStorageModeShared || tex->_desc.textureType != MTLTextureType2D ||
         tex->_desc.usage != MTLTextureUsageShaderRead || tex->_desc.arrayLength != 1 ||
@@ -18544,9 +18546,15 @@ static bool nm_v2_a829_transfer_mip(NMV2Texture *tex, uint32_t chip, NSUInteger 
     const auto &layout = tex->_mipLayout;
     const size_t pitch = layout.level_pitch[level], offset = layout.level_offset[level];
     const size_t size = layout.level_size[level];
-    if (!pitch || pitch % 256 || region.origin.x + region.size.width > pitch / 4 ||
-        ((region.origin.y + region.size.height + 15) & ~size_t(15)) > size / pitch ||
-        (region.size.height > 1 && stride > (SIZE_MAX - region.size.width * 4) / (region.size.height - 1)))
+    // BC origins were checked for 4x4 alignment. The tail (2x2, 1x1)
+    // still consumes one complete opaque block per level.
+    const unsigned dim = bc ? 4 : 1;
+    const unsigned cpp = bc ? (tex->_nmPixelFormat == NM_FMT_BC4_R_UNORM ? 8 : 16) : 4;
+    const size_t x = region.origin.x / dim, y = region.origin.y / dim;
+    const size_t w = (region.size.width + dim - 1) / dim, h = (region.size.height + dim - 1) / dim;
+    if (!pitch || pitch % (64 * cpp) || x + w > pitch / cpp ||
+        ((y + h + 15) & ~size_t(15)) > size / pitch ||
+        (h > 1 && stride > (SIZE_MAX - w * cpp) / (h - 1)))
         return false;
     NmV2ResourceInfo res{};
     NMV2_LOCK_RAW(tex->_purgeLock) {
@@ -18561,9 +18569,13 @@ static bool nm_v2_a829_transfer_mip(NMV2Texture *tex, uint32_t chip, NSUInteger 
                                                 res.token_kind, res.token_flags) != NM_V2_OK)
         return false;
     uint8_t *pixels = (uint8_t *)res.cpu_ptr + offset;
-    nm_a829_tiled::copy<upload>(upload ? pixels : (uint8_t *)output,
-                               upload ? (const uint8_t *)input : pixels, pitch, stride,
-                               region.origin.x, region.origin.y, region.size.width, region.size.height);
+    auto *dst = upload ? pixels : (uint8_t *)output;
+    const auto *src = upload ? (const uint8_t *)input : pixels;
+    switch (cpp) {
+        case 4:  nm_a829_tiled::copy<upload, 4>(dst, src, pitch, stride, x, y, w, h); break;
+        case 8:  nm_a829_tiled::copy<upload, 8>(dst, src, pitch, stride, x, y, w, h); break;
+        case 16: nm_a829_tiled::copy<upload, 16>(dst, src, pitch, stride, x, y, w, h); break;
+    }
     if (upload && nm_v2_resource_mark_cpu_written(dev, res.token_id, res.token_generation,
                                                   res.token_kind, res.token_flags) != NM_V2_OK)
         nm_v2_oslog_err("replaceRegion: tiled mip cache publication failed");
@@ -21609,15 +21621,28 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
     return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
 }
 
-// The A829 all-tiled descriptor covers owned, sampled-only RGBA8.
+// The A829 all-tiled descriptor covers owned, sampled-only colour textures.
 // A shared image may cost more to upload than it saves over its lifetime,
 // so keep the CPU-visible path and volume experiment opt-in.
 static BOOL nm_v2_a829_sample_tiled(MTLTextureDescriptor *desc, uint16_t fmt) {
-    if (fmt != NM_FMT_RGBA8_UNORM || !desc.allowGPUOptimizedContents ||
+    if (!desc.allowGPUOptimizedContents ||
         desc.usage != MTLTextureUsageShaderRead || desc.sampleCount != 1 ||
         desc.arrayLength != 1 || desc.width < 16 || desc.height < 16 ||
         (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeShared))
         return NO;
+    if (nm_a829_tiled_bc_format(fmt)) {
+        // Small BC levels still occupy at least 8/16 KiB each when tiled.
+        // Limit overhead to large Shared images with a direct CPU upload path.
+        static const bool bc = [] {
+            const char *e = getenv("NM_A829_TILED_BC");
+            const char *disable = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
+            return e && !strcmp(e, "1") && (!disable || !*disable || !strcmp(disable, "0"));
+        }();
+        return bc && desc.storageMode == MTLStorageModeShared && desc.textureType == MTLTextureType2D &&
+               desc.width >= 1024 && desc.height >= 1024 && desc.mipmapLevelCount >= 2 &&
+               desc.mipmapLevelCount <= 15 && (std::max(desc.width, desc.height) >> (desc.mipmapLevelCount - 1));
+    }
+    if (fmt != NM_FMT_RGBA8_UNORM) return NO;
     if (desc.textureType == MTLTextureType3D && desc.mipmapLevelCount == 1) {
         static const bool volumes = [] {
             const char *e = getenv("NATIVE_METAL_DISABLE_3D_TILED");

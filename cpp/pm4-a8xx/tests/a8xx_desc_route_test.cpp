@@ -148,6 +148,26 @@ void test_ubwc_levels() {
 // of a UBWC chain. Field definitions: fd6_view.cc, A8XX descriptor words 4,6,7.
 static void test_a829_sampled_layouts() {
     uint32_t words[16]{};
+    for (const auto fmt : {NM_FMT_BC4_R_UNORM, NM_FMT_BC5_RG_UNORM, NM_FMT_BC7_RGBA_UNORM_SRGB}) {
+        const uint32_t cpp = fmt == NM_FMT_BC4_R_UNORM ? 8 : 16;
+        auto bc = tex2d(fmt, 2048, 2048, cpp, 0x100000000ULL);
+        tiled(bc, 1);
+        // Width/height are texels; pitch and level spacing count 4x4 blocks.
+        bc.mip_levels = 12;
+        bc.array_pitch_bytes = cpp * 357376u;
+        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &bc, words) == NM_EMIT_OK &&
+              (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) &&
+              bool(words[4] & A8XX_TEX_MEMOBJ_4_SRGB) == (fmt == NM_FMT_BC7_RGBA_UNORM_SRGB) &&
+              (words[6] & A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET__MASK) == 512u * cpp * 8u &&
+              (words[6] >> 28) == 11, "A829 tiled BC mips fmt=%u", fmt);
+        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &bc, words) != NM_EMIT_OK,
+              "BC extension is A829-only");
+        bc.array_pitch_bytes -= 4096;
+        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &bc, words) != NM_EMIT_OK, "short BC level");
+        bc.array_pitch_bytes += 4096;
+        bc.tex_type = NM_A740_TEX_3D;
+        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &bc, words) != NM_EMIT_OK, "no BC volume");
+    }
     auto p = tex2d(NM_FMT_RGBA8_UNORM, 512, 512, 4, 0x100000000ULL);
     tiled(p, 1);
     p.mip_levels = 10;
