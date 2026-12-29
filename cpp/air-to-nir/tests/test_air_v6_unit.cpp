@@ -1500,14 +1500,25 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         }
     }
 
-    // The revision ends "+build-<build tag>" (air_to_nir/compiler_revision.h)
+    // Keep the full default revision, including Mesa and the build tag.
+    // An enabled fetch trial must insert exactly one policy word before the
+    // architecture-specific suffix; accepting either value would hide a collision.
+    std::string expected_rev = NM_AIR_COMPILER_REVISION;
+#ifdef IR3_HAS_NM_FETCH_LIMIT
+    const char *fetch = std::getenv("NM_AIR_FETCH_WINDOW");
+    if (fetch && std::strcmp(fetch, "1") == 0) {
+        const auto suffix = expected_rev.find("-a750r3-");
+        if (suffix == std::string::npos) return false;
+        expected_rev.insert(suffix, "-fetch-window");
+    }
+#endif
     const char *comp_rev = nm_air_compiler_revision();
     char *rev_end = nullptr;
     const unsigned long rev_num = (comp_rev && std::strncmp(comp_rev, "air-to-nir-v", 12) == 0)
                                       ? std::strtoul(comp_rev + 12, &rev_end, 10)
                                       : 0ul;
-    if (!comp_rev || std::strcmp(comp_rev, NM_AIR_COMPILER_REVISION) != 0 || rev_num < 25ul || !rev_end || *rev_end != '-') {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected %s for cache invalidation, got '%s'\n", NM_AIR_COMPILER_REVISION,
+    if (!comp_rev || expected_rev != comp_rev || rev_num < 25ul || !rev_end || *rev_end != '-') {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected %s for cache invalidation, got '%s'\n", expected_rev.c_str(),
                      comp_rev ? comp_rev : "<null>");
         return false;
     }
