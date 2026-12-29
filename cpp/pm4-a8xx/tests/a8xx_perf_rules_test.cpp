@@ -3363,8 +3363,10 @@ void test_compositor_vsc(bool on) {
 // A 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
 // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
 // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
+enum class RepeatFetch { None, Clean, Explicit, Alias, SideEffects, Unknown, Overlap, Rebind };
 std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor,
-                                    const NmCommandRecord *barrier = nullptr, bool before_bind = false) {
+                                    const NmCommandRecord *barrier = nullptr, bool before_bind = false,
+                                    RepeatFetch repeat = RepeatFetch::None) {
     constexpr uint32_t w = 256u, h = 256u;
     Pipe plain = blend_pipe();
     Pipe reader = blend_pipe();
@@ -3397,6 +3399,18 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
     rp.colors[0].layout = NM_LAYOUT_LINEAR;
     rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    if (repeat != RepeatFetch::None) {
+        rp.color_count = 2;
+        rp.colors[1] = rp.colors[0];
+        if (repeat != RepeatFetch::Alias) rp.colors[1].va = kColorVa + (1u << 20);
+        ress.push_back(make_res(4, NM_RES_TEXTURE_2D, rp.colors[1].va, rp.colors[1].size_bytes,
+                                NM_FMT_BGRA8_UNORM, w, h, w * 4u));
+        reader.mrt.mrt_count = 2;
+        reader.mrt.mrts[1] = reader.mrt.mrts[0];
+        if (repeat != RepeatFetch::Overlap) reader.mrt.mrts[0].ps_output_regid = 0xfcu;
+        if (repeat != RepeatFetch::Unknown) reader.pl.fs_flags |= NM_FS_READONLY_BINDINGS;
+        if (repeat != RepeatFetch::SideEffects) reader.link.flags |= NM_LINK_FLAG_FS_NO_SIDE_EFFECTS;
+    }
     const uint32_t rp_off = push(&rp, sizeof(rp));
     auto push_pipe = [&](const Pipe &p, uint32_t *bytes) -> uint32_t {
         const uint32_t off = push(&p.pl, sizeof(p.pl));
@@ -3439,6 +3453,7 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
         c.inline_args[1] = 1;
         cmds.push_back(c);
         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
+        if (repeat != RepeatFetch::None) rels.push_back({0, 3, 0, rp.colors[1].va, 2, 0});
     }
     auto bind = [&](uint32_t off, uint32_t bytes) {
         NmCommandRecord c = base(NM_CMD_BIND_RENDER_PIPELINE);
@@ -3470,6 +3485,18 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
     bind(reader_off, reader_bytes);
     if (barrier && !before_bind) cmds.push_back(*barrier);
     draw();
+    if (repeat != RepeatFetch::None) {
+        if (repeat == RepeatFetch::Rebind) bind(reader_off, reader_bytes);
+        else {
+            auto c = base(NM_CMD_SET_VIEWPORT_SCISSOR);
+            c.payload_offset = vp_off;
+            c.payload_bytes = sizeof(vp);
+            cmds.push_back(c);
+        }
+        auto b = *barrier;
+        if (repeat == RepeatFetch::Explicit) b.inline_args[3] = 0;
+        cmds.push_back(b);
+    }
     draw();
     bind(plain_off, plain_bytes);
     draw();
@@ -3643,6 +3670,31 @@ void test_fbd_reuse(bool enabled) {
               stats.drained_draws == (folded ? 1u : 2u), "%s: draws=%u drain mask=%x drains=%llu fetches=%llu",
               k.name, draw, mask, (unsigned long long)stats.drained_draws, (unsigned long long)stats.fetch_draws);
         std::printf("%-16s dwords=%zu draws=%u drain mask=%x\n", k.name, words.size(), draw, mask);
+    }
+    // Two automatic fetches separated by viewport state. Count the actual
+    // waits between draws, not the planner's number of barrier commands.
+    for (auto r : {RepeatFetch::Clean, RepeatFetch::Explicit, RepeatFetch::Alias, RepeatFetch::SideEffects,
+                   RepeatFetch::Unknown, RepeatFetch::Overlap, RepeatFetch::Rebind}) {
+        NmCommandRecord b{};
+        b.opcode = NM_CMD_BARRIER;
+        b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS | full;
+        b.pass_id = 1;
+        b.inline_args[0] = 1;
+        b.inline_args[3] = NM_BARRIER_AUTO_FB_FETCH;
+        const auto batch = make_fbf_batch(NM_RENDER_MODE_SYSMEM, true, false, &b, false, r);
+        std::vector<uint32_t> words;
+        CHECK(emit(NM_ADRENO829_CHIP_ID, true, batch, &words) == NM_EMIT_OK, "repeated fetch: emit failed");
+        unsigned draws = 0, first = 0, second = 0;
+        for (const auto &op : decode_pkt7(words)) {
+            if (is_draw_op(op.opcode)) ++draws;
+            if (op.opcode == CP_WAIT_FOR_IDLE) {
+                if (draws == 1) ++first;
+                if (draws == 2) ++second;
+            }
+        }
+        CHECK(draws == 4 && first && (second == 0) == (enabled && r == RepeatFetch::Clean),
+              "repeated fetch case %u: draws=%u first WFI=%u second WFI=%u", unsigned(r), draws, first, second);
+        std::printf("repeated fetch %u: WFI %u + %u\n", unsigned(r), first, second);
     }
 }
 

@@ -506,6 +506,22 @@ static bool pass_has_stencil(const NmRenderPassBeginPayload &rp) {
                                     (ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
 }
 
+// The normal UBWC allocation includes its metadata; a slice or an explicit
+// plane offset does not give this proof. Treat holes and missing ranges as unknown.
+static bool distinct_fb_targets(const NmRenderPassBeginPayload &rp) {
+    const uint32_t count = rp.color_count + (rp.has_depth_stencil ? 1u : 0u);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &a = i < rp.color_count ? rp.colors[i] : rp.depth_stencil;
+        if (!a.va || !a.size_bytes || a.size_bytes > UINT64_MAX - a.va || a.pixel_format == NM_FMT_NONE ||
+            (a.flags & (NM_ATT_FLAG_HAS_UBWC_SLICE | NM_ATT_FLAG_HAS_EXPLICIT_UBWC))) return false;
+        for (uint32_t j = 0; j < i; ++j) {
+            const auto &b = rp.colors[j];
+            if (a.va < b.va + b.size_bytes && b.va < a.va + a.size_bytes) return false;
+        }
+    }
+    return true;
+}
+
 void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
     uint64_t cur = slot.load(std::memory_order_relaxed);
     while (val > cur && !slot.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {
@@ -1442,6 +1458,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool fbd_sysmem = false;
         bool fbd_pass_any = false;
         bool allow_fbd_reuse = false;
+        bool distinct_targets = false, immutable_fetch = false, skip_fetch_sync = false;
+        uint32_t previous_auto_fetch = 0u;
         bool pipe_reads_fb = false;
         bool scope_fetch = false, fetch_ordered = false, pipe_feeds_back = false;
         bool path_scheduled = false, path_drain = false, path_unordered = false;
@@ -1505,6 +1523,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // such pipeline or the raster-order feedback flag; mode 0, never.
     auto fbd_wanted = [&](const PassInnerState &ps, bool record_only) -> bool {
         if (record_only || !ps.fbd_sysmem || fbd_mode == 0u) return false;
+        if (ps.skip_fetch_sync) return false;
         if (ps.path_scheduled) return ps.path_drain;
         return fbd_mode == 2u ? ps.fbd_pass_any : ps.pipe_reads_fb;
     };
@@ -1526,6 +1545,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             if (rc != NM_EMIT_OK) return rc;
             if (!reused) ++batch_a840_fbd_draws;
         }
+        ps.skip_fetch_sync = false;
         // As in Turnip's dynamic prim mode, order the draws that need it, not every primitive of a pass that contains
         // one. The latest drain has finished all writes that this draw fetches, so only a draw that writes what it reads
         // needs the mode, for its own overlaps. Leaving the mode takes no wait: a later draw may write what this one
@@ -2095,9 +2115,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 pstate.pipe_bound = true;
                 pstate.pipe_reads_fb = reads_fb;
-                if (pstate.scope_fetch || t_prof.render()) {
+                if (pstate.scope_fetch || pstate.distinct_targets || t_prof.render()) {
                     const uint32_t reads = (rp_pl.fs_flags >> 8) & 0xff;
-                    pstate.pipe_feeds_back = (reads & bound_pipeline(c).output_mask()) != 0;
+                    const auto &p = bound_pipeline(c);
+                    pstate.pipe_feeds_back = (reads & p.output_mask()) != 0;
+                    pstate.immutable_fetch = pstate.distinct_targets && reads && !pstate.pipe_feeds_back &&
+                        (reads >> pstate.color_count) == 0u && p.has_ext2 && p.mrt.mrt_count > 0u &&
+                        p.mrt.mrt_count <= pstate.color_count && (rp_pl.fs_flags & NM_FS_READONLY_BINDINGS) &&
+                        (p.link.flags & NM_LINK_FLAG_FS_NO_SIDE_EFFECTS) && !(p.link.flags & NM_LINK_FLAG_DUAL_SRC_BLEND);
                 }
                 pstate.cull_mode = rp_pl.cull_mode;
                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
@@ -5566,6 +5591,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // Restrict the experiment to the same A829 1x feedback passes, in
                             // original order. PathSchedule already supplies its own level drains.
                             cur_pass_state.allow_fbd_reuse = sReuseFbBarrier && dynamic_order && !scheduled_end;
+                            cur_pass_state.distinct_targets = cur_pass_state.allow_fbd_reuse &&
+                                writer.a840_fastsync_active() && !oq_vis_va && !cmd.inline_args[2] &&
+                                !pass_has_stencil(rp) && rp.color_count > 1u && distinct_fb_targets(rp);
                             if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
                                 g_pm4_last_tag = "sys_fb_layered";
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -8394,6 +8422,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_BARRIER: {
                 if (auto *d = t_prof.render()) ++d->barriers_in_pass;
                 else if (t_prof.armed) ++t_prof.cur_barriers;
+                // Only consecutive automatic reads by the *same* pipeline. A
+                // viewport/scissor change cannot write an attachment. Keep the first
+                // complete barrier and its ME wait; any rebind, intervening command,
+                // explicit barrier, self-write or unknown provenance breaks the run.
+                auto &ps = cur_pass_state;
+                if (ps.immutable_fetch && cmd.inline_args[3] == NM_BARRIER_AUTO_FB_FETCH &&
+                    cmd.inline_args[0] == 1u && !cmd.inline_args[1] && !cmd.inline_args[2] && !cmd.inline_args[4] &&
+                    (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) && (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) &&
+                    (!ps.has_depth_plane || (ps.last_ds_valid && !ps.last_ds.depth_write_enable)) &&
+                    ci + 1u < hdr.command_count && commands[ci + 1u].opcode == NM_CMD_DRAW_PRIMITIVES &&
+                    commands[ci + 1u].pass_id == cmd.pass_id) {
+                    const auto prev = ps.previous_auto_fetch;
+                    ps.previous_auto_fetch = ci + 1u;
+                    if (prev && (ci == prev + 1u ||
+                                 (ci == prev + 2u && commands[ci - 1u].opcode == NM_CMD_SET_VIEWPORT_SCISSOR))) {
+                        ps.skip_fetch_sync = true;
+                        break;
+                    }
+                }
                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);

@@ -53777,10 +53777,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_fsHasReflectedSlotMask = fsFn->_hasReflectedSlotMask;
     pso->_hasReflectedSlotMask = (vsFn->_hasReflectedSlotMask && fsFn->_hasReflectedSlotMask);
     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
+    const bool noBindingWrites = st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && pso->_hasBindingReflection &&
+        !pso->_openGLModeEnabled && !pso->_rwBufSlotMask && !pso->_rwTexSlotMaskLo && !pso->_rwTexSlotMaskHi &&
+        !pso->_usesArgbufSlots;
+    // Even a read-only texture could alias another attachment. For repeated
+    // framebuffer fetch, require the attachments to be the only resource inputs.
+    if (noBindingWrites && pso->_fsFbFetchMask && !pso->_usesBufferVaTable && !attrCount &&
+        !pso->_usedBufSlotMask && !pso->_usedTexSlotMaskLo && !pso->_usedTexSlotMaskHi &&
+        !vsFn->_directUboRefBufMask && !fsFn->_directUboRefBufMask) {
+        pso->_descTemplate.fs_flags |= NM_FS_READONLY_BINDINGS;
+    }
     // A pass that fills paths may be drawn in another order (path_schedule.hpp). What a pipeline does to the targets stands
     // in its state; here is said that it does nothing else, and that a path blit's rectangles can be read from its vertex data.
-    if (st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && [self supportsMemorylessRenderTargets] &&
-        pso->_hasBindingReflection && !pso->_openGLModeEnabled && !pso->_rwBufSlotMask && !pso->_rwTexSlotMaskLo && !pso->_rwTexSlotMaskHi && !pso->_usesArgbufSlots) {
+    if (noBindingWrites && [self supportsMemorylessRenderTargets]) {
         pso->_descTemplate.fs_flags |= NM_FS_PATH_DRAW;
         NSString *vs = vsFn.name;       // QuartzCore's, for half and for float colours
         if ([vs isEqualToString:@"path_blit_vert_lph"] || [vs isEqualToString:@"path_blit_vert_lpf"]) {

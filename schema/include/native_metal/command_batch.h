@@ -73,6 +73,11 @@ enum NmVisibilityResultType {
     NM_VISIBILITY_RESULT_TYPE_ACCUMULATE = 1,
 };
 
+/* NM_CMD_BARRIER [1,0,0,1,0]: planner-inserted A829 draw-bundle fetch only,
+ * no known pass UAV writes or self-feedback. The fourth word is zero for user
+ * barriers, merged barriers and older producers. Not a cache-coherence proof. */
+#define NM_BARRIER_AUTO_FB_FETCH UINT64_C(1)
+
 /* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
 #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
 #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
@@ -393,6 +398,9 @@ typedef struct NmRenderPassBeginPayload {
  * inline_args[3]. Zero means unknown, never an empty draw. */
 #define NM_FS_PATH_DRAW (UINT32_C(1) << 16)
 #define NM_FS_PATH_RECT (UINT32_C(1) << 17)
+/* A829 fetch pipeline: VS/FS reflection proves no external buffer, texture
+ * or vertex bindings. Attachment write and alias checks are still required. */
+#define NM_FS_READONLY_BINDINGS (UINT32_C(1) << 18)
 /* In the box: its rectangles overlap each other (or nobody looked). */
 #define NM_PATH_RECT_OVERLAPS (UINT64_C(1) << 63)
 
