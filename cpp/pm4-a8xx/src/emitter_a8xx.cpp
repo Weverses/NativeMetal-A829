@@ -1698,6 +1698,72 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         }
         return mask;
     };
+    // Like Turnip's tu_render_pass_patch_input_gmem, distinguish a read of
+    // earlier outputs from a feedback loop. The planner's automatic barrier
+    // excludes UAV writes; also prove the attachment ranges and output masks.
+    struct TailFetch {
+        uint32_t end = UINT32_MAX, fetch_bind = UINT32_MAX;
+        uint32_t reads = 0, writes = 0, draws = 0, produced = 0;
+        bool valid = false, admit = false;
+    };
+    static const bool log_tail = std::getenv("NM_A829_LOG_TAIL") != nullptr;
+    static const bool try_tail = [] {
+        const char *mode = std::getenv("NM_A829_TAIL_FETCH");
+        return mode && !std::strcmp(mode, "1");
+    }();
+    auto scan_tail = [&](const NmRenderPassBeginPayload &rp, uint32_t begin, uint32_t end) {
+        TailFetch t;
+        t.end = end;
+        uint32_t output = 0;
+        bool barrier = false, consumed = false;
+        for (uint32_t j = begin + 1; j < end; ++j) {
+            const auto &c = commands[j];
+            switch (c.opcode) {
+            case NM_CMD_BIND_RENDER_PIPELINE: {
+                if (t.reads || c.payload_bytes < sizeof(NmRenderPipelinePayload)) return TailFetch{};
+                const auto &p = bound_pipeline(c);
+                output = p.output_mask();
+                if (const uint32_t reads = bind_fb_fetch_mask(c)) {
+                    if (!output || (reads & output) || (reads & ~t.produced) ||
+                        ((reads | output) & ~pass_color_mask(rp))) return TailFetch{};
+                    t.fetch_bind = j;
+                    t.reads = reads;
+                    t.writes = output;
+                }
+                break;
+            }
+            case NM_CMD_BARRIER:
+                if (barrier || !t.draws || c.inline_args[0] != 1u || c.inline_args[1] ||
+                    c.inline_args[2] || c.inline_args[3] != NM_BARRIER_AUTO_FB_FETCH || c.inline_args[4])
+                    return TailFetch{};
+                barrier = true;
+                break;
+            case NM_CMD_DRAW_PRIMITIVES:
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                if (consumed || barrier != (t.reads != 0u)) return TailFetch{};
+                consumed = barrier;
+                if (!consumed) t.produced |= output;
+                ++t.draws;
+                break;
+            case NM_CMD_SET_VERTEX_BUFFERS:
+            case NM_CMD_SET_VIEWPORT_SCISSOR:
+            case NM_CMD_SET_DEPTH_STENCIL_STATE:
+            case NM_CMD_SET_BLEND_COLOR:
+            case NM_CMD_SET_GRAPHICS_CONSTANTS:
+            case NM_CMD_SET_GRAPHICS_BINDLESS:
+            case NM_CMD_SET_SHADER_UBO:
+            case NM_CMD_SET_FS_PREFETCH:
+            case NM_CMD_SET_DEPTH_BIAS:
+            case NM_CMD_NOP:
+                break;
+            default: // Includes queries, fences, indirect draws and timestamps.
+                return TailFetch{};
+            }
+        }
+        t.valid = consumed && t.draws >= 4 && t.draws <= 2048 && distinct_fb_targets(rp);
+        return t;
+    };
+
     // Fold the monotone-depth proof into the mandatory pass budgeting walk. Once
     // an operation cannot be proved safe, the last covered draw is final.
     struct LrzPrefix {
@@ -3298,6 +3364,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                         if (ubwc_target) batch_a840_ubwc_passes += 1ULL;
                     }
+                    TailFetch tail;
                     NmA740GmemTilePlan plan{};
                     uint32_t gmem_end_ci = hdr.command_count;
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
@@ -3330,6 +3397,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (gmem_end_ci >= hdr.command_count) {
                             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
                         }
+
+                        if (limits.chip_id == NM_ADRENO829_CHIP_ID && rp.color_count > 1 && rp.has_depth_stencil &&
+                            rp.sample_count <= 1 && rp.reserved <= 1 && !resolve_mask && !oq_vis_va &&
+                            !(cmd.inline_args[2] & ~NM_BEGIN_PASS_FLAG_DEPTH_UNCHANGED) &&
+                            !has_sep_stencil && !pass_has_stencil(rp) && can_fallback_to_sysmem(rp)) {
+                            tail = scan_tail(rp, ci, gmem_end_ci);
+                            tail.admit = tail.valid && try_tail && plan.total_tiles > 4 &&
+                                         limits.enable_gmem_ib2 && limits.vsc_bo_va &&
+                                         limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
+                                         !hw_vsc_disabled() && a840_vsc_enabled();
+                        }
+                        if (log_tail && rp.color_count > 1)
+                            std::fprintf(stderr, "[NM-TAIL] shape %ux%u m=%u flags=%llu valid=%d admit=%d draws=%u "
+                                         "read=%u write=%u tiles=%u vsc=%d ib2=%d\n", rp.render_width, rp.render_height,
+                                         rp.color_count, (unsigned long long)cmd.inline_args[2], tail.valid, tail.admit,
+                                         tail.draws, tail.reads, tail.writes, plan.total_tiles, !!limits.vsc_bo_va,
+                                         !!limits.enable_gmem_ib2);
 
                         // Pre-VSC early SYSMEM short-circuit (BEFORE recording GMEM preamble/body
                         // scratch IBs or O(N^2) BO dedup): without HW VSC tile-visibility culling,
@@ -3388,7 +3472,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // target prevents clipping. The existing >4-tile guard is
                             // therefore certain to demote: skip recording the entire
                             // disposable GMEM body, including its per-draw state.
-                            if (a829_cost && fetch_barriers && !pre_vsc_fb_guard_disabled() &&
+                            if (a829_cost && fetch_barriers && !tail.admit && !pre_vsc_fb_guard_disabled() &&
                                 plan.total_tiles > 4u && early_draw_count >= 4u) {
                                 const auto full_store = [](const NmRenderPassAttachmentDesc &a) {
                                     return a.pixel_format != NM_FMT_NONE && a.store_action == NM_STORE_ACTION_STORE &&
@@ -4784,7 +4868,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 a840_fewdraw_demote_enabled() &&
                                 nm_chip_is_a8xx_gen2(limits.chip_id) && pass_draw_count >= 1u &&
                                 pass_draw_count < 4u && gmem_active_tiles >= 3u;
-                            if (!pre_vsc_fb_guard_disabled() &&
+                            if (!tail.admit && !pre_vsc_fb_guard_disabled() &&
                                 (fb_guard_legacy || fb_guard_fewdraw || a840_learn_cost_demote)) {
                                 fb_fetch_pre_vsc_demote = true;
                                 // Counted as a learn take only when the cost
@@ -4896,7 +4980,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
                              (gmem_active_tiles == 2u && pass_draw_count >= 16u));
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
-                            !body_batch.words.empty() && !is_fb_fetch_pass &&
+                            !body_batch.words.empty() && (!is_fb_fetch_pass || tail.admit) &&
                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan);
                         const bool vsc_eligible_base = vsc_pipes_ok;
                         if (log_vsc_enabled()) {
@@ -5107,6 +5191,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         j > last_work_ci) {
                                         continue;
                                     }
+                                    // Only the render IB consumes the producer's colour. Preserve the
+                                    // draw sequence in the VS-only binning IB, but never flush tile data there.
+                                    if (tail.admit && op == NM_CMD_BARRIER) continue;
                                     bst = emit_render_pass_inner_cmd(bin_scratch, j, true, bin_pstate);
                                 }
                                 if (si == 0u) bin_lrz_result = bin_pstate.lrz;
@@ -5138,7 +5225,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // draw body once per tile, which would duplicate VS/FS UAV writes/atomics or
                         // intra-pass syncs. Cleanly fall back to Sysmem (or fail honestly if Sysmem
                         // cannot execute e.g. MSAA clear).
-                        if (fb_fetch_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
+                        if (tail.admit && (!use_hw_vsc || body_fb_load_offsets.size() != 1 ||
+                                           gmem_fb_fetch_mask != tail.reads || !gmem_fb_tex_count ||
+                                           fused_spans.size() != 1 || pass_draw_count != tail.draws)) {
+                            if (log_tail)
+                                std::fprintf(stderr, "[NM-TAIL] refused vsc=%d offsets=%zu fb=%u pipes=%d span=%zu\n",
+                                             use_hw_vsc, body_fb_load_offsets.size(), gmem_fb_tex_count,
+                                             vsc_pipes_ok, fused_spans.size());
+                            fallback_sysmem = true;
+                        } else if (fb_fetch_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
                             fallback_sysmem = true;
                             g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
                             if (a840_learn_fb_decisive) batch_a840_autotune_learn_sysmem += 1ULL;
@@ -5280,7 +5375,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 if (st != NM_EMIT_OK) return st;
                             }
                             const bool gmem_fb_order =
-                                raster_order_feedback || (gmem_fb_tex_count > 0u) || has_fb_fetch_barrier;
+                                raster_order_feedback || (!tail.admit && (gmem_fb_tex_count > 0u || has_fb_fetch_barrier));
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active, sep_stencil_ptr);
                             if (st != NM_EMIT_OK) return st;
                             if (has_sample_positions) {
@@ -5295,7 +5390,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 gmem_fb_tex_count > 0u && !body_fb_load_offsets.empty();
                             // Hardware VSC Binning Pass gate (formula as at the run below; hoisted so
                             // the GMEM LRZ fresh-slot keep decision can see it, PR #71 method).
-                            const bool run_hw_vsc = use_hw_vsc && !split_body_for_fb_load &&
+                            const bool run_hw_vsc = use_hw_vsc && (!split_body_for_fb_load || tail.admit) &&
                                                     gmem_budget.use_ib2 && body_word_count > 0u &&
                                                     !binning_body_batch.words.empty();
 
