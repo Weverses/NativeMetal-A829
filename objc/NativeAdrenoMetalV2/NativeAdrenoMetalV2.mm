@@ -41133,7 +41133,10 @@ static uint64_t nm_v2_path_rect(NMV2RenderSlotTable *slots, uint32_t w, uint32_t
         // MTLBuffer can still be edited on the CPU or by an earlier dispatch.
         if (slots->vertexBuffers[i]) return nullptr;
         __unsafe_unretained NMV2TransientBO *t = slots->vertexTransientBuffers[i];
-        const auto *res = t ? &t->_res : nullptr;
+        // A previous writable shader binding can promote the arena slice to
+        // a standalone BO whose GPU contents are no longer a host snapshot.
+        if (!t || t->_isStandaloneWritable) return nullptr;
+        const auto *res = &t->_res;
         const uint64_t off = slots->vertexOffsets[i];
         if (!res || !res->cpu_ptr || bytes > slots->vertexSizes[i] ||
             off > res->size_bytes || bytes > res->size_bytes - off) return nullptr;
