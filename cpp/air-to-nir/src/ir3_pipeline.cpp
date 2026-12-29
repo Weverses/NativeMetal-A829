@@ -9254,6 +9254,25 @@ void fold_rcp_square(nir_shader *nir) {
     }
 }
 
+// Symbolic words cost substantially more memory than the NIR they describe.
+// On the short frontend, skip this analysis unless there is a possible
+// cascade of bit exchanges (left and right shifts by constant amounts).
+bool has_bit_exchange(nir_shader *nir) {
+    unsigned left = 0, right = 0;
+    nir_foreach_block (block, nir_shader_get_entrypoint(nir)) {
+        nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_alu) continue;
+            const auto *a = nir_instr_as_alu(instr);
+            if (a->op != nir_op_ishl && a->op != nir_op_ushr) continue;
+            if (a->def.num_components != 1 || !nir_src_is_const(a->src[1].src)) continue;
+            if (a->op == nir_op_ishl) ++left;
+            else ++right;
+            if (left >= 2 && right >= 2) return true;
+        }
+    }
+    return false;
+}
+
 // v339: Exact 32-bit symbolic bit-permutation fold into hardware `bfrev.b` (`nir_op_bitfield_reverse`).
 // WLE #05 (DeferredLighting, 12.56 ms/f = 36% of WLE) computes 8-tap Hammersley PCF shadows across
 // 2 cascades using manual bit-swap trees (`shlm`/`shrm`/`andg`/`shlg`/`shrg`) whenever LLVM
@@ -9573,7 +9592,9 @@ void fold_bit_permutations_to_bfrev(nir_shader *nir) {
                             const SymWord s1 = get_sym(alu->src[1].src.ssa);
                             const SymWord s2 = get_sym(alu->src[2].src.ssa);
                             for (unsigned i = 0u; i < bs; ++i) {
-                                out.b[i] = ((mask >> i) & 1u) ? s1.b[i] : s2.b[i];
+                                // SM5 BFI aligns the insert to the low set bit of
+                                // the mask; a zero mask selects only the base.
+                                out.b[i] = ((mask >> i) & 1u) ? s1.b[i - __builtin_ctz(mask)] : s2.b[i];
                             }
                         } else {
                             handled = false;
@@ -9599,7 +9620,11 @@ void fold_bit_permutations_to_bfrev(nir_shader *nir) {
                         else if (root != out.b[i].def) multi_root = true;
                     }
                 }
-                if (multi_root) {
+                // Unknown bits have no identity. In particular two different
+                // XOR inputs must not compare equal just because neither bit
+                // was reducible to a leaf. Give the whole result its own
+                // identity before any later operation can consume it.
+                if (multi_root || has_unknown) {
                     for (unsigned i = 0u; i < bs; ++i) {
                         if (out.b[i].kind != SymKind::Zero && out.b[i].kind != SymKind::One) {
                             out.b[i] = {SymKind::Def, &alu->def, static_cast<uint8_t>(i)};
@@ -9614,7 +9639,7 @@ void fold_bit_permutations_to_bfrev(nir_shader *nir) {
                 all_sym_alus.push_back(alu);
 
                 // Candidate check: 32-bit exact bit-reversal of a single 32-bit root `root`.
-                if (bs != 32u || has_unknown || !root || root == &alu->def || root->bit_size != 32u) {
+                if (bs != 32u || !root || root == &alu->def || root->bit_size != 32u) {
                     continue;
                 }
                 int sum_s = -1;
@@ -13274,6 +13299,9 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         struct ir3_shader_nir_options ir3_nir_opts{};
         ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
         mark_nonuniform_bindless_accesses(nir);
+        if (chip_id == NM_AIR_CHIP_ADRENO_829 && entry.stage == AirStage::Fragment &&
+            !legacy_v34_mode() && has_bit_exchange(nir))
+            fold_bit_permutations_to_bfrev(nir);
         // LICM after ir3_finalize_nir (fdiv is already split into fmul + frcp, so an invariant frcp leaves the loop) and before
         // ir3_shader_from_nir (ir3's preamble pass then sees the hoisted uniform values).
         if (air_licm_enabled() && shader_has_loop(nir)) {
