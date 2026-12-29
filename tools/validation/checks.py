@@ -62,6 +62,10 @@ def check(name, text):
                     metric(row["name"] + "." + stat + "_ms", row["wall_ms"][stat])
     elif name in COUNTS:
         require(len(re.findall("^PASS ", text, re.M)) == COUNTS[name], f"{name}: incomplete cases")
+    elif name.startswith("constant-window-"):
+        expected = [f"PASS window trips={n} offset={offset} pixels=32768"
+                    for n, offset in ((0, 0), (1, 0), (17, 0), (63, 256))]
+        require(text.splitlines() == expected, "missing or incorrect constant window readback")
     elif name == "page_hazards":
         require(text.strip() == "PASS page hazards: 65536 bytes, 8 pages, RAW/WAR/WAW", "incomplete blit readback")
     elif name == "texture":

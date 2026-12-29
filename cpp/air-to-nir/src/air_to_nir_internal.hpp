@@ -54,7 +54,7 @@ inline bool gen8_passes_on() {
 inline bool constant_windows_on() {
     static const bool on = [] {
         const char *e = std::getenv("NM_AIR_CONST_WINDOWS");
-        return e && e[0] == '1' && !e[1];
+        return !(e && e[0] == '0' && !e[1]);
     }();
     return on;
 }

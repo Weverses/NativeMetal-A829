@@ -119,6 +119,8 @@ def run(board, build, out, report, tuning=False):
         if tuning:
             from tuning import measure
             execute("page_hazards", ["./page_hazards"])
+            for mode in (0, 1):
+                execute(f"constant-window-{mode}", ["./constant_window"], f"NM_AIR_CONST_WINDOWS={mode}")
             measure(out, report, directory, prefix, remote)
             return
         for name in ("nir", "nir-local", "ir3"):

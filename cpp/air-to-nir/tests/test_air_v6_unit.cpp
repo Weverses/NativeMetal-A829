@@ -1520,7 +1520,7 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         expected_rev.insert(suffix, "-halfsel");
     }
     const char *windows = std::getenv("NM_AIR_CONST_WINDOWS");
-    if (windows && std::strcmp(windows, "1") == 0) {
+    if (!windows || std::strcmp(windows, "0") != 0) {
         const auto suffix = expected_rev.find("-a750r3-");
         if (suffix == std::string::npos) return false;
         expected_rev.insert(suffix, "-constwin");
