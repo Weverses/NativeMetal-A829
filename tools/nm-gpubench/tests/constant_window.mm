@@ -41,14 +41,15 @@ int main(int argc, char **argv) {
         // and its bindings unchanged, even when testing an older driver.
         source = [source stringByAppendingString:@R"(
 struct DeviceArgs { device const Params *table [[id(0)]]; };
-#define NEGATIVE(name, Type, Addr, lastValue, before, after) \
+#define CASE(name, Type, Addr, lastValue, before, after, early, guarded) \
 kernel void name(constant Type &args [[buffer(0)]], constant uint &offset [[buffer(1)]], \
                  texture2d<uint, access::write> dst [[texture(0)]], device uint *sink [[buffer(2)]], \
                  uint2 g [[thread_position_in_grid]]) { \
     Addr Params *p = (Addr Params *)((Addr uchar *)args.table + offset); \
     uint seed = p->lo.x ^ (g.y * 256 + g.x), last = lastValue, n = p->lo.y; \
     before; \
-    if (seed & 4) { dst.write(uint4(seed + last), g); return; } \
+    if (seed & 4) { dst.write(uint4(seed + (early)), g); return; } \
+    guarded; \
     for (uint k = 0; k < n; ++k) { \
         if (seed & 1) seed = seed * p->a.y + p->b.x; \
         else seed = (seed ^ p->c.z) + p->d.w; \
@@ -57,6 +58,8 @@ kernel void name(constant Type &args [[buffer(0)]], constant uint &offset [[buff
     after; \
     dst.write(uint4(seed ^ last), g); \
 }
+#define NEGATIVE(name, Type, Addr, lastValue, before, after) \
+    CASE(name, Type, Addr, lastValue, before, after, last, )
 NEGATIVE(outside, Args, constant, p->lo.z, , )
 NEGATIVE(prior_store, Args, constant, p->hi.w, dst.write(uint4(seed + last), g), )
 NEGATIVE(shifted, Args, constant, p->hi.w,
@@ -64,6 +67,12 @@ NEGATIVE(shifted, Args, constant, p->hi.w,
 NEGATIVE(as1, DeviceArgs, device const, p->hi.w, , )
 NEGATIVE(writable, Args, constant, p->hi.w, , sink[g.y * 256 + g.x] = seed)
 NEGATIVE(barrier, Args, constant, p->hi.w, threadgroup_barrier(mem_flags::mem_device), )
+CASE(guarded_window, Args, constant, 0, , , last, last = p->hi.w)
+CASE(sibling, Args, constant, 0, , , p->hi.w, )
+CASE(guarded_store, Args, constant, 0, , , last, last = p->hi.w; dst.write(uint4(seed + last), g))
+CASE(guarded_offset, Args, constant, 0, , , last,
+     last = p->hi.w; p = (constant Params *)((constant uchar *)args.table + (offset >> 1)))
+CASE(guarded_device, DeviceArgs, device const, 0, , , last, last = p->hi.w)
 )"];
 #endif
         auto lib = [dev newLibraryWithSource:source options:nil error:&err];

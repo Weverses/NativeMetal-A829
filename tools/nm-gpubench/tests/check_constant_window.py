@@ -24,15 +24,20 @@ def main(build):
         subprocess.run([work / "export", lib], check=True)
         checker = work / "check"
         compile_test(build, "test_air_constant_window", checker)
-        for mode in ("0", "1"):
+        for mode in ("0", "1", "guarded"):
             (work / mode).mkdir()
-            env = dict(os.environ, NM_AIR_CONST_WINDOWS=mode, NATIVE_METAL_BINDLESS_SAFE="0")
+            env = dict(os.environ, NM_AIR_CONST_WINDOWS="0" if mode == "0" else "1",
+                       NM_AIR_GUARDED_WINDOWS="1" if mode == "guarded" else "0", NATIVE_METAL_BINDLESS_SAFE="0")
             subprocess.run([checker, lib, work / "cache", work / mode], env=env, check=True)
         differences = sorted(p.name for p in (work / "0").iterdir()
                              if p.read_bytes() != (work / "1" / p.name).read_bytes())
         if differences != ["window"]:
             raise SystemExit(f"Unexpected set of changed shaders: {differences}")
-        print("PASS: only the bounded, read-only constant window changed machine code")
+        guarded = sorted(p.name for p in (work / "1").iterdir()
+                         if p.read_bytes() != (work / "guarded" / p.name).read_bytes())
+        if guarded != ["guarded_window"]:
+            raise SystemExit(f"Unexpected set of guarded shaders: {guarded}")
+        print("PASS: only the bounded windows changed code under their respective policies")
 
 
 if __name__ == "__main__":
