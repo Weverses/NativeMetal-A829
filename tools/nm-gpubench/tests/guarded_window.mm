@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
             p[0] = n;
             for (unsigned i = 1; i < 10; ++i) p[i] = (i + n) * 0x2175b291u;
             std::vector<double> times;
-            for (int j = 0; j < (n > 1 ? 14 : 1); ++j) @autoreleasepool {
+            for (int j = 0; j < (n > 1 ? 162 : 1); ++j) @autoreleasepool {
                 auto cb = [queue commandBuffer];
                 auto e = [cb computeCommandEncoder];
                 [e setComputePipelineState:pipe];
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
                 [cb commit];
                 [cb waitUntilCompleted];
                 if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"Dispatch: %@", cb.error); return 6; }
-                if (j >= 3) times.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
+                if (j >= 81) times.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
             }
             [dst getBytes:got.data() bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
             for (unsigned x = 0; x < W * H; ++x) {

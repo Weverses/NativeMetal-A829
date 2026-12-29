@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
     bool enabled = mode[0] == '1';
     CHECK((std::strstr(nm_air_compiler_revision(), "-constwin") != nullptr) == enabled);
     const char *guard_mode = std::getenv("NM_AIR_GUARDED_WINDOWS");
-    bool guarded = enabled && guard_mode && !std::strcmp(guard_mode, "1");
+    bool guarded = enabled && (!guard_mode || std::strcmp(guard_mode, "0") != 0);
     CHECK((std::strstr(nm_air_compiler_revision(), "-guardwin") != nullptr) == guarded);
     std::ifstream file(argv[1], std::ios::binary);
     std::vector<uint8_t> lib(std::istreambuf_iterator<char>(file), {});

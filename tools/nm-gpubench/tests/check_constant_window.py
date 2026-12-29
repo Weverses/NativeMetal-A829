@@ -27,7 +27,9 @@ def main(build):
         for mode in ("0", "1", "guarded"):
             (work / mode).mkdir()
             env = dict(os.environ, NM_AIR_CONST_WINDOWS="0" if mode == "0" else "1",
-                       NM_AIR_GUARDED_WINDOWS="1" if mode == "guarded" else "0", NATIVE_METAL_BINDLESS_SAFE="0")
+                       NM_AIR_GUARDED_WINDOWS="0", NATIVE_METAL_BINDLESS_SAFE="0")
+            if mode == "guarded":
+                del env["NM_AIR_GUARDED_WINDOWS"]  # A829 default
             subprocess.run([checker, lib, work / "cache", work / mode], env=env, check=True)
         differences = sorted(p.name for p in (work / "0").iterdir()
                              if p.read_bytes() != (work / "1" / p.name).read_bytes())

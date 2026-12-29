@@ -1523,7 +1523,9 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     if (!windows || std::strcmp(windows, "0") != 0) {
         const auto suffix = expected_rev.find("-a750r3-");
         if (suffix == std::string::npos) return false;
-        expected_rev.insert(suffix, "-constwin");
+        const char *guarded = std::getenv("NM_AIR_GUARDED_WINDOWS");
+        const bool guard_enabled = !guarded || std::strcmp(guarded, "0") != 0;
+        expected_rev.insert(suffix, guard_enabled ? "-constwin-guardwin" : "-constwin");
     }
     const char *comp_rev = nm_air_compiler_revision();
     char *rev_end = nullptr;
