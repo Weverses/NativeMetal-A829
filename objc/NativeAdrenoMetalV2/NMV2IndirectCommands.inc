@@ -316,6 +316,7 @@ static NMV2IndirectCommandBuffer *nm_v2_icb_create(id<MTLDevice> device, MTLIndi
     if (!nm_v2_icb_on() || !desc) return nil;
     const BOOL compute = (desc.commandTypes & (MTLIndirectCommandTypeConcurrentDispatch |
                                                MTLIndirectCommandTypeConcurrentDispatchThreads)) != 0u;
+    if (compute && !nm_v2_compute_icb_on(device)) return nil;
     NSUInteger vertexOrKernel = 0u, fragment = 0u, threadgroup = 0u;
     if (compute) threadgroup = std::min<NSUInteger>(desc.maxKernelThreadgroupMemoryBindCount, NM_ICB_MAX_BUFFER_SLOTS);
     if (!desc.inheritBuffers) {

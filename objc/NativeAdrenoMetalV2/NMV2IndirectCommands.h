@@ -11,16 +11,24 @@
 // What the CPU has encoded is read when the executing encoder ends, not when the command buffer is committed. A program that
 // fills a buffer in between would need the late way, too.
 //
-// On in every process but WindowServer. Off with NATIVE_METAL_ENABLE_ICB=0 for one process or with the boot word nm-icb=0 for all:
-// then supportsGFXIndirectCommandBuffers and supportsCMPIndirectCommandBuffers say NO and no buffer is made.
+// Explicit process overrides take precedence over the WindowServer and
+// boot defaults. NATIVE_METAL_ENABLE_ICB=1 opts into compute ICB on A829.
+static NmIcbPolicy nm_v2_icb_policy(void) {
+    static const NmIcbPolicy policy = [] {
+        const char *e = getenv("NATIVE_METAL_ENABLE_ICB");
+        if (e && e[0]) return e[0] == '1' ? NmIcbPolicy::Enabled : NmIcbPolicy::Off;
+        if (nm_v2_is_window_server_proc() || nm_v2_boot_word_present("nm-icb=0")) return NmIcbPolicy::Off;
+        return NmIcbPolicy::Automatic;
+    }();
+    return policy;
+}
 
 static bool nm_v2_icb_on(void) {
-    static const bool on = []() -> bool {
-        const char *e = getenv("NATIVE_METAL_ENABLE_ICB");
-        if (e && e[0] != '\0') return e[0] == '1';
-        return !nm_v2_is_window_server_proc() && !nm_v2_boot_word_present("nm-icb=0");
-    }();
-    return on;
+    return nm_v2_icb_policy() != NmIcbPolicy::Off;
+}
+
+static bool nm_v2_compute_icb_on(id device) {
+    return nm_icb_compute_enabled(nm_v2_icb_policy(), nm_v2_device_chip_id(device));
 }
 
 @interface NMV2IndirectCommandBuffer : NMV2Object <MTLIndirectCommandBuffer> {

@@ -17,6 +17,11 @@ tools/build-bundle build/out              # build/out/NMAdrenoMetal.bundle, and 
 tools/compare-bundles build/out/NMAdrenoMetal.bundle <another one>
 ```
 
+On Adreno 829, use direct compute encoders for pipelines that bind textures. Compute indirect command buffers (ICBs)
+are opt-in: the replay path binds buffers by index and cannot restore a missing texture binding. To test a buffer-only
+ICB client, launch it with `NATIVE_METAL_ENABLE_ICB=1`. Draw ICBs and dispatches with indirect grid dimensions are
+unchanged. `NATIVE_METAL_ENABLE_ICB=0` still disables both draw and compute ICBs.
+
 Every input is pinned: Mesa by commit and tree (`manifests/mesa_pin_a8xx.json`), the tools and Rust by SHA-256 (`manifests/bundle_downloads.txt`).
 `tools/build-bundle --help` lists the steps. The bundle is signed ad hoc; the system that loads it has to trust its CDHash. This branch is kept for the
 [OPPO Pad Mini port](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release), which pins a commit of it. Origins and licences: [NOTICE](NOTICE).

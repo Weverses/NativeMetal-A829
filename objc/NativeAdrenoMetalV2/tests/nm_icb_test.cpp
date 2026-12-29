@@ -16,6 +16,13 @@ static void check(bool ok, const char *what) {
 }
 
 int main() {
+    for (uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID, NM_ADRENO829_CHIP_ID,
+                          NM_ADRENO830_CHIP_ID, NM_ADRENO840_CHIP_ID}) {
+        check(!nm_icb_compute_enabled(NmIcbPolicy::Off, chip), "explicit off disables compute commands");
+        check(nm_icb_compute_enabled(NmIcbPolicy::Enabled, chip), "explicit on enables compute commands");
+        check(nm_icb_compute_enabled(NmIcbPolicy::Automatic, chip) == (chip != NM_ADRENO829_CHIP_ID),
+              "only A829 requires opt-in for compute commands");
+    }
     NmIcbHeader h{};
     uint64_t bytes = 0;
     // Nothing of one command may touch anything of another, for every number of slots.

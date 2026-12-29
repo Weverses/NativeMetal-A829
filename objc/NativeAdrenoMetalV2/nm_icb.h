@@ -11,6 +11,17 @@
 #include <vector>
 
 #include "native_metal/icb_layout.h"
+#include "native_metal/resource_contract.h"
+
+// Compute replay has a kernel buffer table but no per-command texture
+// table. On A829, mixed workloads can lose a texture and shift all later
+// buffer bindings when clients select this path. Keep draws independent.
+enum class NmIcbPolicy { Off, Automatic, Enabled };
+
+static inline bool nm_icb_compute_enabled(NmIcbPolicy policy, uint32_t chip) {
+    return policy == NmIcbPolicy::Enabled ||
+           (policy == NmIcbPolicy::Automatic && chip != NM_ADRENO829_CHIP_ID);
+}
 
 static constexpr uint64_t kNmIcbMaxCommands = 1u << 20;
 static constexpr uint64_t kNmIcbMaxBytes = 1u << 30;

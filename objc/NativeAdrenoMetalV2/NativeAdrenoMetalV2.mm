@@ -26367,7 +26367,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     }
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
-    if (pipeline && nm_v2_icb_on()) {
+    if (pipeline && nm_v2_compute_icb_on(_device)) {
         [self _writeHandle:nm_v2_icb_state_id(pipeline) expectedKind:kNMV2ArgBufVft atIndex:index];
         return;
     }
@@ -27103,7 +27103,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
         size.height > (NSUIntegerMax-15u) / (size.width * _imageblockSampleBytes)) return NSUIntegerMax;
     return (size.width*size.height*_imageblockSampleBytes + 15u) & ~NSUInteger(15);
 }
-- (BOOL)supportIndirectCommandBuffers { return nm_v2_icb_on(); }  // no pipeline needs anything special for them
+- (BOOL)supportIndirectCommandBuffers { return nm_v2_compute_icb_on(_device); }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
 - (NSInteger)shaderValidationState { return 0; }
 - (NSInteger)textureWriteRoundingMode { return 0; }
@@ -27111,7 +27111,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)uniqueIdentifier { return _shaderRes.token_id ? _shaderRes.token_id : _globalTraceObjectID; }
 - (uint64_t)gpuHandle { return _shaderRes.gpu_va; }
 - (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{nm_v2_icb_on() ? nm_v2_icb_state_id(self) : _shaderRes.gpu_va}; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{nm_v2_compute_icb_on(_device) ? nm_v2_icb_state_id(self) : _shaderRes.gpu_va}; }
 - (NSUInteger)resourceIndex { return 0; }
 // Apple's OpenCL renderer looks up which images and samplers a kernel has in a property list that its GLSL compiler writes for
 // shaders (LinkerScript_*). The names, and that buffers count from 3 in it, are from lenzhang's UniXNU port (patch 0146).
@@ -41059,7 +41059,7 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
 // the dispatch with a "successful" completion.
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                       withRange:(NSRange)executionRange {
-    if (nm_v2_icb_on()) {
+    if (nm_v2_compute_icb_on(self.device)) {
         nm_v2_icb_execute_compute(self, indirectCommandBuffer, {executionRange, nil, 0u});
         return;
     }
@@ -41079,7 +41079,7 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                    indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (nm_v2_icb_on()) {
+    if (nm_v2_compute_icb_on(self.device)) {
         nm_v2_icb_execute_compute(self, indirectCommandBuffer, {{0u, 0u}, indirectRangeBuffer, indirectBufferOffset});
         return;
     }
@@ -54655,7 +54655,7 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supportsIndirectTessellation { return nm_v2_tess_on(); }
 - (BOOL)supportsIndirectStageInRegion { return NO; }
 - (BOOL)supportsGFXIndirectCommandBuffers { return nm_v2_icb_on(); }
-- (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_icb_on(); }
+- (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_compute_icb_on(self); }
 - (BOOL)supports3DBCTextures { return NO; }
 - (BOOL)supportsBinaryLibraries { return NO; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
@@ -54728,7 +54728,7 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
     return [self newIndirectArgumentEncoderWithLayout:layout];
 }
-// nil when switched off (nm_v2_icb_on), as supportsGFX/CMPIndirectCommandBuffers say. No ray tracing.
+// Allocation follows the device capability for the requested command type.
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {
