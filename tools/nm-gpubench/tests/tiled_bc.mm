@@ -158,7 +158,65 @@ static bool check(id<MTLCommandQueue> q, id<MTLComputePipelineState> pso, id<MTL
     return true;
 }
 
-int main() {
+// Changing only the transfer function of a texture view does not change
+// its storage. Exercise rebased views right down to the 1x1 mip.
+static bool checkViews(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> pso,
+                       id<MTLBuffer> out, MTLPixelFormat fmt) {
+    constexpr unsigned width = 1024, count = 11;
+    const bool bc = fmt == rgba;
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:width height:width mipmapped:YES];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    d.allowGPUOptimizedContents = YES;
+    auto target = [dev newTextureWithDescriptor:d];
+    d.allowGPUOptimizedContents = NO;
+    auto linear = [dev newTextureWithDescriptor:d];
+    if (!target || !linear) return false;
+    unsigned total = 0;
+    for (unsigned m = 0; m < count; ++m) {
+        const unsigned w = width >> m, n = bc ? (w + 3) / 4 : w;
+        const unsigned stride = n * (bc ? 16 : 4);
+        std::vector<uint8_t> data(n * stride);
+        for (unsigned i = 0; i < n*n; ++i) {
+            if (bc) block(fmt, i + m*365479u, data.data() + 16*i);
+            else {
+                uint32_t c = (i + m*365479u) * 2654435761u + 0xc4771aa9u;
+                std::memcpy(data.data() + 4*i, &c, 4);
+            }
+        }
+        auto region = MTLRegionMake2D(0,0,w,w);
+        [target replaceRegion:region mipmapLevel:m withBytes:data.data() bytesPerRow:stride];
+        [linear replaceRegion:region mipmapLevel:m withBytes:data.data() bytesPerRow:stride];
+        auto view = [&](Texture t) {
+            return [t newTextureViewWithPixelFormat:bc ? MTLPixelFormatBC7_RGBAUnorm : MTLPixelFormatRGBA8Unorm_sRGB
+                                        textureType:MTLTextureType2D levels:NSMakeRange(m, count - m)
+                                             slices:NSMakeRange(0,1)];
+        };
+        auto lv = view(linear), tv = view(target);
+        if (!lv || !tv) return false;
+        std::memset(out.contents, 0x5a, w*w*4);
+        run(q, pso, out, {lv}, w, 0, 1);
+        auto ptr = (const uint32_t *)out.contents;
+        std::vector<uint32_t> ref(ptr, ptr + w*w);
+        std::memset(out.contents, 0xa5, w*w*4);
+        run(q, pso, out, {tv}, w, 0, 1);
+        auto got = (const uint32_t *)out.contents;
+        for (unsigned i = 0; i < w*w; ++i) {
+            unsigned blockNo = bc ? ((i/w)/4)*n + (i%w)/4 : i;
+            uint32_t c = (blockNo + m*365479u) * 2654435761u + 0xc4771aa9u;
+            if (ref[i] != got[i] || (bc ? got[i] != (c & 0xfefefefeu) : (got[i] >> 24) != (c >> 24))) {
+                fprintf(stderr, "FAIL view fmt=%lu m=%u i=%u raw=%08x lin=%08x got=%08x\n",
+                        (unsigned long)fmt, m, i, c, ref[i], got[i]);
+                return false;
+            }
+        }
+        total += w*w;
+    }
+    printf("PASS views fmt=%lu levels=%u texels=%u\n", (unsigned long)fmt, count, total);
+    return true;
+}
+
+int main(int argc, char **argv) {
     @autoreleasepool {
         auto dev = MTLCreateSystemDefaultDevice();
         auto q = [dev newCommandQueue];
@@ -168,6 +226,9 @@ int main() {
         auto materials = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"materials"] error:&err];
         auto out = [dev newBufferWithLength:(W*W+1)*4 options:MTLResourceStorageModeShared];
         if (!q || !inspect || !materials || !out) { NSLog(@"setup failed: %@", err); return 1; }
+        if (argc == 2 && !std::strcmp(argv[1], "--views"))
+            return checkViews(dev, q, inspect, out, MTLPixelFormatRGBA8Unorm) &&
+                   checkViews(dev, q, inspect, out, rgba) ? 0 : 5;
         Textures target{}, linear{};
         unsigned i = 0;
         for (auto fmt : {rgba, normalFormat, mask}) {

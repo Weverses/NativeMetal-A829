@@ -202,7 +202,7 @@ NmEmitStatus nm_a8xx_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
 NmEmitStatus nm_a829_pack_tiled_mips(const NmA740TextureDescParams *p, const uint8_t swizzle[4],
                                      float min_lod, uint32_t out[16]) {
     if (!p || !out || !p->width || !p->height || p->depth_or_layers != 1 ||
-        (p->pixel_format != NM_FMT_RGBA8_UNORM && !nm_a829_tiled_bc_format(p->pixel_format)) ||
+        !nm_a829_tiled_mip_format(p->pixel_format) ||
         p->layout != NM_LAYOUT_TILED_6_3 || p->tex_type != NM_A740_TEX_2D || p->sample_count != 1 ||
         !p->mip_levels || p->mip_levels > 15 || !((p->width | p->height) >> (p->mip_levels - 1u)))
         return NM_EMIT_ERR_INVALID_ARGUMENT;

@@ -148,7 +148,7 @@ void test_ubwc_levels() {
 // of a UBWC chain. Field definitions: fd6_view.cc, A8XX descriptor words 4,6,7.
 static void test_a829_sampled_layouts() {
     uint32_t words[16]{};
-    for (const auto fmt : {NM_FMT_BC4_R_UNORM, NM_FMT_BC5_RG_UNORM, NM_FMT_BC7_RGBA_UNORM_SRGB}) {
+    for (const auto fmt : {NM_FMT_BC4_R_UNORM, NM_FMT_BC5_RG_UNORM, NM_FMT_BC7_RGBA_UNORM_SRGB, NM_FMT_BC7_RGBA_UNORM}) {
         const uint32_t cpp = fmt == NM_FMT_BC4_R_UNORM ? 8 : 16;
         auto bc = tex2d(fmt, 2048, 2048, cpp, 0x100000000ULL);
         tiled(bc, 1);
@@ -175,6 +175,11 @@ static void test_a829_sampled_layouts() {
     CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) == NM_EMIT_OK &&
           (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) && (words[6] >> 28) == 9 &&
           (words[7] & A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK) == 347, "A829 tiled levels");
+    auto srgb = p;
+    srgb.pixel_format = NM_FMT_RGBA8_UNORM_SRGB;
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &srgb, words) == NM_EMIT_OK &&
+          (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) && (words[4] & A8XX_TEX_MEMOBJ_4_SRGB),
+          "A829 sRGB view of a tiled RGBA8 mip chain");
     // A sub-range keeps the parent's array pitch, even when its base is level one.
     auto view = tex2d(NM_FMT_RGBA8_UNORM, 256, 256, 4, p.gpu_va + 1048576);
     tiled(view, 1);

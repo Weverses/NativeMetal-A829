@@ -187,4 +187,9 @@ BC7_RGBAUnorm_sRGB. `NATIVE_METAL_DISABLE_TILED_MIPS=1` disables both
 `tiled_bc.mm` from `tools/nm-gpubench/tests` with the isolated driver
 header. The former uses a 2048 × 273 image: force both tiled mips and
 `NM_A829_DIRECT_TILED=1` to exercise both bank bits and the narrow tail.
-Measure uploads and readback separately from repeated sampling.
+Run `tiled_bc --views` with both large image paths enabled to compare
+rebased RGBA8 sRGB and BC7 linear views down to the 1×1 mip. With no
+arguments, the BC probe checks unmodified block bytes and shader colours,
+then measures straight and oblique trilinear reads after at least 120 ms
+of command-buffer warm-up per mode. Compare uploads and readback
+separately from repeated sampling.

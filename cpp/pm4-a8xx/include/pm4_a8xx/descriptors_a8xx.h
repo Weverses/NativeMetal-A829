@@ -98,6 +98,12 @@ void nm_a8xx_texture_descriptor_patch_gmem_read(uint32_t dwords[16], uint32_t gm
 static inline int nm_a829_tiled_bc_format(uint16_t fmt) {
     return fmt == NM_FMT_BC4_R_UNORM || fmt == NM_FMT_BC5_RG_UNORM || fmt == NM_FMT_BC7_RGBA_UNORM_SRGB;
 }
+/* Linear/sRGB views share the parent geometry even when the alternate
+ * colour interpretation is not eligible for a new tiled allocation. */
+static inline int nm_a829_tiled_mip_format(uint16_t fmt) {
+    return nm_a829_tiled_bc_format(fmt) || fmt == NM_FMT_BC7_RGBA_UNORM ||
+           fmt == NM_FMT_RGBA8_UNORM || fmt == NM_FMT_RGBA8_UNORM_SRGB;
+}
 NmEmitStatus nm_a829_pack_tiled_mips(const NmA740TextureDescParams *params, const uint8_t swizzle_rgba[4],
                                      float min_lod_clamp, uint32_t out_dwords[16]);
 NmEmitStatus nm_a829_pack_tiled_rgba8(const NmA740TextureDescParams *params, const uint8_t swizzle_rgba[4],
@@ -108,16 +114,14 @@ NmEmitStatus nm_a829_pack_tiled_rgba8(const NmA740TextureDescParams *params, con
 static inline NmEmitStatus nm_chip_pack_texture_descriptor_ex(uint32_t chip_id, const NmA740TextureDescParams *params,
                                                               const uint8_t swizzle_rgba[4], float min_lod_clamp,
                                                               uint32_t out_dwords[16]) {
-    if (chip_id == NM_ADRENO829_CHIP_ID && params && params->layout == NM_LAYOUT_TILED_6_3 &&
-        nm_a829_tiled_bc_format(params->pixel_format) && (params->mip_levels > 1 || params->array_pitch_bytes)) {
-        return nm_a829_pack_tiled_mips(params, swizzle_rgba, min_lod_clamp, out_dwords);
-    }
-    if (chip_id == NM_ADRENO829_CHIP_ID && params && params->layout == NM_LAYOUT_TILED_6_3 &&
-        params->pixel_format == NM_FMT_RGBA8_UNORM &&
-        (params->tex_type == NM_A740_TEX_3D || params->mip_levels > 1u ||
-         (params->tex_type == NM_A740_TEX_2D && params->sample_count == 1 && params->width < 16u &&
-          params->depth_or_layers == 1 && params->array_pitch_bytes))) {
-        return nm_a829_pack_tiled_rgba8(params, swizzle_rgba, min_lod_clamp, out_dwords);
+    if (chip_id == NM_ADRENO829_CHIP_ID && params && params->layout == NM_LAYOUT_TILED_6_3) {
+        if (params->tex_type == NM_A740_TEX_3D && params->pixel_format == NM_FMT_RGBA8_UNORM)
+            return nm_a829_pack_tiled_rgba8(params, swizzle_rgba, min_lod_clamp, out_dwords);
+        if (params->tex_type == NM_A740_TEX_2D && params->sample_count == 1 && params->depth_or_layers == 1 &&
+            nm_a829_tiled_mip_format(params->pixel_format) &&
+            (params->mip_levels > 1 || (params->array_pitch_bytes && params->width < 64))) {
+            return nm_a829_pack_tiled_mips(params, swizzle_rgba, min_lod_clamp, out_dwords);
+        }
     }
     return nm_chip_is_gen8(chip_id)
         ? nm_a8xx_pack_texture_descriptor_ex(params, swizzle_rgba, min_lod_clamp, out_dwords)
