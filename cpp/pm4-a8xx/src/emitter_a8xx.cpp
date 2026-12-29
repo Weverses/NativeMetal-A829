@@ -1682,7 +1682,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const auto cmp = ds.depth_compare_func;
                 const bool same_dir = clear == 0u ? (cmp == NM_COMPARE_GREATER || cmp == NM_COMPARE_GREATER_EQUAL)
                                                   : (cmp == NM_COMPARE_LESS || cmp == NM_COMPARE_LESS_EQUAL);
-                if (!bound || !ds.depth_test_enable || ds.stencil_enable || !same_dir) return prefix_end;
+                // The caller excludes every stencil plane. As in SET_DEPTH_STENCIL_STATE,
+                // Metal's descriptor stencil_enable is then masked off before reaching RB.
+                if (!bound || !ds.depth_test_enable || !same_dir) return prefix_end;
                 if (wrote) prefix_end = j + 1u;
                 wrote |= ds.depth_write_enable != 0u;
                 break;
@@ -5589,7 +5591,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u &&
                                 (scope_fetch || (!sys_fb_raster_order && sys_has_any_barrier)) &&
                                 rp.color_count > 1u && rp.has_depth_stencil && !scheduled_end &&
-                                cmd.inline_args[2] == 0u && !oq_vis_va && !resolve_mask && !has_sep_stencil &&
+                                cmd.inline_args[2] == 0u && !oq_vis_va && !resolve_mask && !pass_has_stencil(rp) &&
                                 rp.sample_count <= 1u && rp.reserved <= 1u && !need_msaa_gmem_clear_prepass &&
                                 depth.va && depth.pixel_format == NM_FMT_DEPTH32_FLOAT &&
                                 depth.load_action == NM_LOAD_ACTION_CLEAR &&

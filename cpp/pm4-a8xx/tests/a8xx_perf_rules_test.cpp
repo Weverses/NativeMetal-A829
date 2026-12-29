@@ -1993,12 +1993,12 @@ struct TableDraw {
 struct TablePass {
     bool sysmem = false;
     uint32_t barrier_before = UINT32_MAX;
-    bool raster_feedback = false, depth_load = false;
+    bool raster_feedback = false, depth_load = false, combined_stencil = false;
 };
 std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear, TablePass pass = {}) {
     constexpr uint32_t W = 3392, H = 2400;
     constexpr uint64_t kColor2Va = 0x0000000130000000ULL;
-    const uint16_t dfmt = pass.sysmem ? NM_FMT_DEPTH32_FLOAT : NM_FMT_DEPTH32_FLOAT_STENCIL8;
+    const uint16_t dfmt = pass.sysmem && !pass.combined_stencil ? NM_FMT_DEPTH32_FLOAT : NM_FMT_DEPTH32_FLOAT_STENCIL8;
     NmA740Tiled63Layout dl{};
     CHECK(nm_a740_compute_tiled63_layout(W, H, dfmt, 1, 1, &dl) == NM_EMIT_OK, "depth-stencil layout");
     std::vector<NmResourceDescriptor> ress = {
@@ -3546,6 +3546,12 @@ void test_lrz_prefix(bool enabled) {
         CHECK(draw == draws.size(), "%s: lost a draw", name);
         std::printf("%s: LRZ on %u/%zu draws; one clear, one flush, slot discarded\n", name, want, draw);
     };
+    // The OPD2515 MTLDepthStencilDescriptor reported stencil_enable even for a
+    // D32-only pass. A real stencil attachment must still reject this prefix.
+    TableDraw descriptor = solid;
+    descriptor.sten = true;
+    check("D32 descriptor stencil", {descriptor, descriptor, fetch}, 2, sys);
+    check("D32S8 stencil", {descriptor, descriptor, fetch}, 0, {.sysmem = true, .combined_stencil = true});
     check("fetch", {solid, readonly, fetch, solid}, 2, sys);
     check("reverse", {reverse, reverse, fetch}, 2, sys, 0);
     check("barrier", {solid, solid, solid}, 2, {true, 2});
