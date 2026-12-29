@@ -170,6 +170,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "nm_a829_tiled.hpp"
 #include "native_metal/command_batch.h"
 #include "native_metal/gl_raster_state.h"
 #include "native_metal/resource_contract.h"
@@ -18522,6 +18523,60 @@ static BOOL nm_v2_reuse_ubwc(NMV2DeviceState *st, MTLTextureDescriptor *desc, ui
     return YES;
 }
 
+// Only standalone sampled mips have this exact TILE_ALL layout and a single
+// cache token. Imported, aliased and compressed textures stay on the blit path.
+// The caller has validated the mip, region and client row length.
+template<bool upload>
+static bool nm_v2_a829_transfer_mip(NMV2Texture *tex, uint32_t chip, NSUInteger level,
+                                    MTLRegion region, const void *input, void *output, size_t stride) {
+    if (chip != NM_ADRENO829_CHIP_ID || tex->_layout != NM_LAYOUT_TILED_6_3 ||
+        !tex->_hasMipLayout || tex->_nmPixelFormat != NM_FMT_RGBA8_UNORM) return false;
+    static const bool enabled = [] {
+        const char *e = getenv("NM_A829_DIRECT_TILED");
+        return e && !strcmp(e, "1");
+    }();
+    if (!enabled || tex->_parentTexture || tex->_parentBuffer || tex->_heap || tex->_iosurface ||
+        tex->_iosurfaceShadowRoot || tex->_physRange.byteExtent || tex->_rootRes.token_id ||
+        tex->_desc.storageMode != MTLStorageModeShared || tex->_desc.textureType != MTLTextureType2D ||
+        tex->_desc.usage != MTLTextureUsageShaderRead || tex->_desc.arrayLength != 1 ||
+        tex->_desc.sampleCount != 1 || tex->_baseMipLevel || level >= tex->_mipLayout.mip_levels)
+        return false;
+    const auto &layout = tex->_mipLayout;
+    const size_t pitch = layout.level_pitch[level], offset = layout.level_offset[level];
+    const size_t size = layout.level_size[level];
+    if (!pitch || pitch % 256 || region.origin.x + region.size.width > pitch / 4 ||
+        ((region.origin.y + region.size.height + 15) & ~size_t(15)) > size / pitch ||
+        (region.size.height > 1 && stride > (SIZE_MAX - region.size.width * 4) / (region.size.height - 1)))
+        return false;
+    NmV2ResourceInfo res{};
+    NMV2_LOCK_RAW(tex->_purgeLock) {
+        if (tex->_backingPurged || tex->_purgeableState == MTLPurgeableStateVolatile) return false;
+        res = tex->_res;
+    }
+    if (!res.cpu_ptr || !res.token_id || offset > res.size_bytes || size > res.size_bytes - offset)
+        return false;
+    NmV2Device *dev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
+    // A partial update must also preserve dirty GPU bytes in adjacent quads.
+    if (!dev || nm_v2_resource_prepare_cpu_read(dev, res.token_id, res.token_generation,
+                                                res.token_kind, res.token_flags) != NM_V2_OK)
+        return false;
+    uint8_t *pixels = (uint8_t *)res.cpu_ptr + offset;
+    nm_a829_tiled::copy<upload>(upload ? pixels : (uint8_t *)output,
+                               upload ? (const uint8_t *)input : pixels, pitch, stride,
+                               region.origin.x, region.origin.y, region.size.width, region.size.height);
+    if (upload && nm_v2_resource_mark_cpu_written(dev, res.token_id, res.token_generation,
+                                                  res.token_kind, res.token_flags) != NM_V2_OK)
+        nm_v2_oslog_err("replaceRegion: tiled mip cache publication failed");
+    static const bool log = [] {
+        const char *e = getenv("NATIVE_METAL_LOG_TEX_LAYOUT");
+        return e && *e && *e != '0';
+    }();
+    if (log) fprintf(stderr, "[NM-TEX-CPU] %s mip=%lu pitch=%zu region=%lux%lu\n",
+                     upload ? "write" : "read", (unsigned long)level, pitch,
+                     (unsigned long)region.size.width, (unsigned long)region.size.height);
+    return true;
+}
+
 @implementation NMV2Texture
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
 - (instancetype)init {
@@ -19591,6 +19646,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                             (unsigned long long)srcBpi, (unsigned long long)srcSliceSpan);
             return;
         }
+        if (nm_v2_a829_transfer_mip<true>(self, chip, level, region, pixelBytes, nullptr, srcBpr)) return;
         const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
         if (stageBpr == 0 || copyBy > (UINT64_MAX / stageBpr)) {
             nm_v2_oslog_err("replaceRegion: staged upload refused stage row overflow fmt=%u", (unsigned)fmt);
@@ -19874,7 +19930,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         return;
     }
     if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
-        // From PR #71 shape: UBWC and TILED_6_3 readback stages through a synchronous blit into a
+        // Except for eligible A829 shared mips, UBWC and TILED_6_3 use a synchronous blit into a
         // <=256MiB Shared staging buffer (never Depth32Float+Stencil8), so no CPU path ever memcpys a UBWC
         // flag plane. every refusal below logs loudly, Metal has no error
         // channel here, so the log is the signal. gen8 with NM_A840_SHARED_UBWC=0 refuses UBWC.
@@ -19962,6 +20018,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         }
         const NSUInteger dstBpr = bytesPerRow ? bytesPerRow : (NSUInteger)rowBytes;
         const uint64_t dstBpi = bytesPerImage ? (uint64_t)bytesPerImage : ((uint64_t)dstBpr * copyBy);
+        if (nm_v2_a829_transfer_mip<false>(self, chip, level, region, nullptr, pixelBytes, dstBpr)) return;
         const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
         if (stageBpr == 0 || copyBy > (UINT64_MAX / stageBpr)) {
             nm_v2_oslog_err("getBytes: staged readback refused stage row overflow fmt=%u", (unsigned)fmt);
