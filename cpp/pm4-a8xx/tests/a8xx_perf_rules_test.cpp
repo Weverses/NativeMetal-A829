@@ -50,7 +50,7 @@
 // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
 //
 // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
-//        |fbd-spm|fbd-ref|fbd-reuse|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off [batch-dir]
+//        |fbd-spm|fbd-ref|fbd-reuse|cost-on|cost-off|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off [batch-dir]
 //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
 //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
 //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
@@ -392,7 +392,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     }
     if (k.ubwc) {
         NmA8xxUbwcLayout u{};
-        CHECK(nm_a8xx_compute_ubwc_layout(tw, th, NM_FMT_BGRA8_UNORM, k.samples, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
+        CHECK(nm_a8xx_compute_ubwc_layout(tw, th, k.color_fmt, k.samples, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
         stride = u.pixel_pitch;
         color_bytes = u.total_bo_bytes;
         layer_bytes = u.pixel_layer_size;
@@ -3143,6 +3143,62 @@ struct VscScan {
     }
 };
 
+// Check the chosen path and the actual VSC calls, not just a cost predicate.
+void test_a829_gmem_cost(bool on) {
+    const auto run = [&](const char *name, Pass pass, unsigned tiles, uint32_t chip = NM_ADRENO829_CHIP_ID,
+                         const ScissorRect *rect = nullptr, bool barrier = false) {
+        auto cfg = live_cfg(chip);
+        cfg.vsc_bo_va = 0x126000000ULL;
+        cfg.vsc_bo_bytes = 8u << 20;
+        const auto batch = make_batch(pass, true, rect, barrier, 1);
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        NmPm4SegmentedResult result{};
+        const auto rc = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &result);
+        CHECK(rc == NM_EMIT_OK, "%s: %s", name, nm_pm4_a8xx_last_error_detail());
+        std::vector<uint32_t> ib;
+        if (result.words) ib.assign(result.words, result.words + result.word_count);
+        nm_pm4_a8xx_release_borrowed();
+        const VscScan vsc(ib, {});
+        NmPm4PassEmitStats stats{};
+        nm_pm4_a8xx_get_pass_emit_stats(&stats);
+        const unsigned bins = vsc.bin_data5_4 + vsc.bin_data5_5;
+        std::printf("%s: GMEM=%llu sysmem=%llu bins=%u words=%zu\n", name, (unsigned long long)stats.gmem_emitted,
+                    (unsigned long long)stats.sysmem_emitted, bins, ib.size());
+        CHECK(stats.gmem_emitted == (tiles != 0) && stats.sysmem_emitted == (tiles == 0) &&
+              (tiles == UINT32_MAX || bins == tiles), "%s: wrong route or bin count", name);
+    };
+    Pass p{NM_RENDER_MODE_GMEM, 2560, 1440, 9, NM_LOAD_ACTION_LOAD, true, true, true};
+    p.depth_ubwc = true;
+    p.color_fmt = NM_FMT_RGBA16_FLOAT;
+    run("loaded HDR", p, on ? 0 : 45);
+    run("other chip", p, UINT32_MAX, NM_ADRENO840_CHIP_ID);
+    const ScissorRect corner{0, 0, 64, 64};
+    run("corner", p, UINT32_MAX, NM_ADRENO829_CHIP_ID, &corner);
+    auto dense = p;
+    dense.draws = 24;
+    run("many draws", dense, 45);
+    auto clear = p;
+    clear.depth_load = false;
+    run("cleared depth", clear, 45);
+    auto bare = p;
+    bare.ubwc = false;
+    bare.color_fmt = NM_FMT_BGRA8_UNORM;
+    run("linear colour", bare, UINT32_MAX);
+    auto wide = p;
+    wide.w = 3840;
+    wide.h = 2160;
+    wide.color_fmt = NM_FMT_RG16_FLOAT;
+    wide.load = NM_LOAD_ACTION_DONT_CARE;
+    wide.depth_store = NM_STORE_ACTION_DONT_CARE;
+    wide.draws = 4;
+    run("loaded depth only", wide, on ? 0 : 68);
+    clear.fb_fetch = true;
+    run("feedback replay guard", clear, 0, NM_ADRENO829_CHIP_ID, nullptr, true);
+    NmPm4FbGuardStats fb{};
+    nm_pm4_a8xx_get_fb_guard_stats(&fb);
+    CHECK(fb.sysmem_demoted && fb.max_tiles_seen >= 45, "missing FB fallback accounting");
+}
+
 void test_vsc(bool on, const char *rd_dir) {
     constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
     struct Case {
@@ -5650,7 +5706,7 @@ void test_srgb_tile_resolve() {
 
 int main(int argc, char **argv) {
     static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
-                                         "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm", "fbd-ref", "fbd-reuse",
+                                         "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm", "fbd-ref", "fbd-reuse", "cost-on", "cost-off",
                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
                                          "prefix-on", "prefix-off", "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
@@ -5666,10 +5722,14 @@ int main(int argc, char **argv) {
     if (argc < 2 || argc > 3 || !known) {
         std::fprintf(stderr,
                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
-                     "fbd-all|fbd-spm|fbd-ref|fbd-reuse|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+                     "fbd-all|fbd-spm|fbd-ref|fbd-reuse|cost-on|cost-off|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
                      "prefix-on|prefix-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
                      argv[0]);
         return 2;
+    }
+    if (std::strcmp(argv[1], "cost-on") == 0 || std::strcmp(argv[1], "cost-off") == 0) {
+        test_a829_gmem_cost(std::strcmp(argv[1], "cost-on") == 0);
+        return g_fail ? 1 : 0;
     }
     if (std::strcmp(argv[1], "fbd-ref") == 0 || std::strcmp(argv[1], "fbd-reuse") == 0) {
         test_fbd_reuse(std::strcmp(argv[1], "fbd-reuse") == 0);

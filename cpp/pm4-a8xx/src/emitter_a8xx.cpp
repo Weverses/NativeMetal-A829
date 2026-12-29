@@ -203,6 +203,37 @@ std::atomic<uint64_t> g_pm4_msaa_gmem_emitted{0};
 // Adreno 840 small-pass rule (see the early pass-mode block in emit_batch_impl): passes it sent to sysmem.
 std::atomic<uint64_t> g_pm4_a840_small_sysmem{0};
 
+// A829 has less than 1 MiB usable GMEM. A LOAD pass with more tiles than
+// VSC pipes pays binning plus multiple tile transfers per pipe. Compare the
+// logical restore footprint (not a prediction of compressed DRAM traffic)
+// with two GMEM capacities per draw. Only try direct rendering when this
+// fixed cost is large and all colour stores already have compressed backing.
+bool a829_gmem_cost_enabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("NATIVE_METAL_A829_GMEM_COST");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+bool a829_large_restore(const NmRenderPassBeginPayload &rp, const NmA740GmemTilePlan &plan, uint32_t draws) {
+    const auto &ds = rp.depth_stencil;
+    if (plan.total_tiles <= NM_A740_VSC_MAX_PIPES || draws > 16u || rp.reserved > 1u ||
+        !rp.has_depth_stencil || ds.pixel_format != NM_FMT_DEPTH32_FLOAT || ds.load_action != NM_LOAD_ACTION_LOAD ||
+        ds.layout != NM_LAYOUT_UBWC_4 || ds.width != rp.render_width || ds.height != rp.render_height ||
+        (ds.store_action != NM_STORE_ACTION_STORE && ds.store_action != NM_STORE_ACTION_DONT_CARE)) return false;
+    uint32_t restore_cpp = plan.depth_cpp;
+    for (uint32_t k = 0; k < rp.color_count; ++k) {
+        const auto &a = rp.colors[k];
+        if (a.layout != NM_LAYOUT_UBWC_4 || a.pixel_format == NM_FMT_NONE ||
+            a.width != rp.render_width || a.height != rp.render_height ||
+            a.store_action != NM_STORE_ACTION_STORE || a.load_action == NM_LOAD_ACTION_CLEAR) return false;
+        if (a.load_action == NM_LOAD_ACTION_LOAD) restore_cpp += plan.color_cpp[k];
+    }
+    return uint64_t(rp.render_width) * rp.render_height * restore_cpp >=
+           2ULL * draws * NM_ADRENO829_GMEM_USABLE_BYTES;
+}
+
 // Largest render area, in pixels, of a pass the rule may take. NATIVE_METAL_A840_SMALL_PASS_PIXELS overrides the
 // built-in 512 x 512; 0 turns the rule off.
 uint64_t a840_small_pass_pixels() {
@@ -3317,23 +3348,58 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !raster_order_feedback &&
                             can_fallback_to_sysmem(rp)) {
-                            bool has_fb_fetch = (scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u);
-                            bool has_scissor_cmd = false;
-                            uint32_t early_draw_count = 0u;
+                            const bool a829_cost = limits.chip_id == NM_ADRENO829_CHIP_ID && a829_gmem_cost_enabled();
+                            bool has_fb_fetch = false, has_scissor_cmd = false, has_indirect_draw = false;
+                            bool full_area = a829_cost && !cmd.inline_args[2] && !oq_vis_va &&
+                                             !resolve_mask && !has_sep_stencil;
+                            uint32_t early_draw_count = 0u, fetch_barriers = 0u;
                             for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
-                                const uint32_t op = commands[j].opcode;
-                                if (op == NM_CMD_BARRIER && commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
-                                    has_fb_fetch = true;
-                                    break;
-                                }
-                                if (op == NM_CMD_SET_VIEWPORT_SCISSOR) {
+                                const auto &c = commands[j];
+                                const uint32_t op = c.opcode;
+                                if (op == NM_CMD_BIND_RENDER_PIPELINE) {
+                                    has_fb_fetch |= bind_fb_fetch_mask(c) != 0u;
+                                } else if (op == NM_CMD_BARRIER) {
+                                    full_area = false;
+                                    if (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL) {
+                                        has_fb_fetch = true;
+                                        ++fetch_barriers;
+                                    }
+                                } else if (op == NM_CMD_SET_VIEWPORT_SCISSOR) {
                                     has_scissor_cmd = true;
-                                }
-                                if (op == NM_CMD_DRAW_PRIMITIVES ||
-                                    op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
-                                    op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
-                                    op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                    if (full_area && c.payload_bytes == sizeof(NmViewportScissorPayload)) {
+                                        NmViewportScissorPayload v{};
+                                        std::memcpy(&v, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(v));
+                                        full_area = !v.viewport_index && v.viewport_count <= 1u && !v.scissor_x && !v.scissor_y &&
+                                                    v.scissor_w >= rp.render_width && v.scissor_h >= rp.render_height;
+                                    } else full_area = false;
+                                } else if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
                                     ++early_draw_count;
+                                } else if (op == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                    has_indirect_draw = true;
+                                    ++early_draw_count;
+                                } else if (op == NM_CMD_WAIT_FENCE || op == NM_CMD_SIGNAL_FENCE || op == NM_CMD_WRITE_TIMESTAMP ||
+                                           op == NM_CMD_SET_VISIBILITY_RESULT || op == NM_CMD_SAMPLE_PERF_COUNTERS) {
+                                    full_area = false;
+                                }
+                            }
+                            // A fetch barrier prevents fusion, and a stored non-LOAD
+                            // target prevents clipping. The existing >4-tile guard is
+                            // therefore certain to demote: skip recording the entire
+                            // disposable GMEM body, including its per-draw state.
+                            if (a829_cost && fetch_barriers && !pre_vsc_fb_guard_disabled() &&
+                                plan.total_tiles > 4u && early_draw_count >= 4u) {
+                                const auto full_store = [](const NmRenderPassAttachmentDesc &a) {
+                                    return a.pixel_format != NM_FMT_NONE && a.store_action == NM_STORE_ACTION_STORE &&
+                                           a.load_action != NM_LOAD_ACTION_LOAD;
+                                };
+                                bool no_clip = !has_scissor_cmd || (rp.has_depth_stencil && full_store(rp.depth_stencil));
+                                for (uint32_t k = 0; k < rp.color_count && !no_clip; ++k) no_clip = full_store(rp.colors[k]);
+                                if (no_clip) {
+                                    atomic_update_max(g_fb_guard_max_tiles, plan.total_tiles);
+                                    atomic_update_max(g_fb_guard_max_draws, early_draw_count);
+                                    atomic_update_max(g_fb_guard_max_barriers, fetch_barriers);
+                                    g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
+                                    rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 }
                             }
                             if (!has_fb_fetch) {
@@ -3416,15 +3482,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                                 all_persistent_tiled63 = any_att && all_persistent_tiled63 && !has_scissor_cmd && (plan.total_tiles > 1u);
                                 (void)any_load;
-                                bool has_indirect_draw = false;
-                                for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
-                                    const uint16_t op = commands[j].opcode;
-                                    if (op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
-                                        op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
-                                        has_indirect_draw = true;
-                                        break;
-                                    }
-                                }
                                 const bool multi_tile_heavy =
                                     !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     any_persistent_color && !has_transient_att &&
@@ -3511,7 +3568,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // sysmem-first branches below (both keep a candidate in GMEM:
                                 // small is draws<5 at <=512x512, a 1-tile shape in practice on
                                 // the A840 binning plan, and sysmem-first leaves candidates).
-                                if (a840_compositor_pass &&
+                                if (full_area && a840_vsc_gmem_candidate && any_persistent_color &&
+                                    a829_large_restore(rp, plan, early_draw_count) && distinct_fb_targets(rp)) {
+                                    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                } else if (a840_compositor_pass &&
                                     !(a840_compositor_vsc_enabled() && a840_vsc_gmem_candidate)) {
                                     batch_a840_compositor_sysmem += 1ULL;
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
