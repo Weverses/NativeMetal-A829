@@ -1,0 +1,372 @@
+Subject: [PATCH] ir3: budget uniform ALU by loop and recurrence on A829
+
+Group related uniform SSA values, moving an over-budget loop's condition
+and induction first. Compare occupancy and scratch with the original
+placement if register allocation could have reduced wave residency.
+Keep true NIR divergence intact. Compute and fragment controls are separate.
+
+Based on MIT-licensed Mesa 1b7dfc3d with patches 0003-0009.
+Generated-by: LLM
+---
+--- a/src/freedreno/ir3/ir3_context.h
++++ b/src/freedreno/ir3/ir3_context.h
+@@ -139,6 +139,10 @@
+ 
+    /* Where ir3_context_error() returns to, to fail the compile. */
+    jmp_buf error;
++
++   /* Optional loop-local A829 register-file decisions, indexed by SSA id. */
++   struct scalar_group *scalar_groups;
++   bool in_scalar_preamble;
+ };
+ 
+ struct ir3_context_funcs {
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -21,6 +21,204 @@
+ #include "ir3.h"
+ #include "ir3_context.h"
+ #include "ir3_ra.h"
++
++/* A decision covers one connected component of uniform arithmetic. Keep
++ * phi inputs and their recurrence together: cutting a cycle otherwise
++ * adds a register-file transfer on every iteration. This is placement
++ * only, never a change to NIR divergence or the dependency graph.
++ */
++struct scalar_group {
++   nir_loop *loop;
++   struct scalar_group *parent;
++   unsigned scalar, vector, carried;
++   bool predicate, vector_user, vectorize;
++};
++
++static struct scalar_group *
++group_root(struct scalar_group *g)
++{
++   while (g->parent != g) {
++      g->parent = g->parent->parent;
++      g = g->parent;
++   }
++   return g;
++}
++
++static bool
++vector_value(struct ir3_context *ctx, nir_def *def)
++{
++   if (!ctx->scalar_groups)
++      return false;
++   struct scalar_group *g = &ctx->scalar_groups[def->index];
++   return g->parent && group_root(g)->vectorize;
++}
++
++static bool
++loop_alu_auto(struct ir3_context *ctx)
++{
++   if (ctx->so->nm_keep_salu || !ctx->compiler->info->props.has_scalar_alu ||
++       ctx->in_scalar_preamble)
++      return false;
++   uint32_t chip = ctx->compiler->dev_id->chip_id;
++   if (chip != 0x44030a20 && chip != 0x44050a31)
++      return false;
++
++   const char *mode;
++   if (ctx->so->type == MESA_SHADER_COMPUTE)
++      mode = getenv("NM_AIR_CS_SALU");
++   else if (ctx->so->type == MESA_SHADER_FRAGMENT)
++      mode = getenv("NM_AIR_FS_SALU");
++   else
++      return false;
++   if (!mode || !*mode)
++      return ctx->so->type == MESA_SHADER_COMPUTE;
++   return !strcmp(mode, "auto");
++}
++
++static unsigned
++scalar_slots(nir_op op)
++{
++   switch (op) {
++   case nir_op_fmad:
++   case nir_op_iadd3:
++   case nir_op_imad24_ir3:
++   case nir_op_umad24:
++   case nir_op_imad:
++      return 2;
++   case nir_op_imadsh_mix16_ir3:
++      return 4;
++   default:
++      return nir_op_is_vec_or_mov(op) ? 0 : 1;
++   }
++}
++
++static unsigned
++resident_waves(unsigned words)
++{
++   /* The loop-carried values are a lower bound on register pressure. */
++   return CLAMP(64u / MAX2(1u, DIV_ROUND_UP(words, 4)), 1u, 8u);
++}
++
++static void
++plan_loop_alu(struct ir3_context *ctx, nir_loop *loop)
++{
++   /* Avoid a second allocation pass on very large programs. This is
++    * a bound on NIR values, not the post-RA instruction budget. */
++   if (ctx->impl->ssa_alloc > 6000 || !loop_alu_auto(ctx))
++      return;
++   if (!ctx->scalar_groups)
++      ctx->scalar_groups = rzalloc_array(ctx, struct scalar_group, ctx->impl->ssa_alloc);
++   struct scalar_group *groups = ctx->scalar_groups;
++   /* Scalar FMA expands to MUL+ADD. Measurements: about four clocks
++    * per emitted scalar slot and 29 total for ADD, compare, and branch.
++    * Vector cost uses half clocks; fetch is the per-pipe throughput
++    * bound for 64 active lanes, in full clocks.
++    */
++   unsigned scalar = 0, vector = 0, fetch = 0, words = 0;
++   bool nested = false;
++   nir_foreach_block_in_cf_node (block, &loop->cf_node) {
++      nir_cf_node *parent = block->cf_node.parent;
++      while (parent->type == nir_cf_node_if)
++         parent = parent->parent;
++      if (parent != &loop->cf_node) {
++         nested = true;
++         continue;
++      }
++      nir_foreach_instr (instr, block) {
++         if (instr->type == nir_instr_type_tex ||
++             (instr->type == nir_instr_type_intrinsic &&
++              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ssbo_ir3 &&
++              (nir_intrinsic_access(nir_instr_as_intrinsic(instr)) & ACCESS_CAN_REORDER))) {
++            const nir_def *d = nir_instr_def(instr);
++            unsigned bytes = d->num_components * d->bit_size / 8;
++            fetch += bytes <= 4 ? 10 : bytes <= 8 ? 17 : 32;
++            continue;
++         }
++         bool convert = instr->type == nir_instr_type_intrinsic &&
++                        nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_convert_alu_types;
++         if (!convert && instr->type != nir_instr_type_alu && instr->type != nir_instr_type_phi)
++            continue;
++
++         nir_def *def = nir_instr_def(instr);
++         unsigned n = def->num_components;
++         bool phi = instr->type == nir_instr_type_phi;
++         unsigned slots = phi ? 0 : convert ? 1 : scalar_slots(nir_instr_as_alu(instr)->op);
++         unsigned valu = slots ? n : 0;
++         if (def->divergent) {
++            vector += valu * (def->bit_size == 16 ? 1 : 2);
++            if (phi)
++               words += n;
++            continue;
++         }
++         struct scalar_group *g = &groups[def->index];
++         g->loop = loop;
++         g->parent = g;
++         g->predicate = nir_def_used_by_if(def);
++         g->scalar = 4 * n * slots + (g->predicate ? 21 : 0);
++         g->vector = valu * (def->bit_size == 16 ? 1 : 2);
++         g->carried = phi ? n : 0;
++         scalar += g->scalar;
++      }
++   }
++   /* An unknown inner trip count makes the outer issue budget unreliable. */
++   if (nested || scalar <= MAX2((vector + 1) / 2, fetch))
++      return;
++
++   nir_foreach_block_in_cf_node (block, &loop->cf_node) {
++      nir_foreach_instr (instr, block) {
++         nir_def *def = nir_instr_def(instr);
++         if (!def || groups[def->index].loop != loop)
++            continue;
++         struct scalar_group *g = group_root(&groups[def->index]);
++         nir_foreach_use (use, def) {
++            nir_instr *consumer = nir_src_use_instr(use);
++            nir_def *dst = nir_instr_def(consumer);
++            if (!dst || groups[dst->index].loop != loop) {
++               g->vector_user |= !dst || dst->divergent;
++               continue;
++            }
++            struct scalar_group *other = group_root(&groups[dst->index]);
++            if (other == g)
++               continue;
++            other->parent = g;
++            g->predicate |= other->predicate;
++            g->vector_user |= other->vector_user;
++            g->scalar += other->scalar;
++            g->vector += other->vector;
++            g->carried += other->carried;
++         }
++      }
++   }
++
++   /* First the latch; then live chains feeding lane-varying operations.
++    * Stop as soon as scalar work fits under vector/fetch service. Compare
++    * lower bounds at both estimated occupancies before moving a live phi.
++    */
++   for (unsigned rank = 0; rank < 3; rank++) {
++      nir_foreach_block_in_cf_node (block, &loop->cf_node) {
++         nir_foreach_instr (instr, block) {
++            nir_def *def = nir_instr_def(instr);
++            if (!def)
++               continue;
++            struct scalar_group *g = &groups[def->index];
++            if (g->loop != loop || g->parent != g || !g->scalar ||
++                rank != (g->predicate ? 0 : g->vector_user ? 1 : 2))
++               continue;
++            if (scalar <= MAX2((vector + 1) / 2, fetch))
++               return;
++            unsigned after = MAX3(scalar - g->scalar,
++                                  (vector + g->vector + 1) / 2, fetch);
++            if (after * resident_waves(words) >= scalar * resident_waves(words + g->carried))
++               continue;
++            g->vectorize = true;
++            ctx->so->nm_moved_salu = true;
++            scalar -= g->scalar;
++            vector += g->vector;
++            words += g->carried;
++         }
++      }
++   }
++}
+ 
+ static struct ir3_instruction_rpt
+ rpt_instr(struct ir3_instruction *instr, unsigned nrpt)
+@@ -580,7 +778,7 @@
+    dst_sz = alu->def.num_components;
+    assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
+ 
+-   bool use_shared = !alu->def.divergent &&
++   bool use_shared = !alu->def.divergent && !vector_value(ctx, &alu->def) &&
+       ctx->compiler->info->props.has_scalar_alu &&
+       /* it probably isn't worth emulating these with scalar-only ops */
+       alu->op != nir_op_udot_4x8_uadd &&
+@@ -2682,7 +2880,7 @@
+ {
+    struct ir3_builder *b = &ctx->build;
+    unsigned dest_components = nir_intrinsic_dest_components(conv);
+-   bool use_shared = !conv->def.divergent &&
++   bool use_shared = !conv->def.divergent && !vector_value(ctx, &conv->def) &&
+       ctx->compiler->info->props.has_scalar_alu;
+    struct ir3_instruction *const *input_src =
+       ir3_get_src_shared(ctx, &conv->src[0], use_shared);
+@@ -3279,6 +3477,7 @@
+       dst[0] = ir3_ELECT_MACRO(b);
+       break;
+    case nir_intrinsic_preamble_start_ir3:
++      ctx->in_scalar_preamble = true;
+       dst[0] = ir3_SHPS_MACRO(b);
+       break;
+ 
+@@ -3443,6 +3642,7 @@
+       break;
+ 
+    case nir_intrinsic_preamble_end_ir3: {
++      ctx->in_scalar_preamble = false;
+       ir3_SHPE(b);
+       break;
+    }
+@@ -4310,7 +4510,8 @@
+       phi->phi.nphi = nphi;
+       phi->phi.comp = i;
+ 
+-      if (ctx->compiler->info->props.has_scalar_alu && !nphi->def.divergent)
++      if (ctx->compiler->info->props.has_scalar_alu && !nphi->def.divergent &&
++          !vector_value(ctx, &nphi->def))
+          phi->dsts[0]->flags |= IR3_REG_SHARED;
+ 
+       dst[i] = phi;
+@@ -4850,6 +5051,7 @@
+ emit_loop(struct ir3_context *ctx, nir_loop *nloop)
+ {
+    assert(!nir_loop_has_continue_construct(nloop));
++   plan_loop_alu(ctx, nloop);
+    ctx->loop_depth++;
+ 
+    struct nir_block *nstart = nir_loop_first_block(nloop);
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -651,6 +651,9 @@
+     * which is pointed to by so->binning:
+     */
+    bool binning_pass;
++   /* Non-serialized A829 loop register-file selection state. */
++   bool nm_keep_salu;
++   bool nm_moved_salu;
+    //	union {
+    struct ir3_shader_variant *binning;
+    struct ir3_shader_variant *nonbinning;
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -692,6 +692,25 @@
+    return false;
+ }
+ 
++static bool
++compile_primary(struct ir3_shader *shader, struct ir3_shader_variant *v)
++{
++   if (ir3_shader_compute(v)) {
++      v->cs.force_linear_dispatch = shader->cs.force_linear_dispatch;
++      v->cs.round_robin_mode = shader->nir->info.occupancy_bounded_workgroup_fairness;
++
++      v->local_size[0] = shader->nir->info.workgroup_size[0];
++      v->local_size[1] = shader->nir->info.workgroup_size[1];
++      v->local_size[2] = shader->nir->info.workgroup_size[2];
++      v->local_size_variable = shader->nir->info.workgroup_size_variable;
++   }
++
++   struct ir3_const_state *const_state = ir3_const_state_mut(v);
++   const_state->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
++
++   return compile_variant(shader, v);
++}
++
+ static struct ir3_shader_variant *
+ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+                bool write_disasm, void *mem_ctx)
+@@ -728,20 +747,35 @@
+       shader->nir_finalized = true;
+    }
+ 
+-   if (ir3_shader_compute(v)) {
+-      v->cs.force_linear_dispatch = shader->cs.force_linear_dispatch;
+-      v->cs.round_robin_mode = shader->nir->info.occupancy_bounded_workgroup_fairness;
+-
+-      v->local_size[0] = shader->nir->info.workgroup_size[0];
+-      v->local_size[1] = shader->nir->info.workgroup_size[1];
+-      v->local_size[2] = shader->nir->info.workgroup_size[2];
+-      v->local_size_variable = shader->nir->info.workgroup_size_variable;
+-   }
+-
+-   struct ir3_const_state *const_state = ir3_const_state_mut(v);
+-   const_state->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+-
+-   if (!compile_variant(shader, v))
++   bool ok = compile_primary(shader, v);
++   /* A live-in estimate need not predict register allocation. Only pay
++    * for a reference variant if a changed loop risks losing residency.
++    * Both candidates use the same finalized NIR, key, and wave options.
++    * On equal, nonzero scratch sizes prefer the reference: alignment
++    * can hide an increase in the actual number of spilled values.
++    */
++   if (v->nm_moved_salu &&
++       (!ok || v->pvtmem_size || v->info.max_waves < v->compiler->info->max_waves)) {
++      struct ir3_shader_variant *ref = alloc_variant(shader, key, NULL, mem_ctx);
++      if (ref) {
++         ref->nm_keep_salu = true;
++         ref->disasm_info.write_disasm = write_disasm;
++         if (compile_primary(shader, ref) &&
++             (!ok || ref->pvtmem_size < v->pvtmem_size ||
++              (ref->pvtmem_size == v->pvtmem_size &&
++               (v->pvtmem_size || ref->info.max_waves > v->info.max_waves)))) {
++            if (v->disasm_info.nir)
++               ralloc_steal(ref, v->disasm_info.nir);
++            ref->disasm_info.nir = v->disasm_info.nir;
++            ralloc_free(v);
++            v = ref;
++            ok = true;
++         } else {
++            ralloc_free(ref);
++         }
++      }
++   }
++   if (!ok)
+       goto fail;
+ 
+    if (needs_binning_variant(v) && !compile_variant(shader, v->binning))

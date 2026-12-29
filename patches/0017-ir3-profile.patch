@@ -1,0 +1,83 @@
+Subject: [PATCH] ir3: retain optional compute profiling facts outside the cache
+
+Keep the exact allocator spill extent before private memory alignment, and
+count the final opcodes before releasing the IR. This has no shader code
+effect. Based on MIT-licensed Mesa 1b7dfc3d with patches 0003-0006.
+---
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -620,6 +620,7 @@
+     * anywhere (e.g., as the target of alias.rt).
+     */
+    bool fragdata_dynamic_remap;
++   bool nm_profile;
+ };
+
+ struct ir3_shader_output {
+@@ -673,6 +674,13 @@
+    void *constant_data;
+
+    struct ir3_disasm_info disasm_info;
++
++   /* NativeMetal diagnostic data. Not part of the serialized variant. */
++#define IR3_HAS_NM_PROFILE 1
++   struct {
++      unsigned spill_bytes;
++      unsigned isam, isam_v, ldib, ldg, ldl, stl, stib, stg;
++   } nm_profile;
+
+    /*
+     * Below here is serialized when written to disk cache:
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -2218,6 +2218,8 @@
+
+    fixup_merge_sets(*live, ir);
+
++   if (v->shader_options.nm_profile)
++      v->nm_profile.spill_bytes += ctx->spill_slot - v->pvtmem_size;
+    v->pvtmem_size = ctx->spill_slot;
+    ralloc_free(ctx);
+
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -561,6 +561,36 @@
+        *   that's used to determine register footprint
+        */
+       ralloc_free(rt_v);
++   }
++
++   /* Count static body instructions on the selected IR, before it is
++    * freed. As in ir3_collect_info, exclude the once-per-shader preamble.
++    */
++   if (v->shader_options.nm_profile) {
++      bool preamble = false;
++      foreach_block (block, &v->ir->block_list) {
++         foreach_instr (instr, &block->instr_list) {
++            if (instr->opc == OPC_SHPS) preamble = true;
++            if (instr->opc == OPC_SHPE) preamble = false;
++            if (preamble) continue;
++
++            switch (instr->opc) {
++            case OPC_ISAM:
++               if (instr->flags & IR3_INSTR_V)
++                  v->nm_profile.isam_v++;
++               else
++                  v->nm_profile.isam++;
++               break;
++            case OPC_LDIB: case OPC_LDIB_B: v->nm_profile.ldib++; break;
++            case OPC_LDG: case OPC_LDG_A: case OPC_LDG_K: v->nm_profile.ldg++; break;
++            case OPC_LDL: v->nm_profile.ldl++; break;
++            case OPC_STL: v->nm_profile.stl++; break;
++            case OPC_STIB: case OPC_STIB_B: v->nm_profile.stib++; break;
++            case OPC_STG: case OPC_STG_A: v->nm_profile.stg++; break;
++            default: break;
++            }
++         }
++      }
+    }
+
+    /* no need to keep the ir around beyond this point: */
