@@ -13859,6 +13859,8 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 - (NSArray *)visibleFunctionReferences { return nil; }
 @end
 
+enum class NMV2ComputeLayout { Automatic, OriginalSlots, Conservative };
+
 static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 static constexpr uint32_t kNMV2MaxTextureSlots = 128;
 static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
@@ -13932,6 +13934,8 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint32_t _csNumWorkgroupsConstid;
     uint32_t _csMaxWaves;
     BOOL _csHasBarrier;
+    BOOL _csGroupIndependent;
+    uint32_t _csPairing;
     BOOL _usesSubgroups;
     // Graphics VS/FS linkage metadata (initialized to 0xFC/255 in -init so r0.x==0 is valid, #199.2).
     uint32_t _vpcStride;
@@ -14255,6 +14259,21 @@ struct NMV2FastSpecEntry {
     std::atomic<uint32_t> _fastSpecCount;
     NMV2Lock _lock;
     BOOL _isTpgSpecialized;
+    BOOL _canRegroup;
+    BOOL _canPair32;
+    BOOL _canPair64;
+    uint32_t _uniformLoads;
+    uint32_t _divergentLoads;
+    BOOL _pairNeedsLinear;
+    uint32_t _pairMode;
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+    NmAirCsAlias _alias;
+    dispatch_once_t _ordinaryOnce;
+    NMV2ComputePipelineState *_ordinaryPipeline;
+    dispatch_once_t _aliasSafeOnce;
+    NMV2ComputePipelineState *_aliasSafePipeline;
+    NSError *_aliasSafeError;
+#endif
     BOOL _isUboDivSpecialized;
     BOOL _needsWgsSpec;
     uint32_t _globalAddrBufMask;
@@ -15667,6 +15686,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+    BOOL _declarationsConsumed;
     // Ray tracing (NMV2AccelerationStructure.inc)
     NSHashTable *_rtSeen;                    // what has been made resident already (nm_v2_rt_first)
     NSMutableArray<NMV2Buffer *> *_rtStores; // the memory of acceleration structures, declared like the resources above
@@ -16174,6 +16194,8 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                        uboSpecSlots:(const uint32_t *)uboSpecSlots
                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                       uboSpecValues:(const uint32_t *)uboSpecValues
+                                                           pairMode:(uint32_t)pairMode
+                                                             layout:(NMV2ComputeLayout)layout
                                                               error:(NSError **)error;
 @end
 
@@ -23913,7 +23935,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           uint32_t uboSpecCount = 0u,
                                           const uint32_t *uboSpecSlots = nullptr,
                                           const uint32_t *uboSpecOffsets = nullptr,
-                                          const uint32_t *uboSpecValues = nullptr) {
+                                          const uint32_t *uboSpecValues = nullptr,
+                                          NMV2ComputeLayout layout = NMV2ComputeLayout::Automatic) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -23950,7 +23973,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
-            extraAirFlags == 0u && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
+            layout == NMV2ComputeLayout::Automatic && extraAirFlags == 0u && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
 #if NM_V2_HAS_AIR_CACHE
             if (const NMV2ArchiveUse *archives = tNMV2ArchiveUse; __builtin_expect(archives != nullptr, 0)) {
@@ -24012,7 +24035,16 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const BOOL isFrag = (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1);
         req.flags = nm_v2_air_compile_flags(chipId, fn->_device, isFrag, rasterSampleCount) | patchFlag |
                     (extraAirFlags & (NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_TIER2_ARGBUF |
-                                      NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK));
+                                      NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK | NM_AIR_FLAG_PAIR_MASK));
+        static const bool aliasVariants = [] {
+            const char *e = getenv("NM_AIR_ALIAS_VARIANTS");
+            return !e || e[0] != '0';
+        }();
+        if (aliasVariants && !fn->_isOpenCL && !fn->_glirData && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID &&
+            fn->_functionType == MTLFunctionTypeKernel) {
+            req.flags |= layout == NMV2ComputeLayout::Conservative ? NM_AIR_FLAG_ALIAS_SAFE : NM_AIR_FLAG_ALIAS_VARIANT;
+            if (layout == NMV2ComputeLayout::OriginalSlots) req.flags |= NM_AIR_FLAG_NO_VIEWS;
+        }
         if (nm_v2_texture_levels_on()) req.flags |= NM_AIR_FLAG_TEXTURE_LEVELS;
         if (fn->_functionType == MTLFunctionTypeKernel && nm_v2_icb_on()) req.flags |= NM_AIR_FLAG_INDIRECT_COMMANDS;
         if (nm_v2_rt_on()) req.flags |= NM_AIR_FLAG_RAY_TRACING;
@@ -24023,7 +24055,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                                  forceFsDescSet1, outDeferred, error, rasterSampleCount,
                                                  localSizeOverride, preloadedLibraries, extraAirFlags | moreFlags,
                                                  globalAddrBufferMask, uboSpecCount, uboSpecSlots, uboSpecOffsets,
-                                                 uboSpecValues);
+                                                 uboSpecValues, layout);
         };
         if (hasLocalOverride) {
             req.local_size_override[0] = localSizeOverride[0];
@@ -24423,6 +24455,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_csMaxWaves = r.max_waves;
         fn->_csHasBarrier = ((r.flags & NM_AIR_REFL_CS_HAS_BARRIER) != 0u);
         fn->_usesSubgroups = ((r.flags & NM_AIR_REFL_USES_SUBGROUPS) != 0u);
+        fn->_csGroupIndependent = (r.flags & NM_AIR_REFL_CS_GROUP_INDEPENDENT) != 0;
+        fn->_csPairing = r.cs_pairing;
 
         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
         fn->_vfdInstanceRegid = r.vs_instance_id_regid;
@@ -26479,6 +26513,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_csMaxWaves = src->_csMaxWaves;
     fn->_csHasBarrier = src->_csHasBarrier;
     fn->_usesSubgroups = src->_usesSubgroups;
+    fn->_csGroupIndependent = src->_csGroupIndependent;
+    fn->_csPairing = src->_csPairing;
     fn->_vpcStride = src->_vpcStride;
     fn->_posLoc = src->_posLoc;
     fn->_psizeLoc = src->_psizeLoc;
@@ -27282,6 +27318,7 @@ static NMV2ComputePipelineReflection *nm_v2_opencl_image_reflection(NSString *na
                                                           uboSpecSlots:uboSpecSlots
                                                         uboSpecOffsets:uboSpecOffsets
                                                          uboSpecValues:uboSpecValues
+                                                           pairMode:0 layout:NMV2ComputeLayout::Automatic
                                                                  error:&specErr];
     NMV2ComputePipelineState *result =
         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
@@ -38492,6 +38529,180 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 @end
 
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+// Compare the descriptor addresses, not object identity: heap views can share
+// a BO. Host imports can also have two GPU VAs for one physical range.
+static bool nm_v2_alias_overlap(NMV2ComputeCommandEncoder *enc, const NmAirCsAlias &guard) {
+    for (uint32_t reads = guard.reads; reads; reads &= reads - 1) {
+        const unsigned r = __builtin_ctz(reads);
+        __unsafe_unretained NMV2Buffer *a = enc->_boundBuffers[r];
+        for (uint32_t writes = guard.writes; writes; writes &= writes - 1) {
+            const unsigned w = __builtin_ctz(writes);
+            __unsafe_unretained NMV2Buffer *b = enc->_boundBuffers[w];
+            // Missing bindings and non-buffer slots are never proof of disjointness.
+            if (!a || !b || !a->_res.gpu_va || !b->_res.gpu_va) return true;
+            const uint64_t ao = enc->_boundOffsets[r], bo = enc->_boundOffsets[w];
+            if (ao >= a->_length || bo >= b->_length) return true;
+            const uint64_t an = guard.extent[r] ?: (a->_length - ao);
+            const uint64_t bn = guard.extent[w] ?: (b->_length - bo);
+            if (an > a->_length - ao || bn > b->_length - bo) return true;
+            if (a == b && (!guard.extent[r] || !guard.extent[w])) return true;
+            if (nm_v2_u64_ranges_overlap(a->_res.gpu_va + ao, an, b->_res.gpu_va + bo, bn)) return true;
+            // A NoCopy view of an owned buffer's contents may get a second
+            // GPU mapping. Only the imported side has a physical range record.
+            if (a->_res.cpu_ptr && b->_res.cpu_ptr &&
+                nm_v2_u64_ranges_overlap((uintptr_t)a->_res.cpu_ptr + ao, an,
+                                         (uintptr_t)b->_res.cpu_ptr + bo, bn)) return true;
+            if (a->_physRange.byteExtent && b->_physRange.byteExtent) {
+                NMV2PhysRange ar{}, br{};
+                if (!nm_v2_buffer_sub_phys_range(a, ao, an, &ar) ||
+                    !nm_v2_buffer_sub_phys_range(b, bo, bn, &br) ||
+                    nm_v2_phys_ranges_may_overlap(ar, br)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Check the effective range, not the allocation or the AIR pointee size.
+// The hardware rounds up to 16-byte units and saturates at 15 bits. Never
+// silently truncate a device pointer, or stage it on the host for alignment.
+static bool nm_v2_cs_views_fit(NMV2ComputeCommandEncoder *enc, const NmAirCsAlias &guard) {
+    for (uint32_t sources = guard.ubo_views | guard.ssbo_views; sources; sources &= sources - 1) {
+        const unsigned i = __builtin_ctz(sources);
+        __unsafe_unretained NMV2Buffer *buf = enc->_boundBuffers[i];
+        __unsafe_unretained NMV2TransientBO *tb = enc->_boundTransientBuffers[i];
+        if (!buf && !tb) return false;
+        const uint64_t base = buf ? buf->_res.gpu_va : tb->_res.gpu_va;
+        const uint64_t length = buf ? buf->_length : tb->_res.size_bytes;
+        const uint64_t offset = enc->_boundOffsets[i], bytes = enc->_boundSizes[i];
+        if (!base || offset >= length || !bytes || bytes > length - offset ||
+            bytes > 0x7fffull * 16 || ((base + offset) & 15u)) return false;
+    }
+    return true;
+}
+
+static bool nm_v2_needs_alias_safe(NMV2ComputeCommandEncoder *enc, NMV2ComputePipelineState *pipeline) {
+    if (!pipeline->_alias.reads && !pipeline->_alias.view_slots) return false;
+    return !nm_v2_cs_views_fit(enc, pipeline->_alias) || nm_v2_alias_overlap(enc, pipeline->_alias);
+}
+#endif
+
+// A829: 16 groups fit per SP. Two or more waves per group on a large
+// grid; for short jobs keep at least 32 groups whenever the grid permits.
+// Preserve the caller's shape as a starting point, not as a grid bound.
+static void nm_v2_regroup(MTLSize &groups, MTLSize &exact, MTLSize &local, NSUInteger limit) {
+    if (!local.width || !local.height || !local.depth ||
+        local.width > 1024 || local.height > 1024 || local.depth > 64 ||
+        local.width * local.height * local.depth > limit || limit < 64) return;
+    MTLSize grid = exact;
+    if (!grid.width) {
+        if (groups.width > UINT32_MAX / local.width || groups.height > UINT32_MAX / local.height ||
+            groups.depth > UINT32_MAX / local.depth) return;
+        grid = MTLSizeMake(groups.width * local.width, groups.height * local.height, groups.depth * local.depth);
+    }
+    if (!grid.width || !grid.height || !grid.depth ||
+        grid.width > UINT32_MAX || grid.height > UINT32_MAX || grid.depth > UINT32_MAX) return;
+
+    // Saturate before multiplying: a grid dimension itself may occupy all 32 bits.
+    const NSUInteger count = MIN(grid.width, 8192u) * MIN(grid.height, 8192u) * MIN(grid.depth, 8192u);
+    const NSUInteger target = count >= 8192 && limit >= 256 ? 256 :
+                              count >= 4096 && limit >= 128 ? 128 : 64;
+    auto floorPow2 = [](NSUInteger n) -> NSUInteger { return 1u << (31 - __builtin_clz((uint32_t)n)); };
+    NSUInteger x = floorPow2(MIN(local.width, grid.width));
+    NSUInteger y = floorPow2(MIN(local.height, grid.height));
+    NSUInteger z = floorPow2(MIN(local.depth, grid.depth));
+    while (x * y * z > target) {
+        if (z >= x && z >= y) z /= 2;
+        else if (y >= x) y /= 2;
+        else x /= 2;
+    }
+    while (x * y * z < target) {
+        const bool growX = 2 * x <= grid.width, growY = 2 * y <= grid.height;
+        // A 2D tile approaches 16x16, breaking ties in favour of neighbouring x reads.
+        if (growX && (!growY || x <= y)) x *= 2;
+        else if (growY) y *= 2;
+        else if (2 * z <= MIN(grid.depth, 64u)) z *= 2;
+        else if (grid.height > y && grid.width <= x) y *= 2;
+        else x *= 2; // The whole grid may be smaller than one wave.
+    }
+    if (x == local.width && y == local.height && z == local.depth) return;
+    local = MTLSizeMake(x, y, z);
+    groups = MTLSizeMake(1 + (grid.width - 1) / x, 1 + (grid.height - 1) / y, 1 + (grid.depth - 1) / z);
+    // Even a previously uniform dispatch can have a partial last group now.
+    // Feed the same exact extent to the driver parameters and NDRANGE_7.
+    exact = grid;
+}
+
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+// A longer Y run trades input locality for wave-uniform loads. Count
+// addresses, not SIMD lanes, and require the faster descriptor route.
+static bool nm_v2_prefer_uniform_z(NMV2ComputePipelineState *base, NMV2ComputePipelineState *trial) {
+    return trial->_alias.ubo_views && !trial->_pvtmemSizePerItem &&
+        trial->_maxWaves >= base->_maxWaves &&
+        trial->_uniformLoads >= base->_uniformLoads + 4 &&
+        trial->_divergentLoads <= base->_divergentLoads / 2;
+}
+
+// Work in logical group counts until a shape has been chosen. A short
+// final pack uses NDRANGE_7; the cache key needs no tail-specific bit.
+static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups,
+                                  MTLSize &local, MTLSize &exact, bool uniformZ) {
+    if (!local.width || !local.height || !local.depth ||
+        local.width > 64 || local.height > 64 || local.depth > 64 ||
+        !groups.width || !groups.height || !groups.depth ||
+        groups.width > UINT32_MAX / local.width || groups.height > UINT32_MAX / local.height ||
+        groups.depth > UINT32_MAX / local.depth) return 0;
+    const NSUInteger threads = local.width * local.height * local.depth;
+    if (!(threads == 32 && pso->_canPair32) && !(threads == 64 && pso->_canPair64)) return 0;
+    const MTLSize grid = MTLSizeMake(groups.width * local.width, groups.height * local.height,
+                                     groups.depth * local.depth);
+    if (exact.width && (exact.width != grid.width || exact.height != grid.height ||
+                        exact.depth != grid.depth)) return 0;
+
+    if (uniformZ && !pso->_pairNeedsLinear && local.width == 1 && local.depth > 1 &&
+        !(grid.height % 64)) {
+        groups = MTLSizeMake(grid.width, grid.height / 64, grid.depth);
+        local = MTLSizeMake(1, 64, 1);
+        return NM_AIR_PAIR_UNIFORM_Z;
+    }
+
+    static const bool packFour = [] {
+        const char *e = getenv("NM_CS_PACK4");
+        return !e || e[0] != '0';
+    }();
+    const uint64_t xy = groups.width * groups.height;
+    // A pair of 64 keeps both wave slots busy. For groups of 32, only
+    // pack four if at least 32 physical groups remain. Bound Z to 64.
+    auto pack = [&](uint32_t axis, NSUInteger &groupsOnAxis, NSUInteger &size) {
+        const bool four = threads == 32 && packFour && !pso->_pairNeedsLinear &&
+            groupsOnAxis >= 4 && (xy >= 128 || groups.depth >= (128 + xy - 1) / xy) &&
+            (axis != NM_AIR_PAIR_Z || size <= 16) &&
+            (axis != NM_AIR_PAIR_Y || local.depth == 1);
+        const unsigned n = four ? 4 : 2;
+        if (groupsOnAxis % n) exact = grid;
+        groupsOnAxis = (groupsOnAxis + n - 1) / n;
+        size *= n;
+        return axis | (four ? NM_AIR_PACK_FOUR : 0u);
+    };
+    if (groups.depth > 1 && local.depth <= 32)
+        return pack(NM_AIR_PAIR_Z, groups.depth, local.depth);
+    if (threads == 64) {
+        if (groups.height > 1) return pack(NM_AIR_PAIR_Y, groups.height, local.height);
+        if (groups.width > 1) return pack(NM_AIR_PAIR_X, groups.width, local.width);
+        return 0;
+    }
+    // A second 32-thread group on Y can double the input footprint.
+    if (xy < 64) return 0;
+    if (groups.height > 1 && groups.height <= (pso->_fullRegs >= 32 ? 96u : 128u) &&
+        (!pso->_pairNeedsLinear || local.depth == 1))
+        return pack(NM_AIR_PAIR_Y, groups.height, local.height);
+    if (groups.height == 1 && local.width == 32)
+        return pack(NM_AIR_PAIR_X, groups.width, local.width);
+    return 0;
+}
+#endif
+
 @implementation NMV2ComputeCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -38673,6 +38884,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastCsBindlessPso->_maxBindlessSlot < pso->_maxBindlessSlot ||
         _lastCsBindlessPso->_usedBufSlotMask != pso->_usedBufSlotMask ||
         _lastCsBindlessPso->_directBindlessBufMask != pso->_directBindlessBufMask ||
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+            _lastCsBindlessPso->_alias.view_slots || pso->_alias.view_slots ||
+#endif
         _lastCsBindlessPso->_usedTexSlotMaskLo != pso->_usedTexSlotMaskLo ||
         _lastCsBindlessPso->_usedTexSlotMaskHi != pso->_usedTexSlotMaskHi ||
         _lastCsBindlessPso->_usedSampSlotMask != pso->_usedSampSlotMask ||
@@ -39369,7 +39583,66 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         (origPipe->_pvtmemSizePerItem != 0u || wantNoSalu1x1Disp ||
          wantSubgroupW64Disp || wantSmallTpgDisp || wantWgsSpecDisp));
     NMV2ComputePipelineState *activePipe = origPipe;
-    if (origPipe->_hasAirCompiled && origPipe->_function &&
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+    const MTLSize logical = threadsPerThreadgroup;
+    if (!indirectBuf && !wantGaMask && !rawUboCnt && (origPipe->_canPair32 || origPipe->_canPair64)) {
+        enum class WaveY { Off, Auto, Force };
+        static const WaveY policy = [] {
+            const char *e = getenv("NM_CS_UNIFORM_Z");
+            if (e && e[0] == '1') return WaveY::Force;
+            return e && !strcmp(e, "auto") ? WaveY::Auto : WaveY::Off;
+        }();
+        bool tryY = policy == WaveY::Force || (policy == WaveY::Auto && origPipe->_divergentLoads >= 8 &&
+                    threadgroupsPerGrid.depth >= 2 && threadgroupsPerGrid.height >= 8);
+        for (;;) {
+            MTLSize physical = logical, groups = threadgroupsPerGrid, exact = nonUniformThreads;
+            const uint32_t mode = nm_v2_pair_groups(origPipe, groups, physical, exact, tryY);
+            if (!mode) break;
+            // Uniform-Z always emits 1x64x1; key that variant by the logical
+            // size, which is part of the shader's ID reconstruction instead.
+            const bool flat = mode == NM_AIR_PAIR_UNIFORM_Z;
+            const MTLSize key = flat ? logical : physical;
+            const uint32_t ls[] = {(uint32_t)key.width, (uint32_t)key.height, (uint32_t)key.depth};
+            NSString *cacheKey = [NSString stringWithFormat:@"packed:%u:%u:%u:%u", mode, ls[0], ls[1], ls[2]];
+            NMV2ComputePipelineState *paired = nil;
+            NMV2_LOCK(origPipe) { paired = origPipe->_tpgSpecCache[cacheKey]; }
+            if (!paired) {
+                paired = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)origPipe->_device
+                    _newComputePipelineStateWithFunction:origPipe->_function linkedFunctions:origPipe->_linkedFunctionsDescriptor
+                    preloadedLibraries:origPipe->_preloadedLibraries label:origPipe->_label localSizeOverride:ls
+                    globalAddrBufferMask:0 uboSpecCount:0 uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr
+                    pairMode:mode layout:NMV2ComputeLayout::Automatic error:nullptr];
+                if (paired) {
+                    NMV2_LOCK(origPipe) {
+                        if (!origPipe->_tpgSpecCache)
+                            origPipe->_tpgSpecCache = [[NSMutableDictionary alloc] initWithCapacity:8];
+                        NMV2ComputePipelineState *published = origPipe->_tpgSpecCache[cacheKey];
+                        if (published) paired = published;
+                        else if (origPipe->_tpgSpecCache.count < 32) origPipe->_tpgSpecCache[cacheKey] = paired;
+                    }
+                }
+            }
+            const bool available = paired && paired->_pairMode == mode;
+            if (flat && policy == WaveY::Auto &&
+                (!available || !nm_v2_prefer_uniform_z(origPipe, paired) || nm_v2_needs_alias_safe(self, paired))) {
+                tryY = false; // retry ordinary packing with untouched geometry
+                continue;
+            }
+            if (available) {
+                activePipe = paired;
+                threadsPerThreadgroup = physical;
+                threadgroupsPerGrid = groups;
+                nonUniformThreads = exact;
+            }
+            break;
+        }
+    }
+#endif
+    if (!indirectBuf && !wantGaMask && !rawUboCnt && origPipe->_canRegroup) {
+        nm_v2_regroup(threadgroupsPerGrid, nonUniformThreads, threadsPerThreadgroup,
+                      origPipe.maxTotalThreadsPerThreadgroup);
+    }
+    if (activePipe == origPipe && origPipe->_hasAirCompiled && origPipe->_function &&
         (wantGaMask != origPipe->_globalAddrBufMask || rawUboCnt > 0u || needTpgCheck)) {
         const uint32_t reqW = (uint32_t)threadsPerThreadgroup.width;
         const uint32_t reqH = (uint32_t)threadsPerThreadgroup.height;
@@ -39483,6 +39756,57 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+    // Test the actual specialization before recording hazards or binding any
+    // descriptors. A shared PSO owns its fallback; bindings belong to the encoder.
+    if (nm_v2_needs_alias_safe(self, activePipe)) {
+        NMV2ComputePipelineState *fast = activePipe;
+        const MTLSize key = fast->_pairMode == NM_AIR_PAIR_UNIFORM_Z ? logical : threadsPerThreadgroup;
+        auto compileLayout = ^NMV2ComputePipelineState *(NMV2ComputeLayout layout, NSError **error) {
+            const uint32_t ls[3] = {(uint32_t)key.width, (uint32_t)key.height, (uint32_t)key.depth};
+            return (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)fast->_device
+                _newComputePipelineStateWithFunction:fast->_function
+                                     linkedFunctions:fast->_linkedFunctionsDescriptor
+                                  preloadedLibraries:fast->_preloadedLibraries
+                                               label:fast->_label
+                                   localSizeOverride:fast->_isTpgSpecialized ? ls : nullptr
+                                 globalAddrBufferMask:fast->_globalAddrBufMask
+                                         uboSpecCount:fast->_function->_uboSpecCount
+                                         uboSpecSlots:fast->_function->_uboSpecSlots
+                                       uboSpecOffsets:fast->_function->_uboSpecOffsets
+                                        uboSpecValues:fast->_function->_uboSpecValues
+                                            pairMode:fast->_pairMode
+                                              layout:layout
+                                               error:error];
+        };
+        // A descriptor limit says nothing about aliasing. Keep runtime-guarded
+        // cached reads, but recheck the actual masks of the new specialization.
+        if (fast->_alias.view_slots && fast->_alias.reads && !nm_v2_cs_views_fit(self, fast->_alias)) {
+            dispatch_once(&fast->_ordinaryOnce, ^{
+                fast->_ordinaryPipeline = compileLayout(NMV2ComputeLayout::OriginalSlots, nullptr);
+            });
+            auto *ordinary = fast->_ordinaryPipeline;
+            if (ordinary && ordinary->_pairMode == fast->_pairMode && !ordinary->_alias.view_slots &&
+                !nm_v2_needs_alias_safe(self, ordinary)) activePipe = ordinary;
+        }
+        if (activePipe == fast) {
+            dispatch_once(&fast->_aliasSafeOnce, ^{
+                NSError *error = nil;
+                fast->_aliasSafePipeline = compileLayout(NMV2ComputeLayout::Conservative, &error);
+                fast->_aliasSafeError = error;
+            });
+            activePipe = fast->_aliasSafePipeline;
+            if (!activePipe || activePipe->_alias.reads || activePipe->_alias.view_slots ||
+                activePipe->_pairMode != fast->_pairMode) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = fast->_aliasSafeError ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                        @"Cannot compile the conservative compute buffer layout");
+                }
+                return;
+            }
+        }
+    }
+#endif
     if (activePipe != _pipeline) {
         _pipeline = activePipe;
         nm_v2_cb_retain_fast(_cmdBuf, activePipe);
@@ -39512,6 +39836,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             _lastCsBindlessPso->_maxBindlessSlot < activePipe->_maxBindlessSlot ||
             _lastCsBindlessPso->_usedBufSlotMask != activePipe->_usedBufSlotMask ||
             _lastCsBindlessPso->_directBindlessBufMask != activePipe->_directBindlessBufMask ||
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+            _lastCsBindlessPso->_alias.view_slots || activePipe->_alias.view_slots ||
+#endif
             _lastCsBindlessPso->_usedTexSlotMaskLo != activePipe->_usedTexSlotMaskLo ||
             _lastCsBindlessPso->_usedTexSlotMaskHi != activePipe->_usedTexSlotMaskHi ||
             _lastCsBindlessPso->_usedSampSlotMask != activePipe->_usedSampSlotMask ||
@@ -39646,6 +39973,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             _csBindlessDirty=YES;
         }
     }
+    // Encoder declarations persist, but the planner consumes accesses at each dispatch.
+    if (_declarationsConsumed && (_declaredResources.count || _declaredHeaps.count)) {
+        [self _replayDeclaredResourcesToCurrentBatch];
+        if (_cmdBuf->_error) return;
+    }
+    _declarationsConsumed = YES;
     const BOOL pipelineJustChanged = _computePipelineDirty;
     if (![self _flushComputePipeline]) return;
     if (__builtin_expect(_rtWrites != nil, 0)) [self _rtDeclareWrites];
@@ -39711,6 +40044,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const uint64_t activeTexHi = csUseReflFilter ? (_csTexMaskHi & _pipeline->_usedTexSlotMaskHi) : _csTexMaskHi;
         const uint16_t activeSamp = csUseReflFilter ? (uint16_t)(_csSampMask & _pipeline->_usedSampSlotMask) : _csSampMask;
         uint32_t maxSlot = _pipeline->_maxBindlessSlot;
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+        const auto &views = _pipeline->_alias;
+        if (views.view_slots)
+            maxSlot = std::max(maxSlot, 31u - (uint32_t)__builtin_clz(views.view_slots));
+#endif
         if (csPackBufMask != 0u) {
             const uint32_t hiBuf = 31u - (uint32_t)__builtin_clz(csPackBufMask);
             maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUFFER_BASE + hiBuf);
@@ -39959,6 +40297,24 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
             }
         }
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+        // The original descriptor stays live for tails and mixed indexing.
+        // The same resource is already retained and tracked once above.
+        uint32_t destinations = views.view_slots;
+        for (uint32_t sources = views.ubo_views | views.ssbo_views; sources; sources &= sources - 1) {
+            const unsigned src = __builtin_ctz(sources), dst = __builtin_ctz(destinations);
+            destinations &= destinations - 1;
+            const NmEmitStatus status = (views.ubo_views & (1u << src))
+                ? nm_v2_pack_ubo_descriptor(slotVAs[src], _boundSizes[src], slotPtr(dst))
+                : nm_v2_pack_buffer_descriptor(slotVAs[src], _boundSizes[src], slotPtr(dst));
+            if (status != NM_EMIT_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Cannot pack alternate compute buffer view");
+                }
+                return;
+            }
+        }
+#endif
         _cachedCsBoundCount = boundCount;
         _cachedCsPushConstBytes = pushConstBytes;
 
@@ -45713,6 +46069,19 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+// MPS picks its compute kernels by asking the device for GPU families. This is the question of that one library: `caller`
+// is an address inside of MPSCore. NM_MPS_APPLE5=0 leaves MPS on the generic kernels.
+static BOOL nm_v2_asked_by_mps_core(const void *caller) {
+    static const BOOL off = []() {
+        const char *e = getenv("NM_MPS_APPLE5");
+        return e && e[0] == '0';
+    }();
+    Dl_info info{};
+    if (off || !dladdr(caller, &info) || !info.dli_fname) return NO;
+    const char *name = strrchr(info.dli_fname, '/');
+    return name && strcmp(name, "/MPSCore") == 0;
+}
+
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
         case MTLGPUFamilyApple1:
@@ -45812,6 +46181,14 @@ static uint32_t nm_v2_argbuf_tier(id device) {
             }();
             return sWsApple4;
         }
+        case MTLGPUFamilyApple5:
+            // MPSCore's own table of kernels only. Its generic ones, meant for other vendors' GPUs, copy tiles of the
+            // operands through threadgroup memory; the ones for Apple5 and Apple6 read the buffers straight into
+            // registers. They are ordinary compute kernels, need nothing this driver lacks and take 0.25 to 0.5 times
+            // as long in convolutions. Every other caller gets the honest answer below: no imageblocks, no tile shaders.
+            if (nm_v2_device_chip_id(self) == NM_ADRENO829_CHIP_ID &&
+                nm_v2_asked_by_mps_core(__builtin_extract_return_addr(__builtin_return_address(0)))) return YES;
+            [[fallthrough]];
         default: {
             static const int sTestAppleFam = []() {
                 const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
@@ -51510,6 +51887,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                          uboSpecSlots:nullptr
                                        uboSpecOffsets:nullptr
                                         uboSpecValues:nullptr
+                                             pairMode:0 layout:NMV2ComputeLayout::Automatic
                                                 error:error];
 }
 
@@ -51523,6 +51901,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                        uboSpecSlots:(const uint32_t *)uboSpecSlots
                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                       uboSpecValues:(const uint32_t *)uboSpecValues
+                                                           pairMode:(uint32_t)pairMode
+                                                             layout:(NMV2ComputeLayout)layout
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
@@ -51553,15 +51933,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
     }
     const BOOL needsCloneCompile =
-        hasAirSource && (hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
+        hasAirSource && (layout != NMV2ComputeLayout::Automatic || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
                          (resolvedLinked.count > 0 && missingLinked == 0));
     if (needsCloneCompile) {
         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
         if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
                                            hasLocalOverride ? localSizeOverride : nullptr,
-                                           preloadedLibraries, NO,
+                                           preloadedLibraries, pairMode * NM_AIR_FLAG_PAIR_X,
                                            globalAddrBufferMask,
-                                           uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues)) {
+                                           uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues, layout)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -51600,6 +51980,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
 
+    if (pairMode && fn->_csPairing != pairMode) return nil;
     // 10-dimensional PipelineCacheKey (Contract 7 rejects unresolved linked functions).
     uint8_t layoutHash[32]{};
     {
@@ -51610,6 +51991,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_inlineSamplerCount, globalAddrBufferMask, uboSpecCount,
         };
         CC_SHA256_Update(&lctx, layoutWords, (CC_LONG)sizeof(layoutWords));
+#if NM_V2_HAS_AIR_COMPILER
+        if (fn->_hasAirCompiled) {
+            const auto &r = fn->_airCompiled.reflection;
+            CC_SHA256_Update(&lctx, &r.cs_alias, sizeof(r.cs_alias));
+            CC_SHA256_Update(&lctx, &r.cs_pairing, sizeof(r.cs_pairing));
+            CC_SHA256_Update(&lctx, &r.flags, sizeof(r.flags));
+        }
+#endif
         if (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues) {
             const uint32_t n = (uboSpecCount <= 8u) ? uboSpecCount : 8u;
             CC_SHA256_Update(&lctx, uboSpecSlots, (CC_LONG)(n * sizeof(uint32_t)));
@@ -51786,6 +52175,34 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_maxWaves = fn->_csMaxWaves;
     pso->_hasBarrier = fn->_csHasBarrier;
     pso->_usesSubgroups = fn->_usesSubgroups;
+    static const bool regroup = [] {
+        const char *e = getenv("NM_CS_REGROUP");
+        return !e || e[0] != '0';
+    }();
+    const bool flexible = regroup && !pso->_isOpenCL && !fn->_glirData && st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && !hasLocalOverride;
+    pso->_canRegroup = flexible && fn->_csGroupIndependent;
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+    static const bool pair32 = [] {
+        const char *e = getenv("NM_CS_PAIR32");
+        return !e || e[0] != '0';
+    }();
+    static const bool pair64 = [] {
+        const char *e = getenv("NM_CS_PAIR64");
+        return !e || e[0] != '0';
+    }();
+    pso->_canPair64 = flexible && pair64 && fn->_csPairing == NM_AIR_PAIR_ELIGIBLE;
+    pso->_pairNeedsLinear = fn->_csPairing == NM_AIR_PAIR_QUADS;
+    pso->_canPair32 = flexible && pair32 && (fn->_csPairing == NM_AIR_PAIR_ELIGIBLE || pso->_pairNeedsLinear);
+    pso->_pairMode = pairMode;
+#endif
+#if NM_V2_HAS_AIR_COMPILER
+    if (isAirCompiled) {
+        const auto &r = fn->_airCompiled.reflection;
+        pso->_alias = r.cs_alias;
+        pso->_uniformLoads = r.cs_uniform_loads;
+        pso->_divergentLoads = r.cs_divergent_loads;
+    }
+#endif
     pso->_idivUboCount = (fn->_idivUboCount <= 8u) ? fn->_idivUboCount : 0u;
     for (uint32_t ui = 0; ui < pso->_idivUboCount; ++ui) {
         pso->_idivUboSlots[ui] = fn->_idivUboSlots[ui];
