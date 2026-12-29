@@ -241,8 +241,12 @@ bool a829_large_restore(const NmRenderPassBeginPayload &rp, const NmA740GmemTile
 // each by the largest matching scissor. These are uncompressed logical
 // bytes, not a measurement of external traffic. A tie keeps SYSMEM.
 static bool a829_tail_gmem_wins(const NmRenderPassBeginPayload &rp, const NmA740GmemTilePlan &plan,
-                                uint32_t produced, uint32_t reads, uint32_t writes,
+                                uint32_t produced, uint32_t blended, uint32_t reads, uint32_t writes,
                                 uint64_t producer_area, uint64_t consumer_area) {
+    // The byte model overvalues tiled opaque geometry: the extra vertex
+    // pass competes with direct early-Z, and cleared compressed targets
+    // often don't cost a full write. Require a blended input or a prepass.
+    if (!(blended & reads) && rp.depth_stencil.load_action != NM_LOAD_ACTION_LOAD) return false;
     uint64_t restore_store = 0, clears = 0, producers = 0, consumer = 0;
     const uint64_t area = uint64_t(rp.render_width) * rp.render_height;
     auto add = [&](const NmRenderPassAttachmentDesc &a, uint32_t cpp) {
@@ -254,6 +258,7 @@ static bool a829_tail_gmem_wins(const NmRenderPassBeginPayload &rp, const NmA740
         const auto cpp = plan.color_cpp[i];
         add(rp.colors[i], cpp);
         if (produced & (1u << i)) producers += cpp;
+        if (blended & (1u << i)) producers += cpp; // destination read
         if ((reads | writes) & (1u << i)) consumer += cpp;
     }
     add(rp.depth_stencil, plan.depth_cpp);
@@ -1739,12 +1744,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // excludes UAV writes; also prove the attachment ranges and output masks.
     enum TailReject : uint32_t {
         NotCandidate = 1, ExtraPipe = 2, Feedback = 4, Barrier = 8, DrawOrder = 16,
-        Viewports = 32, OtherCommand = 64, DrawCount = 128, Aliased = 256
+        Viewports = 32, OtherCommand = 64, DrawCount = 128, Aliased = 256,
+        Fence = 512, Indirect = 1024, Query = 2048
     };
     struct TailFetch {
         uint32_t reason = NotCandidate;
         uint32_t end = UINT32_MAX, fetch_bind = UINT32_MAX;
-        uint32_t reads = 0, writes = 0, draws = 0, produced = 0;
+        uint32_t reads = 0, writes = 0, draws = 0, produced = 0, blended = 0;
         bool valid = false, admit = false;
         uint64_t producer_area = 0, consumer_area = 0;
     };
@@ -1760,7 +1766,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     auto scan_tail = [&](const NmRenderPassBeginPayload &rp, uint32_t begin, uint32_t end) {
         TailFetch t;
         t.end = end;
-        uint32_t output = 0;
+        uint32_t output = 0, blend = 0;
         bool barrier = false, consumed = false;
         uint64_t area = uint64_t(rp.render_width) * rp.render_height;
         for (uint32_t j = begin + 1; j < end; ++j) {
@@ -1770,6 +1776,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (t.reads || c.payload_bytes < sizeof(NmRenderPipelinePayload)) return TailFetch{.reason = ExtraPipe};
                 const auto &p = bound_pipeline(c);
                 output = p.output_mask();
+                blend = 0;
+                for (unsigned i = 0; i < rp.color_count; ++i) {
+                    if ((output & (1u << i)) && p.mrt.mrts[i].blend_enable) blend |= 1u << i;
+                }
                 if (const uint32_t reads = bind_fb_fetch_mask(c)) {
                     if (!output || (reads & output) || (reads & ~t.produced) ||
                         ((reads | output) & ~pass_color_mask(rp))) return TailFetch{.reason = Feedback};
@@ -1791,6 +1801,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 consumed = barrier;
                 if (!consumed) {
                     t.produced |= output;
+                    t.blended |= blend;
                     t.producer_area = std::max(t.producer_area, area);
                 } else {
                     t.consumer_area = area;
@@ -1817,7 +1828,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_SET_DEPTH_BIAS:
             case NM_CMD_NOP:
                 break;
-            default: // Includes queries, fences, indirect draws and timestamps.
+            // Exactly the event-free boundary fences that the GMEM recorder
+            // issues once around load/binning and store, never once per tile.
+            case NM_CMD_WAIT_FENCE:
+                if (t.draws || barrier || c.inline_args[0]) return TailFetch{.reason = Fence};
+                break;
+            case NM_CMD_SIGNAL_FENCE:
+                if (!consumed || c.inline_args[0]) return TailFetch{.reason = Fence};
+                break;
+            case NM_CMD_SET_VISIBILITY_RESULT:
+                if (c.inline_args[0] != NM_VISIBILITY_RESULT_DISABLED) return TailFetch{.reason = Query};
+                break;
+            case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
+                return TailFetch{.reason = Indirect};
+            default: // Includes timestamps and performance queries.
                 return TailFetch{.reason = OtherCommand};
             }
         }
@@ -3565,8 +3590,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             tail = scan_tail(rp, ci, gmem_end_ci);
                             const bool select = tail.valid && (tail_mode == TailMode::PreferGmem ||
                                 (tail_mode == TailMode::Bandwidth &&
-                                 a829_tail_gmem_wins(rp, plan, tail.produced, tail.reads, tail.writes,
-                                                    tail.producer_area, tail.consumer_area)));
+                                 a829_tail_gmem_wins(rp, plan, tail.produced, tail.blended, tail.reads,
+                                                    tail.writes, tail.producer_area, tail.consumer_area)));
                             tail.admit = select && plan.total_tiles > 4 &&
                                          limits.enable_gmem_ib2 && limits.vsc_bo_va &&
                                          limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&

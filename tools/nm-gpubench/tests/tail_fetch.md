@@ -46,7 +46,11 @@ By default the A829 compares estimated attachment traffic for direct and
 tiled rendering. As in Turnip's bandwidth mode, count clears on the direct
 path and loads/stores on the tiled path. Without sample queries, use a
 single scissor-limited layer for the producers and another for the final
-draw. `NM_A829_TAIL_FETCH=0` keeps the old route; `=1` requests tiling
+draw. Include destination reads for blending. Prefer direct rendering for
+opaque geometry without a depth prepass: compressed clears need not touch
+all the data, and binning would repeat vertex work. Event-free leading
+waits and trailing signals stay outside the tile loop; a mid-pass fence
+blocks promotion. `NM_A829_TAIL_FETCH=0` keeps the old route; `=1` requests tiling
 only for proven disjoint terminal reads that also pass the VSC and buffer
 checks. Neither value overrides explicit system-memory preference.
 `NATIVE_METAL_A829_TAIL_LRZ=0` independently disables the new depth proof.

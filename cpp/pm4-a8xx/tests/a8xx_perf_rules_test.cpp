@@ -2012,7 +2012,7 @@ struct TablePass {
     uint32_t barrier_before = UINT32_MAX;
     bool raster_feedback = false, depth_load = false, combined_stencil = false;
     uint32_t index_count = 0;
-    bool tiny_scissor = false;
+    bool tiny_scissor = false, boundary_fences = false, mid_wait = false;
     uint32_t tail_mrt = 0; // 3 or 6: D32, one disjoint final fetch and its automatic dependency
 };
 std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear, TablePass pass = {}) {
@@ -2148,6 +2148,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
         for (uint32_t i = 2; i < rp.color_count; ++i)
             rels.push_back(NmRelocEntry{0, i + 1, 0, rp.colors[i].va, 2, 0});
     }
+    if (pass.boundary_fences) cmd(NM_CMD_WAIT_FENCE, 0, 0);
     std::vector<TableDraw> all = draws;
     TableDraw idle;                 // fills the pass up to 20 draws, so that no few-draw rule takes it off the tile path
     idle.pipe = TableDraw::NoColour;
@@ -2156,6 +2157,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     while (!pass.sysmem && !pass.tail_mrt && all.size() < 20u) all.push_back(idle);
     for (size_t i = 0; i < all.size(); ++i) {
         const TableDraw &d = all[i];
+        if (i == 1 && pass.mid_wait) cmd(NM_CMD_WAIT_FENCE, 0, 0);
         if (i == pass.barrier_before) {
             auto &b = cmd(NM_CMD_BARRIER, 0, 0);
             b.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
@@ -2200,6 +2202,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
         c.inline_args[1] = 0ULL | (4ULL << 32);
         c.inline_args[2] = 1ULL;
     }
+    if (pass.boundary_fences) cmd(NM_CMD_SIGNAL_FENCE, 0, 0);
     NmCommandRecord &e = cmd(NM_CMD_END_PASS, 0, 0);
     e.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
     e.inline_args[0] = 1;
@@ -3765,18 +3768,25 @@ void test_tail_cost() {
     auto cfg = live_cfg(NM_ADRENO829_CHIP_ID);
     cfg.vsc_bo_va = 0x126000000ULL;
     cfg.vsc_bo_bytes = 8u << 20;
-    for (bool tiny : {false, true}) {
-        TablePass pass{.depth_load = true, .index_count = 128, .tiny_scissor = tiny, .tail_mrt = 3};
+    auto check = [&](const char *name, bool load, bool blend, bool tiny, bool mid_wait, bool tiled) {
+        TablePass pass{.depth_load = load, .index_count = 128, .tiny_scissor = tiny,
+                       .boundary_fences = true, .mid_wait = mid_wait, .tail_mrt = 3};
+        write.pipe = blend ? TableDraw::Blend : TableDraw::Solid;
         const auto batch = make_table_batch({write, write, write, fetch}, 1.f, pass);
         const auto before = nm_pm4_a8xx_tail_stats(3);
         NmPm4SegmentedResult out{};
         const auto st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &out);
         const auto after = nm_pm4_a8xx_tail_stats(3);
-        CHECK(st == NM_EMIT_OK && after.valid - before.valid == 1 && after.selected - before.selected == !tiny &&
-              after.binned - before.binned == !tiny && after.sys_fetch - before.sys_fetch == tiny,
-              "terminal bandwidth selection tiny=%d status=%d", tiny, int(st));
+        CHECK(st == NM_EMIT_OK && after.valid - before.valid == !mid_wait && after.selected - before.selected == tiled &&
+              after.binned - before.binned == tiled && after.sys_fetch - before.sys_fetch == !tiled,
+              "%s: terminal bandwidth selection status=%d", name, int(st));
         nm_pm4_a8xx_result_free(&out);
-    }
+    };
+    check("depth prepass", true, false, false, false, true);
+    check("cropped", true, false, true, false, false);
+    check("opaque geometry", false, false, false, false, false);
+    check("blended geometry", false, true, false, false, true);
+    check("mid-pass wait", true, true, false, true, false);
 }
 
 // Follow IB2 calls instead of interpreting texture descriptors as packets.
