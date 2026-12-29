@@ -32,6 +32,10 @@ TUNING = {
 }
 
 
+MEMORY = {name: TOOLS / "nm-gpubench/tests" / (name + ".mm")
+          for name in ("attachment_traffic", "sparse_tiles", "sample_ubwc")}
+
+
 def sign(path):
     # UniXNU uses the arm64e USR00 ABI and 4 KiB signing pages.
     with path.open("r+b") as f:
@@ -64,7 +68,7 @@ def compile_probes(out, tablet, sources):
         frameworks = ["Foundation", "Metal", "IOSurface"]
         if tablet:
             frameworks.append("IOKit")
-        if name == "fbd_reuse":
+        if name in ("fbd_reuse", "attachment_traffic"):
             flags.extend(["-Ischema/include", "-Icpp/pm4-a740/include", "-Icpp/pm4-a8xx/include"])
         if name in ("alias", "pairs"):
             frameworks.extend(["MetalPerformanceShaders", "MetalPerformanceShadersGraph"])

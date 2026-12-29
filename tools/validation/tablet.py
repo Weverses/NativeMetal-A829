@@ -10,7 +10,7 @@ import tarfile
 import time
 from pathlib import Path
 
-from build import HERE, COMMON, TABLET, TUNING
+from build import HERE, COMMON, TABLET, TUNING, MEMORY
 from checks import CASES, LIBRARIES, check, corpus_failures, require, save
 
 BUNDLE = "NMAdrenoMetal.bundle"
@@ -59,15 +59,19 @@ def preconditions(s):
                 chg_susp=int(s["chg_susp"]), ddr_kbps=int(s["ddr_kbps"]), sample_on_spike=False)
 
 
-def stage(build, directory, receipt, tuning=False):
+def stage(build, directory, receipt, tuning=False, *, memory=False):
     files = io.BytesIO()
-    names = [*TUNING, "borders.metal"] if tuning else [*COMMON, *TABLET, "resize", "views.metal", "borders.metal"]
-    kit = build / ("tuning" if tuning else "tablet")
+    if memory:
+        kit, names = build / "memory", list(MEMORY)
+    elif tuning:
+        kit, names = build / "tuning", [*TUNING, "borders.metal"]
+    else:
+        kit, names = build / "tablet", [*COMMON, *TABLET, "resize", "views.metal", "borders.metal"]
     with tarfile.open(fileobj=files, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name in names:
             tar.add(kit / name, arcname=name)
         tar.add(build / BUNDLE, arcname=BUNDLE)
-        if not tuning:
+        if not tuning and not memory:
             tar.add(build / "probe", arcname="probe")
             names.append("probe")
     result = remote(f"""set -e
@@ -78,7 +82,7 @@ codesign -dvvv {BUNDLE} 2>&1 | grep '^CDHash='""", timeout=70, data=files.getval
     require(result == "CDHash=" + receipt["cdhash"], "tablet signature does not match the build receipt")
 
 
-def run(board, build, out, report, tuning=False):
+def run(board, build, out, report, tuning=False, *, memory=False):
     require(os.environ.get("OPD_LEASE_MODE") == "exclusive-ui", "use the board's exclusive-ui lease")
     identity = remote(IDENTITY)
     require("model=OPD2515" in identity.splitlines() and "build_id=" in identity, "not OPD2515")
@@ -93,7 +97,7 @@ def run(board, build, out, report, tuning=False):
     require(re.fullmatch(r"/private/tmp/nm-validation\.[a-zA-Z0-9]{8}", directory), "unexpected staging directory")
     prefix = (f'cd {directory} && export OPD_BUNDLE="$PWD/{BUNDLE}" NM_NPU_OFFLOAD=0 '
               'NATIVE_METAL_DISABLE_DISK_CACHE=1 NATIVE_METAL_DISABLE_SEED_CACHE=1 && ')
-    def execute(name, cmd, env=""):
+    def execute(name, cmd, env="", verify=None):
         log = out / (name + ".log")
         phase = dict(name=name, result="FAIL")
         t = time.monotonic()
@@ -102,7 +106,10 @@ def run(board, build, out, report, tuning=False):
             if cmd[0] != "./probe":
                 require("test driver=" + directory + "/" + BUNDLE in log.with_suffix(".err").read_text(errors="replace"),
                         f"{name}: wrong driver image")
-            report["metrics"].update(check(name, text))
+            if verify:
+                verify(text, log.with_suffix(".err").read_text(errors="replace"))
+            else:
+                report["metrics"].update(check(name, text))
             if name == "corpus":
                 total, compiled = re.search(r"total=(\d+) compiled=(\d+)", text).groups()
                 report["corpus"] = compiled + "/" + total
@@ -115,7 +122,11 @@ def run(board, build, out, report, tuning=False):
             save(out, report)
 
     try:
-        stage(build, directory, receipt, tuning)
+        stage(build, directory, receipt, tuning, memory=memory)
+        if memory:
+            from attachment_checks import measure
+            measure(out, report, execute, prefix, remote)
+            return
         if tuning:
             from tuning import measure
             execute("page_hazards", ["./page_hazards"])
@@ -157,12 +168,13 @@ def run(board, build, out, report, tuning=False):
 if __name__ == "__main__":
     board, build, out = map(Path, sys.argv[1:4])
     tuning = sys.argv[4:] == ["tuning"]
+    memory = sys.argv[4:] == ["memory"]
     receipt = dict(row.split("=", 1) for row in (build / "build.txt").read_text().splitlines())
     report = dict(target="OPD2515", source=receipt["source"], receipt=receipt, result="RUNNING", phases=[], metrics={})
     try:
-        if tuning:
-            report["target"] = "OPD2515 tuning"
-        run(board, build, out, report, tuning)
+        if tuning or memory:
+            report["target"] = "OPD2515 " + sys.argv[4]
+        run(board, build, out, report, tuning, memory=memory)
     except Exception as error:
         report.update(result="FAIL", error=str(error))
         raise

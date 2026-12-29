@@ -94,6 +94,35 @@ outside the timing samples. The CSV counts logical barriers, whereas the
 feedback probe counts FastSync calls actually emitted. Passing these checks
 establishes coverage and correctness, not a minimum speedup or a game score.
 
+## Check A829 memory traffic
+
+```sh
+tools/validate memory build/out --out build/runs/memory
+```
+
+Use this short gate when changing GMEM or UBWC. It lets the normal scheduler
+choose the render path. Each ABBA group changes one policy on a single signed
+driver. The render probes also capture one untimed trace of each arm. The
+tests check what was emitted, not just which settings were requested.
+
+* **Restore cost** (`NATIVE_METAL_A829_GMEM_COST`, default on): with a loaded
+  compressed D32 attachment and a small draw count, the 45- and 68-tile
+  probes should switch to direct rendering. A 24-draw control stays tiled.
+  Four disjoint corner updates on one color target should keep hardware
+  binning but touch only 4 of 15 tiles. Check pixels in the gaps too.
+* **Depth lifetime** (`NATIVE_METAL_DISABLE_A829_RO_DEPTH_STORE=1` disables
+  the optimization): bit 6 (LOAD) and bit 1 (LRZ) stay set in both arms.
+  Bit 7 (physical depth store) clears only on the read-only group. The
+  subsequent compute readback checks every color/depth pair. The API's
+  store contract is unchanged. Skipping a full 2560×1440 D32 transfer
+  avoids 14,745,600 logical bytes, not necessarily that many DRAM bytes.
+* **Sampled Shared textures** (`NM_A829_SAMPLE_UBWC=1`, opt-in): compare
+  the GPU sampling time with CPU upload, partial update and readback costs.
+  The unoptimized control must stay linear. Do not enable this mode solely
+  on a faster sampling result. For pool reinitialization use the separate
+  desktop resize probe in the tablet gate; `NM_GEN8_UBWC_SINGLE_CLEAR=0`
+  restores the earlier double clear for comparison.
+
 ## Decide whether a change helped
 
 Use a quiet tablet with pass profiling off. Compare only complete runs with matching kernel,
