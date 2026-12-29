@@ -605,6 +605,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_NARROW_RW_BINDINGS")) tag += "-nonarrowrw";
         if (env_off("NM_AIR_PREAMBLE_GLOBAL_OPT")) tag += "-nopreglobal";
         if (env_off("NM_AIR_PEEL_GLOBAL_OFF")) tag += "-nopeelglobal";
+        if (nm::air::fs_loop_pressure_on()) tag += "-fsloop";
         if (nm::air::fs_global_addr_on()) tag += "-fsaddr";
         if (env_off("NM_AIR_GLOBAL_IR3_ADDR")) tag += "-noglobaladdr";
         if (env_off("NM_AIR_CS_SINGLE_ON_SPILL")) tag += "-nosingleonspill";

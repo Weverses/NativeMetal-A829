@@ -51,6 +51,14 @@ inline bool gen8_passes_on() {
     return on;
 }
 
+inline bool fs_loop_pressure_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_AIR_FS_LOOP_PRESSURE");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
 inline bool fs_global_addr_on() {
     static const bool on = [] {
         const char *e = std::getenv("NM_AIR_FS_GLOBAL_ADDR");

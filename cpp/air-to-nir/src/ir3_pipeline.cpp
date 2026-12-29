@@ -13856,31 +13856,49 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
                 }
             }
         }
-        ralloc_free(pre_licm_nir);
-        pre_licm_nir = nullptr;
+        // The dominating-only variant can substantially shorten live ranges
+        // when loop-carried lighting branches contain invariant expressions.
+        // The low-wave fallback above has already tried this mode.
+        if (entry.stage != AirStage::Fragment || chip_id != NM_AIR_CHIP_ADRENO_829 ||
+            !fs_loop_pressure_on() || !air_wave_enabled() || needs_licm_fb() ||
+            nm_waves(v) == compiler->info->max_waves || v->info.instrs_count < 512 || !v->info.sy) {
+            ralloc_free(pre_licm_nir);
+            pre_licm_nir = nullptr;
+        }
     }
 
-    if (pre_global_ir3_nir && !tuned) {
-        // Avoid replacing a required safe-delay retry. Never choose a larger
-        // branch stack, fewer waves, private memory, or a longer program.
-        lower_global_to_ir3_base_offset(pre_global_ir3_nir);
+    auto try_fragment_variant = [&](nir_shader *snapshot, bool trim_licm, bool split_addr) {
+        if (trim_licm) {
+            run_nm_licm(snapshot, NmLicmMode::DomOnly);
+            round_half_conversions(snapshot);
+        }
+        if (split_addr) lower_global_to_ir3_base_offset(snapshot);
         std::string text;
-        if (opts.capture_nir) text = nir_to_string(pre_global_ir3_nir);
-        auto *alt = ir3_shader_from_nir(compiler, pre_global_ir3_nir, &final_sh_opts);
-        pre_global_ir3_nir = nullptr;
+        if (opts.capture_nir) text = nir_to_string(snapshot);
+        auto *alt = ir3_shader_from_nir(compiler, snapshot, &final_sh_opts);
         auto *trial = alt ? ir3_shader_get_variant(alt, &key, false, opts.capture_disasm, nullptr, nullptr) : nullptr;
+        // A larger wave budget can hide slightly more issue slots, but cannot
+        // compensate for spills or a substantial increase in synchronization.
+        auto better = [&] {
+            const auto &a = trial->info, &b = v->info;
+            if (trim_licm && nm_waves(trial) > nm_waves(v))
+                return a.instrs_count <= b.instrs_count + b.instrs_count / 32 &&
+                       a.sy <= b.sy + b.sy / 16 && a.ss <= b.ss && trial->instrlen <= v->instrlen + v->instrlen / 16;
+            return a.instrs_count < b.instrs_count && a.sy <= b.sy && a.ss <= b.ss &&
+                   trial->instrlen <= v->instrlen && (!trim_licm ||
+                   uint64_t(a.sstall) + a.systall < uint64_t(b.sstall) + b.systall);
+        };
         if (trial && trial->bin && trial->info.size && trial->info.sizedwords && !trial->pvtmem_size &&
-            !trial->info.double_threadsize && trial->instrlen <= v->instrlen &&
-            nm_waves(trial) >= nm_waves(v) && ir3_shader_branchstack_hw(trial) <= ir3_shader_branchstack_hw(v) &&
-            trial->info.instrs_count < v->info.instrs_count && trial->info.sy <= v->info.sy &&
-            trial->info.ss <= v->info.ss &&
+            !trial->info.double_threadsize && nm_waves(trial) >= nm_waves(v) &&
+            ir3_shader_branchstack_hw(trial) <= ir3_shader_branchstack_hw(v) && better() &&
             (!safe_delay_nir || !ir3_bin_uses_relgpr_a0(trial->bin, trial->info.sizedwords))) {
             if (s_log_w128)
-                std::fprintf(stderr, "[NM-AIR] FS-GLOBAL-ADDR fn=%s fr=%d->%d waves=%d->%d "
+                std::fprintf(stderr, "[NM-AIR] %s fn=%s fr=%d->%d waves=%d->%d "
                              "instr=%u->%u sy=%u->%u ss=%u->%u\n",
-                             entry.func_name.c_str(), v->info.max_reg + 1, trial->info.max_reg + 1,
-                             v->info.max_waves, trial->info.max_waves, v->info.instrs_count,
-                             trial->info.instrs_count, v->info.sy, trial->info.sy, v->info.ss, trial->info.ss);
+                             trim_licm ? "FS-LOOP-PRESSURE" : "FS-GLOBAL-ADDR", entry.func_name.c_str(),
+                             v->info.max_reg + 1, trial->info.max_reg + 1, v->info.max_waves, trial->info.max_waves,
+                             v->info.instrs_count, trial->info.instrs_count, v->info.sy, trial->info.sy,
+                             v->info.ss, trial->info.ss);
             ir3_shader_destroy(shader);
             shader = alt;
             v = trial;
@@ -13888,6 +13906,13 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         } else if (alt) {
             ir3_shader_destroy(alt);
         }
+    };
+
+    if (!tuned) {
+        const bool split_addr = pre_global_ir3_nir != nullptr;
+        if (pre_global_ir3_nir) try_fragment_variant(pre_global_ir3_nir, false, true);
+        if (pre_licm_nir) try_fragment_variant(pre_licm_nir, true, split_addr);
+        pre_global_ir3_nir = pre_licm_nir = nullptr;
     }
 
     // Zero-spill guard for lower_global_to_ir3_base_offset: if sharing 64-bit base pointers

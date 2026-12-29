@@ -6,6 +6,8 @@
 // processes. A cold run with NATIVE_METAL_LOG_LICM=1 reports BITREV-FOLD.
 // --gather instead tests Tier-2 record addressing: NM_AIR_FS_GLOBAL_ADDR
 // 0 vs 1, with NATIVE_METAL_LOG_W128=1 reporting FS-GLOBAL-ADDR.
+// --loop and --loop-hot vary branch frequency without changing shaders.
+// NM_AIR_FS_LOOP_PRESSURE 0 vs 1, NATIVE_METAL_LOG_W128=1: FS-LOOP-PRESSURE.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -63,6 +65,26 @@ fragment uint4 gather_fields(float4 pos [[position]], constant Grid &grid [[buff
     }
     return sum;
 }
+
+// Only the x component of each tap is a loop invariant. Moving all these
+// computations out of the conditional keeps many results alive at once.
+fragment uint4 branch_taps(float4 pos [[position]], constant uint2 &p [[buffer(0)]],
+                           device const uint4 *table [[buffer(1)]]) {
+    uint4 sum = uint4(uint(pos.x), uint(pos.y), p.y, p.y >> 2);
+    for (uint i = 0; i < p.x; ++i) {
+        uint4 v = table[(sum.x + i) & 255];
+        if ((v.y & 31u) == 0u) {
+#pragma unroll
+            for (uint j = 0; j < 20; ++j) {
+                uint4 t = uint4(uint(pos.x), v.y, v.z, v.w) + j * 37u;
+                uint4 h = (t * (17u + 4u * j)) ^ (t.xzyw >> (j % 13u + 2u));
+                sum += (h ^ v.yxzw) * (v + j);
+                sum ^= (sum.wyzx << 2) + v;
+            }
+        } else sum ^= v;
+    }
+    return sum;
+}
 )";
 
 using Pixel = std::array<uint32_t, 4>;
@@ -95,6 +117,29 @@ static Pixel gather(unsigned x, unsigned y, unsigned offset, unsigned count,
     return sum;
 }
 
+static Pixel loop_oracle(unsigned x, unsigned y, unsigned seed, unsigned count, const Pixel *table) {
+    Pixel sum{x, y, seed, seed >> 2};
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &v = table[(sum[0] + i) & 255];
+        if (v[1] & 31) {
+            for (unsigned k = 0; k < 4; ++k) sum[k] ^= v[k];
+            continue;
+        }
+        for (unsigned j = 0; j < 20; ++j) {
+            Pixel t{x, v[1], v[2], v[3]};
+            for (auto &a : t) a += j * 37u;
+            constexpr unsigned a[] = {0, 2, 1, 3}, b[] = {1, 0, 2, 3}, c[] = {3, 1, 2, 0};
+            for (unsigned k = 0; k < 4; ++k) {
+                unsigned h = (t[k] * (17u + 4u * j)) ^ (t[a[k]] >> (j % 13u + 2u));
+                sum[k] += (h ^ v[b[k]]) * (v[k] + j);
+            }
+            auto prev = sum;
+            for (unsigned k = 0; k < 4; ++k) sum[k] ^= (prev[c[k]] << 2) + v[k];
+        }
+    }
+    return sum;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
@@ -116,8 +161,10 @@ int main(int argc, const char **argv) {
         auto pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [lib newFunctionWithName:@"fullscreen"];
         bool records = argc == 2 && !std::strcmp(argv[1], "--gather");
-        if (argc != 1 && !records) return 9;
-        NSString *name = records ? @"gather_fields" : @"scrambled";
+        bool hot = argc == 2 && !std::strcmp(argv[1], "--loop-hot");
+        bool loop = hot || (argc == 2 && !std::strcmp(argv[1], "--loop"));
+        if (argc != 1 && !records && !loop) return 9;
+        NSString *name = records ? @"gather_fields" : loop ? @"branch_taps" : @"scrambled";
         pd.fragmentFunction = [lib newFunctionWithName:name];
         pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Uint;
         auto pipe = [device newRenderPipelineStateWithDescriptor:pd error:&err];
@@ -148,6 +195,13 @@ int main(int argc, const char **argv) {
             for (unsigned i = 0; i < 4096; ++i)
                 static_cast<uint32_t *>(list.contents)[i] = (i * 0x946531a3u) >> 15;
         }
+        if (loop) {
+            fields = [device newBufferWithLength:256 * sizeof(Pixel) options:MTLResourceStorageModeShared];
+            if (!fields) return 10;
+            auto *table = static_cast<Pixel *>(fields.contents);
+            for (unsigned i = 0; i < 256; ++i)
+                table[i] = {i * 511u + 63u, hot ? (i & 1u) : i, i * 7331u, (257u - i) * 1997u};
+        }
         auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = target;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -164,6 +218,9 @@ int main(int argc, const char **argv) {
                 [enc setFragmentBytes:params length:sizeof(params) atIndex:1];
                 [enc useResource:fields usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                 [enc useResource:list usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+            } else if (loop) {
+                [enc setFragmentBytes:params length:sizeof(params) atIndex:0];
+                [enc setFragmentBuffer:fields offset:0 atIndex:1];
             } else {
                 [enc setFragmentBytes:&seed length:sizeof(seed) atIndex:0];
             }
@@ -195,9 +252,14 @@ int main(int argc, const char **argv) {
             if (readback.status != MTLCommandBufferStatusCompleted) return 5;
             auto pixels = static_cast<const Pixel *>(output.contents);
             for (unsigned i = 0; i < W * H; ++i) {
-                auto want = records ? gather(i % W, i / W, seed, params[0], static_cast<const Pixel *>(fields.contents),
-                                             static_cast<const uint32_t *>(list.contents))
-                                    : oracle(i % W, i / W, seed);
+                Pixel want;
+                if (records)
+                    want = gather(i % W, i / W, seed, params[0], static_cast<const Pixel *>(fields.contents),
+                                  static_cast<const uint32_t *>(list.contents));
+                else if (loop)
+                    want = loop_oracle(i % W, i / W, seed, params[0], static_cast<const Pixel *>(fields.contents));
+                else
+                    want = oracle(i % W, i / W, seed);
                 if (pixels[i] != want) {
                     printf("FAIL seed=%08x pixel=%u,%u expected=%08x,%08x,%08x,%08x got=%08x,%08x,%08x,%08x\n",
                            seed, i % W, i / W, want[0], want[1], want[2], want[3],
@@ -207,7 +269,7 @@ int main(int argc, const char **argv) {
             }
         }
         std::sort(times.begin(), times.end());
-        printf("PASS %s pixels=%u median_us=%.3f samples=%u\n", name.UTF8String,
+        printf("PASS %s pixels=%u median_us=%.3f samples=%u\n", hot ? "branch_taps_hot" : name.UTF8String,
                (Runs + 1) * W * H, times[Runs / 2], Runs);
     }
 }
