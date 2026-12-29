@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <mutex>
+#include <unordered_map>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -46,9 +48,43 @@ struct PassProfileState {
     uint32_t cur_barriers = 0u;
     int32_t open_sysmem_idx = -1;
     std::vector<NmPm4PassProfileEntry> entries;
+    std::vector<NmPm4A8xxPassDetail> details;
+    bool measure_setup = false;
+    NmPm4A8xxPassDetail &append(const NmPm4PassProfileEntry &entry) {
+        entries.push_back(entry);
+        auto &d = details.emplace_back();
+        d.setup_slot = UINT32_MAX;
+        d.barriers_before = entry.barriers_before;
+        return d;
+    }
+    NmPm4A8xxPassDetail *render() {
+        if (!armed || open_sysmem_idx < 0) return nullptr;
+        return &details[static_cast<size_t>(open_sysmem_idx)];
+    }
 };
 
 thread_local PassProfileState t_prof;
+
+// GPU addresses are lookup keys only. Use the PSO cache identity in traces:
+// register counts, instruction length and the entry name do not identify a variant.
+struct CsLabels {
+    struct Label { uint8_t key[16]; char name[64]; };
+    std::mutex lock;
+    std::unordered_map<uint64_t, Label> labels;
+};
+static CsLabels &cs_labels() {
+    static CsLabels table;
+    return table;
+}
+
+static void label_cs(NmPm4A8xxPassDetail &detail, uint64_t shader_va) {
+    auto &table = cs_labels();
+    std::lock_guard<std::mutex> guard(table.lock);
+    auto pos = table.labels.find(shader_va);
+    if (pos == table.labels.end()) return;
+    std::memcpy(detail.cs_key, pos->second.key, sizeof(detail.cs_key));
+    std::memcpy(detail.cs_name, pos->second.name, sizeof(detail.cs_name));
+}
 
 // Where the next batch of this thread writes the counter when it begins and ends (two u64), 0: nowhere.
 thread_local uint64_t t_batch_times_va = 0ULL;
@@ -1944,6 +1980,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
                 pstate.pipe_base_late_z = pipe_base_lz;
                 if (t_prof.armed && !pstate.binning_only) {
+                    if (auto *d = t_prof.render()) {
+                        // The planner interns a pipeline's payload for the duration of the batch.
+                        if (!d->binds++) d->first_pipeline = c.payload_offset;
+                        d->reads |= (rp_pl.fs_flags >> 8u) & 0xffu;
+                        d->writes |= bound_pipeline(c).output_mask();
+                    }
                     const uint32_t f_reg = std::min<uint32_t>(rp_pl.fs_full_regs, 63u);
                     const uint32_t h_reg = std::min<uint32_t>(rp_pl.fs_half_regs, 63u);
                     const uint32_t ilen = std::min<uint32_t>(rp_pl.fs_instrlen, 255u);
@@ -5181,7 +5223,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     st = emit_prof_ts(writer, bin.ts_end_slot);
                                     if (st != NM_EMIT_OK) return st;
                                     prof_gmem_start = bin.ts_end_slot;
-                                    t_prof.entries.push_back(bin);
+                                    t_prof.append(bin);
                                 }
                                 if (gmem_lrz_state.active) {
                                     batch_a840_gmem_lrz_passes += 1ULL;
@@ -5318,7 +5360,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 pe.barriers_before = t_prof.cur_barriers;
                                 pe.fs_stats = gmem_pstate.prof_fs_stats;
                                 t_prof.cur_barriers = 0u;
-                                t_prof.entries.push_back(pe);
+                                t_prof.append(pe);
                             }
                             batch_gmem_emitted += 1ULL;
                             // census: a GMEM pass without a draw (log only).
@@ -5506,6 +5548,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                 }
                             }
+                            if (t_prof.armed && t_prof.measure_setup) est_dw += 6u;
                             if (scope_fetch) est_dw += uint64_t(sys_end - ci) * order_transition_dw;
                             if (scheduled_end) {
                                 for (const auto &step : paths.steps)
@@ -5623,6 +5666,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     // attachment there and overwrote the pixels outside the render area.
                     const bool sys_clear_render_area =
                         nm_chip_is_a8xx_gen2(limits.chip_id) && a840_sysmem_clear_area_enabled();
+                    uint32_t setup_slot = UINT32_MAX;
+                    if (t_prof.armed && t_prof.measure_setup && t_prof.entries.size() < 512u) {
+                        st = emit_prof_ts(writer, setup_slot);
+                        if (st != NM_EMIT_OK) return st;
+                    }
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask,
                                                            sys_fb_raster_order && !scope_fetch, sep_stencil_ptr,
                                                            sys_clear_render_area);
@@ -5651,8 +5699,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         pe.ts_start_slot = prof_sys_start;
                         pe.ts_end_slot = UINT32_MAX;
                         pe.barriers_before = t_prof.cur_barriers;
+                        t_prof.cur_barriers = 0u;
                         t_prof.open_sysmem_idx = static_cast<int32_t>(t_prof.entries.size());
-                        t_prof.entries.push_back(pe);
+                        t_prof.append(pe).setup_slot = setup_slot;
                     }
                     if (!cur_pass_oq.slots.empty()) {
                         st = emit_oq_init(writer, limits.oq_scratch_va,
@@ -5794,6 +5843,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (st != NM_EMIT_OK) return st;
                     }
                     if (cur_pass_state.lrz.active) batch_a840_lrz_passes += 1ULL;
+                    if (auto *d = t_prof.render()) {
+                        // emit_sysmem_lrz_end clears active; capture it at begin.
+                        if (cur_pass_state.lrz.active) {
+                            t_prof.entries.back().flags |= 1u << 1;
+                        } else if (rp.has_depth_stencil) {
+                            d->lrz_veto = unsigned(sDisableLrz) | (unsigned(sys_fb_raster_order) << 1) |
+                                (unsigned(sys_has_any_barrier) << 2) | (unsigned(need_msaa_gmem_clear_prepass) << 3) |
+                                (unsigned(!limits.lrz_tracker || limits.lrz_tracker->slot_bytes < 0x2000u) << 4) |
+                                (unsigned(rp.sample_count > 1u || rp.reserved > 1u) << 5);
+                            if (!d->lrz_veto) d->lrz_veto = rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ? 64u : 128u;
+                        }
+                    }
                     if (sys_fb_tex_count > 0u) {
                         uint32_t sys_fb_off = 0u;
                         st = writer.append_ib2_block(sys_fb_desc_words.data(),
@@ -6004,7 +6065,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
                     static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size()) {
                     auto &pe = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)];
-                    if (cur_pass_state.lrz.active) pe.flags |= (1u << 1);
                     pe.fs_stats = cur_pass_state.prof_fs_stats;
                     st = emit_prof_ts(writer, pe.ts_end_slot);
                     if (st != NM_EMIT_OK) return st;
@@ -6039,8 +6099,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
                     if (d < 65535u) d++;
                 }
+                const uint64_t drains_before = batch_a840_fbd_draws;
                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
                 if (st != NM_EMIT_OK) return st;
+                if (auto *d = t_prof.render(); d && (cmd.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                    cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES || cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                    cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
+                    d->drains += static_cast<uint32_t>(batch_a840_fbd_draws - drains_before);
+                    d->fetch_draws += cur_pass_state.pipe_reads_fb;
+                    d->overlap_draws += cur_pass_state.pipe_feeds_back;
+                    const auto &lz = cur_pass_state.lrz;
+                    d->lrz_draws += lz.active && lz.valid && lz.last_regs_valid &&
+                        (lz.last_gras_lrz_cntl & A8XX_GRAS_LRZ_CNTL_ENABLE);
+                }
                 break;
             }
 
@@ -6336,7 +6407,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pe.ts_end_slot = prof_cs_end;
                     pe.barriers_before = t_prof.cur_barriers;
                     t_prof.cur_barriers = 0u;
-                    t_prof.entries.push_back(pe);
+                    label_cs(t_prof.append(pe), cs.shader_va);
                 }
                 if (cs_cmd_touches_ubwc(ci)) {
                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
@@ -8227,7 +8298,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_BARRIER: {
-                if (t_prof.armed) t_prof.cur_barriers++;
+                if (auto *d = t_prof.render()) ++d->barriers_in_pass;
+                else if (t_prof.armed) ++t_prof.cur_barriers;
                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
@@ -8482,7 +8554,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             pe.ts_end_slot = prof_ext_end;
             pe.barriers_before = t_prof.cur_barriers;
             t_prof.cur_barriers = 0u;
-            t_prof.entries.push_back(pe);
+            t_prof.append(pe);
         }
     }
 
@@ -9121,7 +9193,24 @@ uint64_t nm_pm4_a8xx_get_msaa_gmem_emitted(void) {
 
 void nm_pm4_a8xx_batch_times_arm(uint64_t va) { nm::pm4_a8xx::t_batch_times_va = va; }
 
+void nm_pm4_a8xx_profile_cs(uint64_t shader_va, const uint8_t *key, const char *name) {
+    auto &table = nm::pm4_a8xx::cs_labels();
+    std::lock_guard<std::mutex> guard(table.lock);
+    auto &label = table.labels[shader_va];
+    std::memcpy(label.key, key, sizeof(label.key));
+    std::snprintf(label.name, sizeof(label.name), "%s", name ? name : "");
+}
+
+const NmPm4A8xxPassDetail *nm_pm4_a8xx_profile_details(uint32_t count) {
+    const auto &v = nm::pm4_a8xx::t_prof.details;
+    return count && count == v.size() ? v.data() : nullptr;
+}
+
 void nm_pm4_a8xx_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) {
+    auto &prof = nm::pm4_a8xx::t_prof;
+    prof.details.clear();
+    const char *mode = std::getenv("NATIVE_METAL_PROFILE_PASSES");
+    prof.measure_setup = mode && !std::strcmp(mode, "diagnose");
     nm::pm4_a8xx::t_prof.armed = (ts_bo_va != 0ULL && max_slots >= 4u);
     nm::pm4_a8xx::t_prof.ts_bo_va = ts_bo_va;
     nm::pm4_a8xx::t_prof.max_slots = max_slots;

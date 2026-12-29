@@ -333,6 +333,7 @@ unsafe extern "C" {
     fn nm_pm4_a8xx_batch_times_arm(va: u64);
     // From PR #71 ff59e20: pass profiler arm/take on the A8XX instance only.
     fn nm_pm4_a8xx_profile_arm(ts_bo_va: u64, max_slots: u32);
+    fn nm_pm4_a8xx_profile_details(count: u32) -> *const NmPm4A8xxPassDetail;
     fn nm_pm4_a8xx_profile_take(
         out_entries: *mut NmPm4PassProfileEntry,
         max_entries: u32,
@@ -435,6 +436,27 @@ struct NmPm4PassProfileEntry {
     barriers_before: u32,
     fs_stats: u32,
 }
+
+/// Private gen8 sidecar. The old entry stays common to both PM4 backends.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NmPm4A8xxPassDetail {
+    setup_slot: u32,
+    barriers_before: u32,
+    barriers_in_pass: u32,
+    first_pipeline: u32,
+    binds: u32,
+    reads: u32,
+    writes: u32,
+    fetch_draws: u32,
+    overlap_draws: u32,
+    drains: u32,
+    lrz_draws: u32,
+    lrz_veto: u32,
+    cs_key: [u8; 16],
+    cs_name: [u8; 64],
+}
+const _: () = assert!(core::mem::size_of::<NmPm4A8xxPassDetail>() == 128);
 
 /// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
 /// (`backend_xnu_adreno::chip`). Gen8 chips get the A8XX instantiation only when their profile says
@@ -12181,6 +12203,7 @@ fn batch_commit_impl(
             let prof_mode = *PROF_MODE.get_or_init(|| {
                 match std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref() {
                     Ok("timeline") if gen8 => 3u32,
+                    Ok("diagnose") if gen8 => 4u32,
                     Ok("2") => 2u32,
                     Ok(v) if !v.is_empty() && v != "0" => 1u32,
                     _ => 0u32,
@@ -12249,10 +12272,10 @@ fn batch_commit_impl(
         // Sample contiguous two-second windows. Include compute-only and copy-only
         // batches. Keep at most one reader of the device's shared timestamp buffer.
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let timeline = if prof_mode == 3 {
+        let timeline = if prof_mode >= 3 {
             static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-            if ms % 5000 < 2000 && taken_plan.op_count() != 0 {
+            if (prof_mode == 4 || ms % 5000 < 2000) && taken_plan.op_count() != 0 {
                 WINDOW.try_lock().ok().map(|guard| (guard, ms))
             } else { None }
         } else { None };
@@ -12779,7 +12802,7 @@ fn batch_commit_impl(
                     Some((lo, hi)) => sub_idx >= lo && sub_idx <= hi,
                     None => false,
                 };
-                let prof_sample_hit = if prof_mode == 3 {
+                let prof_sample_hit = if prof_mode >= 3 {
                     timeline.is_some()
                 } else if in_sub_range {
                     true
@@ -13464,7 +13487,13 @@ fn batch_commit_impl(
                 }
             } as usize;
             entries.truncate(n);
-            Some((entries, total_slots, b_start, b_end))
+            let details = if timeline.is_some() {
+                // Thread-local storage remains live until the next arm on this thread.
+                let ptr = unsafe { nm_pm4_a8xx_profile_details(n as u32) };
+                if ptr.is_null() { Vec::new() }
+                else { unsafe { core::slice::from_raw_parts(ptr, n) }.to_vec() }
+            } else { Vec::new() };
+            Some((entries, total_slots, b_start, b_end, details))
         } else {
             None
         };
@@ -14424,7 +14453,7 @@ fn batch_commit_impl(
             }
         }
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
+        if let Some((entries, total_slots, b_start, b_end, details)) = prof_captured {
             if let Some(ptok) = prof_ts_tok {
                 drop(g);
                 if nm_v2_wait_fence(dev, fence.value, 5_000_000_000) != NM_V2_OK {
@@ -14490,10 +14519,27 @@ fn batch_commit_impl(
                         let tick = |slot: u32| ts.get(slot as usize).copied().unwrap_or(0);
                         let _ = writeln!(report, "B {ms} {prof_submit_id} {} {} {prof_plan_us} {prof_ser_us} {prof_emit_us} {prof_clean_us} {prof_submit_us} {prof_clean_bytes} {prof_cmd_cnt} {total_slots}",
                                          tick(b_start), tick(b_end));
-                        for e in &entries {
+                        for (i, e) in entries.iter().enumerate() {
                             let _ = writeln!(report, "P {} {} {} {} {} {} {} {} {} {} {} {}",
                                 e.kind, tick(e.ts_start_slot), tick(e.ts_end_slot), e.width, e.height,
                                 e.draws, e.mrt, e.tiles, e.flags, e.c0_fmt, e.ds_fmt, e.fs_stats);
+                            if let Some(d) = details.get(i) {
+                                let _ = write!(report, "D {} {} {} {} {} {} {} {} {} {} {} {} ",
+                                    tick(d.setup_slot), d.barriers_before, d.barriers_in_pass,
+                                    d.first_pipeline, d.binds, d.reads, d.writes, d.fetch_draws,
+                                    d.overlap_draws, d.drains, d.lrz_draws, d.lrz_veto);
+                                if d.cs_key == [0; 16] {
+                                    report.push_str("- -\n");
+                                } else {
+                                    for byte in d.cs_key { let _ = write!(report, "{byte:02x}"); }
+                                    report.push(' ');
+                                    if d.cs_name[0] == 0 { report.push('-'); }
+                                    for &byte in d.cs_name.iter().take_while(|&&b| b != 0) {
+                                        let _ = write!(report, "{byte:02x}");
+                                    }
+                                    report.push('\n');
+                                }
+                            }
                         }
                         drop(g2);
                         use std::io::Write as _;

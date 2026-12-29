@@ -52342,6 +52342,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_function = fn;
     pso->_linkedFunctions = [resolvedLinked copy];
     pso->_shaderRes = shaderInfo;
+    static const bool tracePipelines = [] {
+        const char *mode = getenv("NATIVE_METAL_PROFILE_PASSES");
+        return mode && (!strcmp(mode, "timeline") || !strcmp(mode, "diagnose"));
+    }();
+    if (tracePipelines) nm_pm4_a8xx_profile_cs(shaderInfo.gpu_va, cacheDigest, fn->_name.UTF8String);
     pso->_shaderSlab = shaderSlab;
     pso->_pvtmemBO = pvtBO;
     pso->_pvtmemSizePerItem = pvtPerItem;

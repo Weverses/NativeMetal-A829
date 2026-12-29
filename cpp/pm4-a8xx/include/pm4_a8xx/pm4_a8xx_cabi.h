@@ -182,6 +182,18 @@ NmEmitStatus nm_pm4_a8xx_compile_pso_draw_state_binning(
     uint32_t *out_word_count);
 void nm_pm4_a8xx_reset_pass_emit_stats(void);
 void nm_pm4_a8xx_batch_times_arm(uint64_t va);
+/* Diagnostics sidecar: same order as profile_take, available on the emitting
+ * thread until the next arm. The shared A7xx/A8xx entry ABI stays unchanged. */
+typedef struct NmPm4A8xxPassDetail {
+    uint32_t setup_slot, barriers_before, barriers_in_pass;
+    uint32_t first_pipeline, binds, reads, writes;
+    uint32_t fetch_draws, overlap_draws, drains, lrz_draws, lrz_veto;
+    uint8_t cs_key[16]; /* existing pipeline cache key, zero when unavailable */
+    char cs_name[64];   /* display only; may be truncated */
+} NmPm4A8xxPassDetail;
+
+void nm_pm4_a8xx_profile_cs(uint64_t shader_va, const uint8_t *key, const char *name);
+const NmPm4A8xxPassDetail *nm_pm4_a8xx_profile_details(uint32_t count);
 void nm_pm4_a8xx_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
 uint32_t nm_pm4_a8xx_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
                                   uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
