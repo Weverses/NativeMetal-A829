@@ -43,7 +43,8 @@ constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN |
     NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_TEXTURE_LEVELS | NM_AIR_FLAG_TESSELLATION |
-    NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK | NM_AIR_FLAG_INDIRECT_COMMANDS | NM_AIR_FLAG_RAY_TRACING;
+    NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK | NM_AIR_FLAG_INDIRECT_COMMANDS | NM_AIR_FLAG_RAY_TRACING |
+    NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE | NM_AIR_FLAG_PAIR_MASK | NM_AIR_FLAG_NO_VIEWS;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -548,6 +549,16 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.cs_wgid_constid);
     put_u32(b, r.cs_wgsize_constid);
     put_u32(b, r.cs_num_workgroups_constid);
+    put_u32(b, r.cs_pairing);
+    put_u32(b, r.cs_alias.mode);
+    put_u32(b, r.cs_alias.reads);
+    put_u32(b, r.cs_alias.writes);
+    for (uint32_t extent : r.cs_alias.extent) put_u32(b, extent);
+    put_u32(b, r.cs_alias.ubo_views);
+    put_u32(b, r.cs_alias.ssbo_views);
+    put_u32(b, r.cs_alias.view_slots);
+    put_u32(b, r.cs_uniform_loads);
+    put_u32(b, r.cs_divergent_loads);
 
     put_u32(b, r.vs_vertex_id_regid);
     put_u32(b, r.vs_instance_id_regid);
@@ -622,7 +633,25 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
          rd.get_u32(r.constant_data_size);
 
     ok = ok && rd.get_u32(r.cs_local_id_regid) && rd.get_u32(r.cs_wgid_constid) &&
-         rd.get_u32(r.cs_wgsize_constid) && rd.get_u32(r.cs_num_workgroups_constid);
+         rd.get_u32(r.cs_wgsize_constid) && rd.get_u32(r.cs_num_workgroups_constid) &&
+         rd.get_u32(r.cs_pairing) &&
+         (r.cs_pairing <= NM_AIR_PAIR_UNIFORM_Z ||
+          (r.cs_pairing > NM_AIR_PACK_FOUR && r.cs_pairing <= (NM_AIR_PACK_FOUR | NM_AIR_PAIR_Z))) &&
+         rd.get_u32(r.cs_alias.mode) && rd.get_u32(r.cs_alias.reads) && rd.get_u32(r.cs_alias.writes);
+    if ((r.cs_alias.mode != 0 && r.cs_alias.mode != NM_AIR_FLAG_ALIAS_SAFE && r.cs_alias.mode != NM_AIR_FLAG_ALIAS_VARIANT) ||
+        (r.cs_alias.mode != NM_AIR_FLAG_ALIAS_VARIANT && r.cs_alias.reads) ||
+        (r.cs_alias.reads & r.cs_alias.writes) || ((r.cs_alias.reads | r.cs_alias.writes) >> 31) ||
+        !!r.cs_alias.reads != !!r.cs_alias.writes) return false;
+    for (auto &extent : r.cs_alias.extent) ok = ok && rd.get_u32(extent);
+    auto &guard = r.cs_alias;
+    if (!ok || !rd.get_u32(guard.ubo_views) || !rd.get_u32(guard.ssbo_views) ||
+        !rd.get_u32(guard.view_slots) || !rd.get_u32(r.cs_uniform_loads) ||
+        !rd.get_u32(r.cs_divergent_loads)) return false;
+    const uint32_t sources = guard.ubo_views | guard.ssbo_views;
+    if ((sources && (guard.mode != NM_AIR_FLAG_ALIAS_VARIANT || r.stage != NM_AIR_STAGE_COMPUTE)) ||
+        ((sources | guard.view_slots) >> 31) || (guard.ubo_views & guard.ssbo_views) ||
+        (sources & (guard.view_slots | guard.writes)) ||
+        __builtin_popcount(sources) != __builtin_popcount(guard.view_slots)) return false;
 
     ok = ok && rd.get_u32(r.vs_vertex_id_regid) && rd.get_u32(r.vs_instance_id_regid) &&
          rd.get_u32(r.vs_pos_regid) && rd.get_u32(r.vs_psize_regid) &&
@@ -1319,6 +1348,21 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
               rd.get_u32(x.buffer_size) && rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }
+    }
+
+    if (r.cs_alias.view_slots) {
+        uint32_t device = 0, constants = 0;
+        for (uint32_t i = 0; i < n_bind; ++i) {
+            const auto &x = r.bindings[i];
+            if (x.desc_set || x.desc_slot >= 31u) continue;
+            const uint32_t bit = 1u << x.desc_slot;
+            if (r.cs_alias.view_slots & bit) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+            if (x.metal_index != x.desc_slot || (x.access & NM_AIR_ACCESS_WRITE)) continue;
+            if (x.kind == NM_AIR_BIND_BUFFER_DEVICE) device |= bit;
+            if (x.kind == NM_AIR_BIND_BUFFER_CONSTANT) constants |= bit;
+        }
+        if ((r.cs_alias.ubo_views & ~device) || (r.cs_alias.ssbo_views & ~constants))
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
     }
 
     if ((ast = alloc_arr(r.inputs, n_in, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);

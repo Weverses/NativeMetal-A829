@@ -58,10 +58,16 @@ struct LoweringOptions {
     bool single_sample = false;
     bool tier2_argbuf = false;
     bool binning_pass = false;  // VS: ir3_shader_get_variant(..., binning_pass=true) (NM_AIR_FLAG_BINNING_PASS)
+    bool tune_compute = false;
+    uint32_t alias_mode = 0;
+    bool no_views = false;
+    uint32_t pair_mode = NM_AIR_PAIR_NONE;
+    uint32_t logical_size[3] = {};
     bool capture_nir = false;
     bool capture_disasm = false;
     std::function<void(const nir_shader *)> inspect_nir; // Gets the finished NIR, before ir3 takes it over (tests run it on the CPU)
     bool texture_level_slots = false; // NM_AIR_FLAG_TEXTURE_LEVELS
+    NmAirProfile *profile = nullptr;
     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
     bool flat_branches = false; // Branches as a flat list of `if (pc == block)` instead of nested ifs: needs more registers, unrolls fewer loops
     bool tessellation = false;  // VS: accept [[patch(...)]] (NM_AIR_FLAG_TESSELLATION)
@@ -69,6 +75,9 @@ struct LoweringOptions {
     bool indirect_commands = false; // NM_AIR_FLAG_INDIRECT_COMMANDS
     bool ray_tracing = false; // NM_AIR_FLAG_RAY_TRACING
     const NmAirStageIn *stage_in = nullptr; // NmAirCompileRequest.stage_in
+    enum class Samples { Off, Full, Bounded };
+    Samples samples = Samples::Off;
+    bool array_trees = false;   // as NM_AIR_ARRAY_REGISTERS=0, for this shader
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     uint32_t global_addr_buffer_mask = 0u;
@@ -145,7 +154,13 @@ struct LoweredReflectionMeta {
     bool uses_subgroups = false;
     bool uses_simdgroup_matrix = false;
     bool uses_shared_mem = false;
+    unsigned samples_batched = 0;
+    bool arrays_in_registers = false; // a local array is indexed by relative register addressing
+    bool group_independent = false;
+    uint32_t pairing = NM_AIR_PAIR_NONE;
     bool has_imageblock_write = false;
+    // Every buffer argument is marked as not overlapping any other: a buffer the kernel only reads cannot change while it runs.
+    bool buffers_no_alias = false;
 };
 
 struct LoweringResult {

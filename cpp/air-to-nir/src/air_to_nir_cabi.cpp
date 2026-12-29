@@ -263,6 +263,13 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             ctx->ir3_nosalu_safe = nullptr;
         }
     }
+    // ir3 defaults to Turnip's 65535 groups per axis. Metal dispatches can
+    // exceed that, so NIR must not fold away bit 16 of the group ID (or
+    // narrow its product with a dynamic group size). Zero means unbounded.
+    for (auto *cs : {ctx->ir3, ctx->ir3_safe, ctx->ir3_nosalu, ctx->ir3_nosalu_safe}) {
+        if (!cs) continue; // optional no-SALU variants
+        for (auto &limit : cs->nir_options.max_workgroup_count) limit = 0;
+    }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
@@ -552,6 +559,10 @@ const char *nm_air_compiler_revision(void) {
             const char *e = std::getenv(k);
             return e && e[0] != '\0' && e[0] != '0';
         };
+        auto env_one = [](const char *k) -> bool {
+            const char *e = std::getenv(k);
+            return e && e[0] == '1';
+        };
         // With every switch unset this is NM_AIR_COMPILER_REVISION (air_to_nir/compiler_revision.h).
         std::string tag = NM_AIR_COMPILER_VERSION "-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
@@ -560,7 +571,17 @@ const char *nm_air_compiler_revision(void) {
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
         if (env_off("NM_AIR_8BIT_GLOBAL_STORE")) tag += "-no8bgs";
-        if (env_on("NM_AIR_PACK_UCHAR4_STORE")) tag += "-packu4";
+        if (env_one("NM_AIR_PACK_UCHAR4_STORE")) tag += "-packu4";
+        if (env_off("NM_AIR_LOOPS")) tag += "-noloops";
+        else if (env_off("NM_AIR_LOOPS3")) tag += "-loops2";
+        if (env_off("NM_AIR_CS_SALU")) tag += "-nosalu";
+        if (env_off("NM_AIR_CS_UNIFORM_LOADS")) tag += "-nocsviews";
+        if (env_off("NM_AIR_QUAD_SHUFFLE")) tag += "-quadloops";
+        if (const char *e = std::getenv("NM_AIR_CS_SALU"); e && *e && std::strcmp(e, "auto")) tag += std::string("-cs") + e;
+        if (const char *e = std::getenv("NM_AIR_FS_SALU"); e && !std::strcmp(e, "auto")) tag += "-fsauto2";
+        if (env_off("NM_AIR_SMALL")) tag += "-nosmall";
+        if (env_off("NM_AIR_SAMPLES")) tag += "-nosamples";
+        if (env_off("NM_AIR_SHUFFLE_GROUP")) tag += "-noshflgrp";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
         if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
@@ -569,8 +590,42 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
-        if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
-        if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
+        if (env_one("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
+        if (env_one("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
+        if (env_off("NM_AIR_NO_ALIAS")) tag += "-nonoalias";
+        if (env_off("NM_AIR_ARRAY_REGISTERS")) tag += "-noarrreg";
+        // The cache owns both code and reflection. Even narrowing just the
+        // access mask changes which hazards the planner sees after a warm hit.
+        if (env_on("NM_AIR_FORCE_SAFE_DELAY")) tag += "-safedelay";
+        if (env_on("NM_AIR_ENABLE_PREDICATION")) tag += "-predication";
+        if (env_off("NM_AIR_NARROW_RW_BINDINGS")) tag += "-nonarrowrw";
+        if (env_off("NM_AIR_PREAMBLE_GLOBAL_OPT")) tag += "-nopreglobal";
+        if (env_off("NM_AIR_PEEL_GLOBAL_OFF")) tag += "-nopeelglobal";
+        if (env_off("NM_AIR_GLOBAL_IR3_ADDR")) tag += "-noglobaladdr";
+        if (env_off("NM_AIR_CS_SINGLE_ON_SPILL")) tag += "-nosingleonspill";
+        if (env_off("NM_AIR_ENABLE_BF16")) tag += "-nobf16";
+        if (env_off("NM_AIR_IOR_TO_IADD")) tag += "-noioriadd";
+        if (env_off("NM_AIR_PEEPHOLE_EXPENSIVE_ALU")) tag += "-noexpalu";
+        if (env_on("NM_AIR_DISABLE_STRUCTURED_CFG")) tag += "-flatcfg";
+        if (env_on("NM_AIR_LEGACY_V34")) tag += "-legacy34";
+        if (env_on("NM_AIR_NO_BOOL_FLOAT_SUM")) tag += "-noboolsum";
+        if (env_on("NM_AIR_NO_LOG2_RATIO_FOLD")) tag += "-nologratio";
+        if (env_one("NM_AIR_OPT_UNROLL4")) tag += "-unroll4";
+        if (env_one("NM_AIR_OPT_UNROLL4_RO")) tag += "-unroll4ro";
+        if (env_one("NM_AIR_UNROLL4_ALLOW_STRIDED")) tag += "-strided";
+        if (env_off("NM_AIR_UNROLL4_RO_TEX")) tag += "-nourtex";
+        if (const char *v = std::getenv("NM_AIR_UNROLL_RO_WIDE_FACTOR"); v && v[0] == '4')
+            tag += "-wide4";
+        auto numeric = [&](const char *key, const char *suffix) {
+            if (const char *v = std::getenv(key); v && *v)
+                tag += suffix + std::to_string(std::strtoul(v, nullptr, 10));
+        };
+        numeric("NM_AIR_CS_SINGLE_LOW_OCC_MAX_WAVES", "-lowwaves");
+        numeric("NM_AIR_UNROLL4_ALLOW_INNER_IF", "-innerif");
+        numeric("NM_AIR_UNROLL4_CONTIG_MAX_LOADS", "-contig");
+        if (const char *tune = std::getenv("NM_IR3_TUNE")) tag += std::string("-tune") + tune;
+        if (const char *adapt = std::getenv("NM_IR3_ADAPT_FETCH"); adapt && std::strcmp(adapt, "1") == 0)
+            tag += "-fetch1";
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
         if (no_f16div) tag += "-nof16div";
@@ -2074,7 +2129,7 @@ NmAirStatus nm_air_metallib_inspect_patch(const uint8_t *metallib_bytes,
 static NmAirStatus compile_request(NmAirCompiler *compiler,
                                    const NmAirCompileRequest *req,
                                    NmAirCompiledShader *out_shader,
-                                   nm::air::LargeCompileGate *gate) {
+                                   nm::air::LargeCompileGate *gate, NmAirProfile *profile = nullptr) {
     if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_shader, 0, sizeof(*out_shader));
 
@@ -2109,11 +2164,39 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
     };
 
     nm::air::LoweringOptions lopts;
+    lopts.profile = profile;
+    lopts.pair_mode = (req->flags & NM_AIR_FLAG_PAIR_MASK) / NM_AIR_FLAG_PAIR_X;
+    for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
+    if (lopts.pair_mode) {
+        const auto *ls = req->local_size_override;
+        if (compiler->chip_id != NM_AIR_CHIP_ADRENO_829 || !ls[0] || !ls[1] || !ls[2] ||
+            ls[0] > 128 || ls[1] > 128 || ls[2] > 64)
+            return NM_AIR_ERR_INVALID_ARGUMENT;
+        const uint32_t count = ls[0] * ls[1] * ls[2];
+        std::copy_n(ls, 3, lopts.logical_size);
+        if (lopts.pair_mode == NM_AIR_PAIR_UNIFORM_Z) {
+            if (ls[0] != 1 || (count != 32 && count != 64) || ls[2] == 1)
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            lopts.local_size_override[1] = 64;
+            lopts.local_size_override[2] = 1;
+        } else {
+            const uint32_t axis = lopts.pair_mode & ~NM_AIR_PACK_FOUR;
+            const bool four = (lopts.pair_mode & NM_AIR_PACK_FOUR) != 0;
+            if (axis < 1 || axis > 3 || (count != 128 && (four || count != 64)) ||
+                ls[axis - 1] % (four ? 4u : 2u))
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            lopts.logical_size[axis - 1] >>= four ? 2 : 1;
+        }
+    }
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+    lopts.no_views = (req->flags & NM_AIR_FLAG_NO_VIEWS) != 0;
+    lopts.alias_mode = req->flags & (NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE);
+    if (lopts.alias_mode == (NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_ALIAS_SAFE))
+        return NM_AIR_ERR_INVALID_ARGUMENT;
     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
@@ -2130,7 +2213,6 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
                ? 4u
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
-    for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
@@ -2675,6 +2757,11 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
         return true;
     };
 
+    if (lopts.pair_mode && (entry->stage != nm::air::AirStage::Compute ||
+        !lopts.standalone_stitch_symbol.empty() || entry->reqd_workgroup_size[0] ||
+        entry->reqd_workgroup_size[1] || entry->reqd_workgroup_size[2]))
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+
     if (req->metallib_bytes && req->metallib_size > 0 && !mod.functions.empty()) {
         NmAirStatus sst = NM_AIR_OK;
         std::string smsg;
@@ -2711,6 +2798,11 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
                                  : (entry->reqd_workgroup_size[2] ? entry->reqd_workgroup_size[2] : 1u);
             use_cs_nosalu = (ls0 * ls1 * ls2 == 1u);
         }
+        static const bool s_no_salu = []() {
+            const char *e = std::getenv("NM_AIR_CS_SALU");
+            return e && e[0] == '0';
+        }();
+        if (s_no_salu) use_cs_nosalu = true;
     }
     void *ir3_handle = use_gfx_preamble
         ? compiler->ir3_gfx
@@ -2722,21 +2814,75 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
 #endif
+    lopts.tune_compute = compiler->chip_id == NM_AIR_CHIP_ADRENO_829 && entry->stage == nm::air::AirStage::Compute;
     lopts.large_gate = gate;
     const char *flat = std::getenv("NATIVE_METAL_FLAT_BRANCHES");
     lopts.flat_branches = flat && flat[0] == '1';
-    nm::air::LoweringResult res;
-    for (;;) {
-        res = nm::air::compile_air_entry_to_ir3(ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
-        if (res.no_place) {
-            // While it waits it holds only the parsed module: 3 MB for Core Animation's largest shader, less than 39 MB for any.
-            place.take();
-            lopts.large_gate = nullptr;
-            res = nm::air::compile_air_entry_to_ir3(ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+    // Retry the complete pipeline, including flat CFG and local-array
+    // selection. A failed speculative attempt must not leak its profile or
+    // descriptor guard into the selected shader.
+    auto attempt = [&](nm::air::LoweringOptions &options) {
+        options.large_gate = gate;
+        auto result = nm::air::compile_air_entry_to_ir3(ir3_handle, compiler->chip_id, mod, *entry, options, ir3_safe_handle);
+        if (!result.no_place) return result;
+        // Keep the acquired place for every retry, including the array and sample candidates.
+        place.take();
+        gate = nullptr;
+        options.large_gate = nullptr;
+        return nm::air::compile_air_entry_to_ir3(ir3_handle, compiler->chip_id, mod, *entry, options, ir3_safe_handle);
+    };
+    auto compile = [&](nm::air::LoweringOptions &options) {
+        nm::air::LoweringResult res;
+        for (;;) {
+            res = attempt(options);
+            // Nested ifs let more loops unroll. The rare program that gets too large by it is compiled once more without them.
+            if (res.status != NM_AIR_ERR_IR3_COMPILE_FAILED || options.flat_branches) break;
+            options.flat_branches = true;
         }
-        // Nested ifs let more loops unroll. The rare program that gets too large by it is compiled once more without them.
-        if (res.status != NM_AIR_ERR_IR3_COMPILE_FAILED || lopts.flat_branches) break;
-        lopts.flat_branches = true;
+        if (res.meta.arrays_in_registers && (res.status != NM_AIR_OK || res.reflection.pvtmem_size_bytes)) {
+            // An array occupies its registers from the first to the last access. Where that makes the shader spill, take the trees.
+            NmAirProfile first_profile{};
+            if (options.profile) first_profile = *options.profile;
+            options.array_trees = true;
+            auto trees = attempt(options);
+            if (trees.status == NM_AIR_OK && (res.status != NM_AIR_OK ||
+                trees.reflection.pvtmem_size_bytes < res.reflection.pvtmem_size_bytes)) {
+                res = std::move(trees);
+            } else if (options.profile) {
+                *options.profile = first_profile;
+            }
+        }
+        return res;
+    };
+    using Samples = nm::air::LoweringOptions::Samples;
+    const char *samples = std::getenv("NM_AIR_SAMPLES");
+    if ((!samples || samples[0] != '0') && lopts.bindless && lopts.tune_compute)
+        lopts.samples = Samples::Full;
+    auto res = compile(lopts);
+    // Gen2 caps residency at 32 waves; at 16 or more a spill-free
+    // candidate cannot have lost more than half. Otherwise measure both.
+    if (res.meta.samples_batched &&
+        (res.status != NM_AIR_OK || res.reflection.pvtmem_size_bytes || res.reflection.max_waves < 16)) {
+        NmAirProfile original_profile{};
+        auto fallback = lopts;
+        fallback.samples = Samples::Off;
+        if (profile) fallback.profile = &original_profile;
+        auto original = compile(fallback);
+        auto acceptable = [&](const nm::air::LoweringResult &candidate) {
+            return candidate.status == NM_AIR_OK && !candidate.reflection.pvtmem_size_bytes &&
+                   2 * candidate.reflection.max_waves >= original.reflection.max_waves;
+        };
+        if (original.status == NM_AIR_OK && !acceptable(res)) {
+            if (res.meta.samples_batched >= 11) {
+                auto bounded = lopts;
+                bounded.samples = Samples::Bounded;
+                res = compile(bounded);
+            }
+            if (!acceptable(res)) {
+                res = std::move(original);
+                if (profile) *profile = original_profile;
+            }
+        }
     }
 
     if (res.status != NM_AIR_OK) {
@@ -2744,6 +2890,10 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
         return res.status;
     }
 
+    if (lopts.pair_mode && res.reflection.cs_pairing != lopts.pair_mode) {
+        out_shader->error_detail_utf8 = dup_string("shader cannot execute two logical groups per wave");
+        return NM_AIR_ERR_NIR_LOWERING_FAILED;
+    }
     out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
     if (!out_shader->ir3_bytes) {
         out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
@@ -2772,6 +2922,11 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
     }
 
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileRequest *req,
+                                    NmAirCompiledShader *out_shader, NmAirProfile *profile) {
+    return compile_request(compiler, req, out_shader, nullptr, profile);
 }
 
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,

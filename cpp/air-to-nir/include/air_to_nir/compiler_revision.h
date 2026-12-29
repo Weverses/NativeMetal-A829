@@ -15,7 +15,7 @@
 #else
 #define NM_AIR_REVISION_SUFFIX ""
 #endif
-#define NM_AIR_COMPILER_VERSION "air-to-nir-v122"
+#define NM_AIR_COMPILER_VERSION "air-to-nir-v123"
 #define NM_AIR_COMPILER_MESA "+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185"
 #define NM_AIR_COMPILER_REVISION_BASE \
     NM_AIR_COMPILER_VERSION "-tpcap0-w128r20mw6w4i2750-a750r3-up69-aliasrt-preimm" NM_AIR_COMPILER_MESA

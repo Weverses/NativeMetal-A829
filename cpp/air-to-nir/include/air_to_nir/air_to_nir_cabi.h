@@ -18,7 +18,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
 #define NM_AIR_CHIP_ADRENO_829      UINT32_C(0x44030a20) /* a8xx_gen2, 2 slices */
-#define NM_AIR_CABI_VERSION         UINT32_C(7) /* v7: v6 (runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer) + stage_in, texture levels, patches, indirect commands */
+#define NM_AIR_CABI_VERSION         UINT32_C(11) /* Compute alias guards, view slots and group reflection. */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -83,6 +83,27 @@ enum NmAirCompileFlags {
     /* Kernels that send rays through a primitive acceleration structure (native_metal/accel_layout.h); refused without. The
      * argument is a binding NM_AIR_BIND_BUFFER_DEVICE: the buffer that holds the structure, at its first byte. */
     NM_AIR_FLAG_RAY_TRACING      = 1u << 18,
+    NM_AIR_FLAG_ALIAS_VARIANT    = 1u << 19, /* Caller checks reflection.cs_alias before every dispatch. */
+    NM_AIR_FLAG_ALIAS_SAFE       = 1u << 20, /* Conservative counterpart; no binding assumptions. */
+    /* Fixed physical size: pair two logical groups of 32 or 64, or pack
+     * four of 32. Direct full logical groups only; provide the exact grid
+     * (base_group) for short final packs. UNIFORM_Z instead takes the
+     * logical local_size_override and emits physical 1x64x1, full waves. */
+    NM_AIR_FLAG_PAIR_X           = 1u << 21,
+    NM_AIR_FLAG_PAIR_Y           = 2u << 21,
+    NM_AIR_FLAG_PAIR_Z           = 3u << 21,
+    NM_AIR_FLAG_UNIFORM_Z        = 6u << 21,
+    NM_AIR_FLAG_PACK_FOUR        = 8u << 21, /* OR with PAIR_X/Y/Z */
+    NM_AIR_FLAG_PAIR_MASK        = 15u << 21,
+    NM_AIR_FLAG_NO_VIEWS         = 1u << 25, /* Keep alias-checked reads on their original descriptors. */
+};
+
+enum NmAirCsPairing {
+    NM_AIR_PAIR_NONE = 0, NM_AIR_PAIR_X = 1, NM_AIR_PAIR_Y = 2, NM_AIR_PAIR_Z = 3,
+    NM_AIR_PAIR_ELIGIBLE = 4, /* unspecialized shader, no cross-invocation operations */
+    NM_AIR_PAIR_QUADS = 5,    /* constant-distance quad shuffles: preserve lane order */
+    NM_AIR_PAIR_UNIFORM_Z = 6,
+    NM_AIR_PACK_FOUR = 8,     /* OR with axis 1..3 */
 };
 #define NM_AIR_BARYCENTRIC_ORDERS 6u
 
@@ -130,6 +151,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
     NM_AIR_REFL_PREAMBLE_CONSTS        = 1u << 29, /* load_shader_consts_via_preamble (immediates embedded in IR3 bin) */
     NM_AIR_REFL_QCTDD10982019_PVTMEM2X = 1u << 30, /* A830 erratum: double per-SP pvtmem size in per-wave layout */
+    NM_AIR_REFL_CS_GROUP_INDEPENDENT   = 1u << 31, /* driver may retile a direct grid */
 };
 
 typedef enum NmAirBindingKind {
@@ -414,6 +436,21 @@ typedef struct NmAirUboRange {
     uint32_t dst_offset_bytes;
 } NmAirUboRange;
 
+/* If reads is nonzero, dispatch this variant only after proving every read range
+ * disjoint from every write range. A zero extent means the bound buffer tail,
+ * never the pointee size reported by AIR. Slot 31 is the internal VA table. */
+typedef struct NmAirCsAlias {
+    uint32_t mode;       /* ALIAS_VARIANT, ALIAS_SAFE, or 0 for the original compiler contract. */
+    uint32_t reads;
+    uint32_t writes;
+    uint32_t extent[31];
+    /* Alternate read-only descriptors. Pair sources (ubo_views | ssbo_views)
+     * with view_slots in increasing bit order. Slot 31 is never available. */
+    uint32_t ubo_views;
+    uint32_t ssbo_views;
+    uint32_t view_slots;
+} NmAirCsAlias;
+
 typedef struct NmAirReflection {
     uint32_t chip_id;
     uint32_t stage;              /* NmAirShaderStage */
@@ -517,6 +554,12 @@ typedef struct NmAirReflection {
     uint32_t            idiv_ubo_count;
     uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
+    NmAirCsAlias cs_alias;
+    uint32_t cs_pairing; /* NmAirCsPairing */
+    /* Static direct buffer load instructions after vectorization, summed
+     * over innermost loops. Classify by address, independently of routing. */
+    uint32_t cs_uniform_loads;
+    uint32_t cs_divergent_loads;
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
@@ -732,6 +775,15 @@ NmAirStatus nm_air_metallib_inspect_patch(const uint8_t *metallib_bytes,
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader);
+
+/* Level 2 diagnostics for the selected variant only. Separate from NmAirReflection
+ * so the regular compile API and serialized shader cache remain unchanged. */
+typedef struct NmAirProfile {
+    uint32_t instructions, full_regs, half_regs, max_waves, spill_bytes, constlen;
+    uint32_t isam, isam_v, ldib, ldg, ldl, stl, stib, stg, sy, ss;
+} NmAirProfile;
+NmAirStatus nm_air_compile_profiled(NmAirCompiler *compiler, const NmAirCompileRequest *req,
+                                    NmAirCompiledShader *out_shader, NmAirProfile *profile);
 
 /* Deep-copy an NmAirCompiledShader (IR3 binary, optional debug/error text, and reflection tables)
  * so coalesced concurrent callers own independent buffers freed via nm_air_shader_free(). */

@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: v12 (UBO integer-divisor reflection & specialization + global_addr_buffer_mask) and an entry ends with the description of its program (nm_air_request_describe) */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(19) /* Alternate buffer views and loop load counts. */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

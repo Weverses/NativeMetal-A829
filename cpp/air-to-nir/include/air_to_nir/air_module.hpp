@@ -164,6 +164,8 @@ struct AirFunction {
 
     std::vector<uint32_t> arg_value_ids;
     std::vector<uint32_t> arg_type_ids;
+    // Arguments with Apple's string attribute "air-buffer-no-alias", one bit each (the first 64).
+    uint64_t no_alias_args = 0;
     std::vector<AirBasicBlock> blocks;
 
     // Per-function value table (starts at module_value_count; includes args, local constants, insts).
