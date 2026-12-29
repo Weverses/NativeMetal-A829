@@ -184,6 +184,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "nm_border_color.h"
 #include "nm_format_places.h"
 #include "nm_gpu_times.h"
+#include "nm_sample_ubwc.h"
 #include "nm_icb.h"
 #include "nm_io.h"
 #include "nm_logic_op.h"
@@ -47006,6 +47007,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             : MTLPixelFormatRGBA8Unorm;
         backedDesc.storageMode = MTLStorageModeShared;
         backedDesc.usage = MTLTextureUsageShaderRead;
+        // The PVRTC decoder copies directly to the RGBA8 CPU mapping.
+        backedDesc.allowGPUOptimizedContents = NO;
         NMV2Texture *tex = (NMV2Texture *)[self newTextureWithDescriptor:backedDesc];
         if (tex) {
             tex->_isPvrtcEmulated = YES;
@@ -47141,6 +47144,16 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
          ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
          srRawBytes >= 131072ULL);
+    // Opt-in until upload cost and repeated sampling have both been measured.
+    // Do not infer read-only use from UsageUnknown or compress WindowServer surfaces.
+    static const bool probeSampleUbwc = [] {
+        const char *e = getenv("NM_A829_SAMPLE_UBWC");
+        return e && strcmp(e, "1") == 0;
+    }();
+    const BOOL isSharedSampleUbwc =
+        probeSampleUbwc && !sDisableSharedSrTiled && nm_a829_sample_ubwc(chipId, desc) &&
+        !nm_v2_is_window_server_proc() && nm_v2_a840_shared_ubwc_enabled(chipId) &&
+        nm_v2_shared_rt_ubwc_allowed(chipId);
     const BOOL isSmallCsOnlyColor =
         !isDepthStencil &&
         ((desc.usage & MTLTextureUsageRenderTarget) == 0) &&
@@ -47196,7 +47209,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
          ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && ubwcDepthOk && (isPrivOrMem || isSharedRtUbwc)) ||
           (!isDepthStencil && sampleCount == 1 &&
-           (ubwcTexOk || (desc.usage & MTLTextureUsageRenderTarget) != 0) && (isPrivOrMem || isSharedRtUbwc))));
+           (ubwcTexOk || (desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+           (isPrivOrMem || isSharedRtUbwc || isSharedSampleUbwc))));
     // The A840 layout already gives 1x Private/Memoryless RGBA16F and
     // RGB10A2 / BGR10A2 colour targets UBWC 4.0 (ubwc_a8xx.cpp lists them; Mesa fd6_layout.c, MIT, has
     // no format exclusion for them). What decides is the eligibility above, so a census of the first targets of each
