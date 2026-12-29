@@ -8584,6 +8584,10 @@ void mark_constant_interiors(nir_shader *s, const AirEntryPointMeta &entry) {
     auto *impl = nir_shader_get_entrypoint(s);
     auto *start = nir_start_block(impl);
     struct Span { unsigned begin, end, extent; };
+    // A conditional upper bound is only valid on paths it dominates.
+    // Keep the original control guard; never add ACCESS_CAN_SPECULATE.
+    std::vector<nir_intrinsic_instr *> guards, loop_loads;
+    const bool guarded = guarded_windows_on();
     std::unordered_map<nir_def *, std::unordered_map<nir_def *, Span>> bounds;
     std::vector<nir_intrinsic_instr *> candidates;
     std::unordered_set<nir_block *> written;
@@ -8640,13 +8644,18 @@ void mark_constant_interiors(nir_shader *s, const AirEntryPointMeta &entry) {
                 auto b = bounds.find(base);
                 if (b == bounds.end()) continue;
                 auto p = b->second.find(offset);
-                if (p != b->second.end() && begin >= p->second.begin && end <= p->second.end)
+                if (p == b->second.end() || begin < p->second.begin) continue;
+                if (end <= p->second.end) {
                     candidates.push_back(i);
+                } else if (guarded && end <= p->second.extent) {
+                    if (!block_is_inside_any_loop(block)) guards.push_back(i);
+                    else if (i->def.num_components == 1) loop_loads.push_back(i);
+                }
             }
         }
     }
     // Don't move a load across a possible image write, including backedges.
-    if (candidates.empty()) return;
+    if (candidates.empty() && (guards.empty() || loop_loads.empty())) return;
     std::vector<nir_block *> work;
     for (auto *w : writes) after_image_store(w, written, work);
     std::unordered_set<nir_block *> visited;
@@ -8661,6 +8670,27 @@ void mark_constant_interiors(nir_shader *s, const AirEntryPointMeta &entry) {
         if (written.count(i->instr.block)) continue;
         nir_intrinsic_set_access(i, static_cast<gl_access_qualifier>(nir_intrinsic_access(i) | ACCESS_CAN_SPECULATE));
     }
+    if (guards.empty() || loop_loads.empty()) return;
+
+    // Keep scalar loads independent: coalescing forces long-lived contiguous
+    // vector registers. Bound live-range growth to three vec4s per shader.
+    nir_metadata_require(impl, nir_metadata_dominance);
+    unsigned moved = 0;
+    for (auto *load : loop_loads) {
+        if (written.count(load->instr.block)) continue;
+        for (auto *guard : guards) {
+            if (guard->src[0].ssa != load->src[0].ssa || guard->src[1].ssa != load->src[1].ssa ||
+                nir_intrinsic_base(guard) <= nir_intrinsic_base(load) ||
+                !nir_block_dominates(guard->instr.block, load->instr.block)) continue;
+            // The entry load below this byte range and the just-executed
+            // guard load above it witness the same object and dynamic offset.
+            nir_instr_move(nir_after_instr(&guard->instr), &load->instr);
+            ++moved;
+            break;
+        }
+        if (moved == 12) break;
+    }
+    nir_progress(moved != 0, impl, nir_metadata_control_flow);
 }
 
 // Select the original half bit patterns, then widen the chosen lane once.

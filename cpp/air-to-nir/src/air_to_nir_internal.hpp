@@ -67,6 +67,14 @@ inline bool constant_windows_on() {
     return on;
 }
 
+inline bool guarded_windows_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_AIR_GUARDED_WINDOWS");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
 inline bool half_select_on() {
     static const bool on = [] {
         const char *e = std::getenv("NM_AIR_HALF_SELECT");
