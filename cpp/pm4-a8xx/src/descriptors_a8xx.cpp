@@ -4,6 +4,7 @@
 // a6xx_descriptors.xml / a8xx_descriptors.xml headers of the pinned Mesa (85fda3b36405).
 
 #include "pm4_a8xx/descriptors_a8xx.h"
+#include "pm4_a740/ubwc_a740.h"
 
 #include "pm4_a830/descriptors_a830.h"
 #include "pm4_a830/mesa_a830_regs.hpp"
@@ -193,6 +194,38 @@ NmEmitStatus nm_a8xx_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
                     A8XX_TEX_MEMOBJ_3_SWIZ_W(A8XX_SWIZ_ZERO);
     out_dwords[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR);
     return NM_EMIT_OK;
+}
+
+// The allocator lays out *every* level with TILE6_3, including the mip
+// tail. Reuse the matching TILE_ALL packer, then convert to Gen8 fields.
+// Do not use this for UBWC: its narrow levels have a different layout.
+NmEmitStatus nm_a829_pack_tiled_rgba8(const NmA740TextureDescParams *p, const uint8_t swizzle[4],
+                                       float min_lod, uint32_t out[16]) {
+    if (!p || !out || !p->width || !p->height || !p->depth_or_layers ||
+        p->pixel_format != NM_FMT_RGBA8_UNORM || p->layout != NM_LAYOUT_TILED_6_3 ||
+        p->sample_count != 1 || !p->mip_levels || p->mip_levels > 15)
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+
+    if (p->tex_type == NM_A740_TEX_3D && p->mip_levels == 1) {
+        NmA740Tiled63Layout t{};
+        const auto st = nm_a740_validate_tiled63_surface(p->gpu_va, 0, 0, p->width, p->height, p->stride_bytes,
+                                                         p->pixel_format, 1, p->depth_or_layers, &t);
+        if (st != NM_EMIT_OK) return st;
+        if (p->array_pitch_bytes != t.layer_size) return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    } else if (p->tex_type == NM_A740_TEX_2D && p->depth_or_layers == 1 &&
+               ((p->width | p->height) >> (p->mip_levels - 1u))) {
+        NmA740LinearMipLayout chain{};
+        const auto st = nm_a740_compute_tiled63_mip_layout_ex(p->width, p->height, p->pixel_format,
+                                                               p->mip_levels, 1, p->stride_bytes, &chain);
+        if (st != NM_EMIT_OK) return st;
+        if (p->array_pitch_bytes != chain.layer_size_bytes) return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    } else {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    uint32_t words[16];
+    const auto st = nm_a740_pack_texture_descriptor_ex(p, swizzle, min_lod, words);
+    if (st != NM_EMIT_OK) return st;
+    return nm_a8xx_texture_descriptor_from_a6xx(words, p->gpu_va, out);
 }
 
 NmEmitStatus nm_a8xx_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,

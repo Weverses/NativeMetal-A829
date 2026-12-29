@@ -160,3 +160,19 @@ and a valid score. A validation failure disqualifies the run.
 Compute ICB on A829 remains opt-in: a replay that loses texture bindings is not safe as a default.
 Keep NPU experiments, diagnostic branches and unverified feature flags out of this baseline.
 Apple family 7 capability changes require separate device evidence.
+
+### A829: large clears and sampled texture layouts
+
+For a large direct-rendering pass, compare the default with
+`NATIVE_METAL_GENERIC_CLEAR=0` (A2D). The automatic path requires a single
+layer and sample, full-size attachments, at least 2560 × 1440 pixels, no
+resolve or stencil, and supported formats. An explicit `1` continues to
+request generic clears more broadly. In `nmv2-w5-clear`, `on` reports the
+forced setting; compare the **hw** counter delta to check actual selection.
+
+For owned sampled-only RGBA8Unorm textures, `NATIVE_METAL_DISABLE_TILED_MIPS=0`
+opts into all-tiled 2D mip chains and `NATIVE_METAL_DISABLE_3D_TILED=0`
+tests single-level volumes. Both are off by default. Check
+`NATIVE_METAL_LOG_TEX_LAYOUT=1` for T63 versus LIN, including an
+`allowGPUOptimizedContents=NO` linear control. Check every mip and depth
+slice, and measure uploads and readback separately from repeated sampling.

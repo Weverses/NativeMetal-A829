@@ -132,8 +132,8 @@ typedef struct NmPm4A840ZeroDrawStats {
     uint64_t gmem_tiles;
 } NmPm4A840ZeroDrawStats;
 void nm_pm4_a8xx_get_a840_zero_draw(NmPm4A840ZeroDrawStats *out_stats);
-/* The Adreno 840 sysmem hardware generic clear. enabled: NATIVE_METAL_GENERIC_CLEAR=1 (boot word
- * nm-generic-clear=1; default 0). hw_clears: attachment aspects (colour / depth / stencil) cleared by
+/* Sysmem generic clear. enabled records forced-on (NATIVE_METAL_GENERIC_CLEAR=1);
+ * A829 may also select it automatically on large passes when unset. hw_clears: attachment aspects (colour / depth / stencil) cleared by
  * BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM; fallback_clears: Clear aspects that kept the A2D clear while enabled
  * (format, Depth24Stencil8, or a partial rect off the compression-block grid). Lifetime counters, never reset. */
 typedef struct NmPm4GenericClearStats {

@@ -144,6 +144,36 @@ void test_ubwc_levels() {
 
 } // namespace
 
+// A829 uses the allocator's all-tiled pyramid, not the mixed linear tail
+// of a UBWC chain. Field definitions: fd6_view.cc, A8XX descriptor words 4,6,7.
+static void test_a829_sampled_layouts() {
+    uint32_t words[16]{};
+    auto p = tex2d(NM_FMT_RGBA8_UNORM, 512, 512, 4, 0x100000000ULL);
+    tiled(p, 1);
+    p.mip_levels = 10;
+    p.array_pitch_bytes = 1421312;  // 512² through 1², 256B pitch, 16-row alignment
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) == NM_EMIT_OK &&
+          (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) && (words[6] >> 28) == 9 &&
+          (words[7] & A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK) == 347, "A829 tiled levels");
+    p.mip_levels = 11;
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) != NM_EMIT_OK, "excess levels");
+    p.mip_levels = 10;
+    p.array_pitch_bytes -= 4096;
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) != NM_EMIT_OK, "short chain");
+    p = tex2d(NM_FMT_RGBA8_UNORM, 128, 128, 4, 0x100000000ULL);
+    p.tex_type = NM_A740_TEX_3D;
+    p.depth_or_layers = 128;
+    tiled(p, 128);
+    CHECK(nm_chip_pack_texture_descriptor_ex(NM_ADRENO829_CHIP_ID, &p, nullptr, 0, words) == NM_EMIT_OK &&
+          (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) &&
+          (words[7] & A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK) == 16, "A829 tiled volume");
+    p.array_pitch_bytes = 4096;
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) != NM_EMIT_OK, "short slice");
+    p.array_pitch_bytes = 65536;
+    p.mip_levels = 2;
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) != NM_EMIT_OK, "3D pyramid unsupported");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <out.rd>\n", argv[0]);
@@ -152,6 +182,7 @@ int main(int argc, char **argv) {
     std::vector<uint32_t> rd_tex, rd_samp;
     uint32_t a[16], b[16], c[16];
     test_ubwc_levels();
+    test_a829_sampled_layouts();
 
     // ---- 1. A7XX routing is the pm4-a740 packers, word for word ----
     {

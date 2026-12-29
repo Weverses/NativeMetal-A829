@@ -4759,6 +4759,15 @@ void test_generic_clear(bool on, const char *batch_dir) {
     NmPm4GenericClearStats s0{};
     nm_pm4_a8xx_get_generic_clear_stats(&s0);
     CHECK(s0.enabled == (on ? 1u : 0u), "generic clear enabled=%u, want %u", s0.enabled, on ? 1u : 0u);
+    const char *override_clear = std::getenv("NATIVE_METAL_GENERIC_CLEAR");
+    const bool automatic = !override_clear || !*override_clear;
+    Pass large{Y, 3840, 2160, 1, C, true, true};
+    large.color_fmt = NM_FMT_RGBA8_UNORM;
+    Pass cropped = large;
+    cropped.tw = 4096;
+    Pass small = large;
+    small.w = 1024;
+    small.h = 768;
     struct {
         const char *tag;
         uint32_t chip;
@@ -4767,7 +4776,12 @@ void test_generic_clear(bool on, const char *batch_dir) {
         bool scissored;
         uint32_t want_hw_on, want_a2d_on, want_fb_on; // with the word on (A840 only; off: hw 0, fallback 0)
         uint32_t want_a2d_off;
+        bool use_auto = false;
     } const cases[] = {
+        {"a829_large", NM_ADRENO829_CHIP_ID, true, large, true, 2, 0, 0, 2, true},
+        {"a829_cropped", NM_ADRENO829_CHIP_ID, true, cropped, true, 2, 0, 0, 2},
+        {"a829_small", NM_ADRENO829_CHIP_ID, true, small, true, 2, 0, 0, 2},
+        {"a840_large", kA840, true, large, true, 2, 0, 0, 2},
         {"a840_lin_256", kA840, true, {Y, 256, 256, 1, C}, true, 1, 0, 0, 1},
         {"a840_ubwc_256", kA840, true, {Y, 256, 256, 1, C, true}, true, 1, 0, 0, 1},
         {"a840_lin_d32f_256", kA840, true, {Y, 256, 256, 1, C, false, true}, true, 2, 0, 0, 2},
@@ -4824,8 +4838,9 @@ void test_generic_clear(bool on, const char *batch_dir) {
             if (op.opcode == CP_EVENT_WRITE7 && op.event == CCU_END_RESOLVE_GROUP) ++end_group;
         }
         const uint64_t dhw = b.hw_clears - a.hw_clears, dfb = b.fallback_clears - a.fallback_clears;
-        const uint32_t want_hw = on ? k.want_hw_on : 0u;
-        const uint32_t want_a2d = on ? k.want_a2d_on : k.want_a2d_off;
+        const bool use = on || (automatic && k.use_auto);
+        const uint32_t want_hw = use ? k.want_hw_on : 0u;
+        const uint32_t want_a2d = use ? k.want_a2d_on : k.want_a2d_off;
         const uint32_t want_fb = on ? k.want_fb_on : 0u;
         CHECK(hw == want_hw && a2d == want_a2d && dhw == want_hw && dfb == want_fb,
               "%s: generic=%u a2d=%u counters hw+%llu fallback+%llu; want generic=%u a2d=%u hw+%u fallback+%u", k.tag,

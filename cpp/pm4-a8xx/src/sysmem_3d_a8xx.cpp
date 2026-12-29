@@ -51,19 +51,48 @@ bool a840_lrz_dir_enabled() {
     return enabled;
 }
 
-// From UniXNU/NativeMetal PR #74 f4e09e78 + 76d563d0, BSD-2-Clause-Patent, method: the Adreno 840 sysmem pass
-// clears its Clear attachments with the hardware generic clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM) instead of
-// A2D CP_BLITs. Mesa 1b7dfc3d enables it for our chip: has_generic_clear = True in a7xx_base, which the A840 entry
-// (a7xx_base + a7xx_gen3 + a8xx_base + a8xx_gen2) inherits, and tu_emit_subpass_begin runs tu7_emit_subpass_clear
-// for every chip with it, A8XX included. High risk (O4): code default 0; NATIVE_METAL_GENERIC_CLEAR=1 (boot word
-// nm-generic-clear=1, bridged in the ObjC runtime) turns it on. Off, and on every A7XX stream, the stream is the
-// Off: the same stream byte for byte.
-bool a840_generic_clear_enabled() {
-    static const bool enabled = []() {
+// Keep the explicit generic-clear override (NativeMetal PR #74). Automatic
+// selection is narrower: direct 1x, full-size A829 attachments only. A2D
+// remains the default for small areas, resolves, stencil and other chips.
+enum class ClearPolicy { Auto, A2D, Generic };
+ClearPolicy clear_policy() {
+    static const auto policy = [] {
         const char *env = std::getenv("NATIVE_METAL_GENERIC_CLEAR");
-        return env && env[0] == '1';
+        if (!env || !env[0]) return ClearPolicy::Auto;
+        return env[0] == '1' ? ClearPolicy::Generic : ClearPolicy::A2D;
     }();
-    return enabled;
+    return policy;
+}
+
+bool a829_full_clear(const NmRenderPassBeginPayload &rp) {
+    if (rp.render_width * rp.render_height < 2560u * 1440u) return false;
+    const auto full = [&](const NmRenderPassAttachmentDesc &a) {
+        return a.width == rp.render_width && a.height == rp.render_height;
+    };
+    if (rp.has_depth_stencil) {
+        const auto &z = rp.depth_stencil;
+        if (!full(z) || (z.pixel_format != NM_FMT_DEPTH16_UNORM && z.pixel_format != NM_FMT_DEPTH32_FLOAT))
+            return false;
+    }
+    for (uint32_t i = 0; i < rp.color_count; ++i) {
+        const auto &a = rp.colors[i];
+        if (a.pixel_format == NM_FMT_NONE) continue;
+        if (!full(a)) return false;
+        if (a.load_action != NM_LOAD_ACTION_CLEAR) continue;
+        if (a.layout != NM_LAYOUT_UBWC_4) return false;
+        switch (a.pixel_format) {
+            case NM_FMT_RGBA8_UNORM:
+            case NM_FMT_RGBA16_FLOAT:
+            case NM_FMT_RGB10A2_UNORM:
+            case NM_FMT_RG11B10_FLOAT:
+                break;
+            case NM_FMT_R32_UINT:
+                if (a.clear_value[0] != 0u) return false;
+                break;
+            default: return false;
+        }
+    }
+    return true;
 }
 }  // namespace
 
@@ -1102,7 +1131,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     };
 
     // Which Clear aspects take the hardware generic clear (emitted after RM6_DIRECT_RENDER below); the
-    // A2D clears that follow skip them. Word off (or any A7XX / non-A840 stream): none, so nothing below changes.
+    // A2D clears that follow skip them. An explicit zero keeps all aspects on A2D.
     // A layered pass (renderTargetArrayLength) clears every layer. The first A2D clear of an attachment sets all state;
     // the others only move the destination.
     const uint32_t clear_layers = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved, 2048u) : 1u;
@@ -1120,7 +1149,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         }
         return NM_EMIT_OK;
     };
-    const bool use_generic_clear = a840_generic_clear_enabled() && writer.is_a840() && clear_layers == 1u;
+    const auto clear_mode = clear_policy();
+    const bool use_generic_clear = clear_layers == 1u && writer.is_a840() &&
+        (clear_mode == ClearPolicy::Generic ||
+         (clear_mode == ClearPolicy::Auto && writer.chip_id() == NM_ADRENO829_CHIP_ID &&
+          samples == 1u && !resolve_mask && !sep_stencil && a829_full_clear(pl)));
     bool color_generic[8]{};
     bool any_color_generic = false;
     bool z_generic = false;
@@ -5267,7 +5300,7 @@ extern "C" void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats) {
 
 extern "C" void nm_pm4_a8xx_get_generic_clear_stats(NmPm4GenericClearStats *out_stats) {
     if (!out_stats) return;
-    out_stats->enabled = a840_generic_clear_enabled() ? 1u : 0u;
+    out_stats->enabled = clear_policy() == ClearPolicy::Generic ? 1u : 0u;
     out_stats->reserved = 0u;
     out_stats->hw_clears = nm::pm4_a8xx::g_pm4_generic_clear_hw.load(std::memory_order_relaxed);
     out_stats->fallback_clears = nm::pm4_a8xx::g_pm4_generic_clear_fallback.load(std::memory_order_relaxed);

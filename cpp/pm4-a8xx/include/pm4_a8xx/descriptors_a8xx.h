@@ -94,19 +94,27 @@ NmEmitStatus nm_a8xx_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
  * no array slice offset, depth 1, TILE_ALL off, and the address is the raw GMEM offset (no GMEM base on gen8). */
 void nm_a8xx_texture_descriptor_patch_gmem_read(uint32_t dwords[16], uint32_t gmem_offset, uint32_t tile_pitch_bytes);
 
+/* A829 sampled colour surfaces allocated with the all-tiled layout. */
+NmEmitStatus nm_a829_pack_tiled_rgba8(const NmA740TextureDescParams *params, const uint8_t swizzle_rgba[4],
+                                       float min_lod_clamp, uint32_t out_dwords[16]);
+
 /* Per-chip routing used by the front end: gen8 chips get the A8XX encodings, every other chip the
  * pm4-a740 packers unchanged. */
 static inline NmEmitStatus nm_chip_pack_texture_descriptor_ex(uint32_t chip_id, const NmA740TextureDescParams *params,
                                                               const uint8_t swizzle_rgba[4], float min_lod_clamp,
                                                               uint32_t out_dwords[16]) {
+    if (chip_id == NM_ADRENO829_CHIP_ID && params && params->layout == NM_LAYOUT_TILED_6_3 &&
+        params->pixel_format == NM_FMT_RGBA8_UNORM &&
+        (params->tex_type == NM_A740_TEX_3D || params->mip_levels > 1u)) {
+        return nm_a829_pack_tiled_rgba8(params, swizzle_rgba, min_lod_clamp, out_dwords);
+    }
     return nm_chip_is_gen8(chip_id)
         ? nm_a8xx_pack_texture_descriptor_ex(params, swizzle_rgba, min_lod_clamp, out_dwords)
         : nm_a740_pack_texture_descriptor_ex(params, swizzle_rgba, min_lod_clamp, out_dwords);
 }
 static inline NmEmitStatus nm_chip_pack_texture_descriptor(uint32_t chip_id, const NmA740TextureDescParams *params,
                                                            uint32_t out_dwords[16]) {
-    return nm_chip_is_gen8(chip_id) ? nm_a8xx_pack_texture_descriptor(params, out_dwords)
-                                    : nm_a740_pack_texture_descriptor(params, out_dwords);
+    return nm_chip_pack_texture_descriptor_ex(chip_id, params, NULL, 0.0f, out_dwords);
 }
 static inline NmEmitStatus nm_chip_pack_null_texture_descriptor(uint32_t chip_id, uint32_t out_dwords[16]) {
     return nm_chip_is_gen8(chip_id) ? nm_a8xx_pack_null_texture_descriptor(out_dwords)

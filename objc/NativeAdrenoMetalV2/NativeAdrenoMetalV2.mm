@@ -21545,6 +21545,27 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
     return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
 }
 
+// The A829 all-tiled descriptor covers owned, sampled-only RGBA8.
+// A shared image may cost more to upload than it saves over its lifetime,
+// so keep the CPU-visible path and volume experiment opt-in.
+static BOOL nm_v2_a829_sample_tiled(MTLTextureDescriptor *desc, uint16_t fmt) {
+    if (fmt != NM_FMT_RGBA8_UNORM || !desc.allowGPUOptimizedContents ||
+        desc.usage != MTLTextureUsageShaderRead || desc.sampleCount != 1 ||
+        desc.arrayLength != 1 || desc.width < 16 || desc.height < 16 ||
+        (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeShared))
+        return NO;
+    if (desc.textureType == MTLTextureType3D && desc.mipmapLevelCount == 1) {
+        static const bool volumes = [] {
+            const char *e = getenv("NATIVE_METAL_DISABLE_3D_TILED");
+            return e && !strcmp(e, "0");
+        }();
+        return volumes && desc.depth > 0 && desc.depth <= 2048;
+    }
+    if (desc.textureType != MTLTextureType2D || desc.mipmapLevelCount < 2 || desc.mipmapLevelCount > 15 ||
+        !(std::max(desc.width, desc.height) >> (desc.mipmapLevelCount - 1))) return NO;
+    return nm_v2_tiled63_mips_enabled(NM_ADRENO829_CHIP_ID);
+}
+
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
     if (nm_chip_is_gen8(nm_v2_desc_chip())) return NO;   // gen8 has its own, see nm_v2_a840_ubwc_mip_enabled
     static const BOOL sEnable = []() {
@@ -47638,7 +47659,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         NmV2LinearMipLayout mipLayout{};
         uint16_t chosenLayout = NM_LAYOUT_LINEAR;
         int32_t mrc = NM_V2_ERR_UNSUPPORTED;
-        if (nm_v2_tiled63_mips_enabled(chipId) &&
+        const BOOL tileChain = chipId == NM_ADRENO829_CHIP_ID
+            ? nm_v2_a829_sample_tiled(desc, fmt) : nm_v2_tiled63_mips_enabled(chipId);
+        if (tileChain &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             (desc.width >= 16 || desc.height >= 16) &&
             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
@@ -47700,7 +47723,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // v268: Single-mip 3D color textures >= 16x16 use TILE6_3 (TILE_ALL) macrotile layout
     // so trilinear saml.3d raymarch fetches get 2D spatial cache locality per Z-slice!
     if (is3D && !isDepthStencil && sampleCount == 1 && mips == 1 &&
-        nm_v2_tiled63_3d_enabled() &&
+        (chipId == NM_ADRENO829_CHIP_ID ? nm_v2_a829_sample_tiled(desc, fmt) : nm_v2_tiled63_3d_enabled()) &&
         desc.width >= 16 && desc.height >= 16 && layers <= 2048 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
         NmA740Tiled63Layout tiled{};
@@ -47743,6 +47766,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // stay on the fast linear small-slab path below.
     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
     if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
+        (chipId != NM_ADRENO829_CHIP_ID || desc.allowGPUOptimizedContents) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         desc.width >= 16 && desc.height >= 16 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
