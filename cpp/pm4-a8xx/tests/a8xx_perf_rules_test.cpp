@@ -4295,6 +4295,20 @@ void test_profiler(bool prof_on) {
         NmPm4PassProfileEntry entries[64]{};
         uint32_t total_slots = 0xFFFFFFFFu, b_start = 0xFFFFFFFFu, b_end = 0xFFFFFFFFu;
         const uint32_t n = nm_pm4_a8xx_profile_take(entries, 64, &total_slots, &b_start, &b_end);
+        static_assert(sizeof(NmPm4A8xxPassDetail) == 128);
+        const auto *detail = nm_pm4_a8xx_profile_details(n);
+        CHECK((detail != nullptr) == (n > 0), "profile details must match exactly one captured batch");
+        CHECK(!nm_pm4_a8xx_profile_details(n + 1), "profile details must reject stale counts");
+        const char *mode = std::getenv("NATIVE_METAL_PROFILE_PASSES");
+        const bool diagnose = mode && std::strcmp(mode, "diagnose") == 0;
+        for (uint32_t i = 0; detail && i < n; ++i) {
+            if (entries[i].kind == 2u && diagnose) {
+                CHECK(detail[i].setup_slot > b_start && detail[i].setup_slot < entries[i].ts_start_slot,
+                      "setup stamp must precede sysmem draws");
+            } else {
+                CHECK(detail[i].setup_slot == UINT32_MAX, "unexpected setup measurement");
+            }
+        }
         // CP_REG_TO_MEM timestamp writes to the armed BO, in slot order.
         std::vector<uint64_t> ts_dsts;
         for (size_t i = 0; i < words.size();) {

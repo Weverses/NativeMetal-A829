@@ -36,6 +36,7 @@ RULES = [
     ("profext-on", "NATIVE_METAL_PROFILE_PASSES_EXT=1"),
     ("profext-off", ""),
     ("prof-on", "NATIVE_METAL_PROFILE_PASSES_EXT=1"),
+    ("prof-on", "NATIVE_METAL_PROFILE_PASSES=diagnose"),
     ("ccuguard-on", ""),
     ("ccuguard-off", "NATIVE_METAL_DISABLE_CCU_GUARD=1"),
     ("genclear-off", ""),
