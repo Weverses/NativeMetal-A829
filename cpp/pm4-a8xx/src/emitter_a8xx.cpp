@@ -1498,7 +1498,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     const uint32_t fbd_mode = a840_fb_fetch_drain_mode();
     static const bool sReuseFbBarrier = []() {
         const char *v = std::getenv("NATIVE_METAL_A829_FBD_REUSE");
-        return v && std::strcmp(v, "1") == 0;
+        return !v || std::strcmp(v, "0") != 0;
     }();
     // Whether a draw of an emitted (not GMEM-recorded) Adreno 840 sysmem pass waits behind the
     // framebuffer-fetch drain: mode 1, the bound pipeline reads the pass's attachments; mode 2, the pass has any
@@ -2097,7 +2097,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 pstate.pipe_bound = true;
                 pstate.pipe_reads_fb = reads_fb;
-                if (pstate.scope_fetch) {
+                if (pstate.scope_fetch || t_prof.render()) {
                     const uint32_t reads = (rp_pl.fs_flags >> 8) & 0xff;
                     pstate.pipe_feeds_back = (reads & bound_pipeline(c).output_mask()) != 0;
                 }

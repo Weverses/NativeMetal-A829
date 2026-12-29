@@ -66,7 +66,7 @@
 //        no pass has LRZ, a sysmem pass asked by the planner clears the whole target, every GMEM tile is replayed
 //   fbd-off   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=0
 //   fbd-all   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=2
-//   fbd-ref/fbd-reuse   A829 adjacent barrier cases, with NATIVE_METAL_A829_FBD_REUSE unset/1
+//   fbd-ref/fbd-reuse   A829 adjacent barrier cases, with NATIVE_METAL_A829_FBD_REUSE 0/unset
 //   fbd-spm   the caller has set only NATIVE_METAL_FB_FETCH_SPM=1
 //   vsc-on    only the HW VSC case runs, with no NM_A840_VSC in the environment (default on)
 //   vsc-off   only the HW VSC case runs, with only NM_A840_VSC=0 set (the 95a61eb gen8 stream)
