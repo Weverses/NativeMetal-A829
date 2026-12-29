@@ -61,7 +61,7 @@ def preconditions(s):
 
 def stage(build, directory, receipt, tuning=False):
     files = io.BytesIO()
-    names = list(TUNING) if tuning else [*COMMON, *TABLET, "resize", "views.metal", "borders.metal"]
+    names = [*TUNING, "borders.metal"] if tuning else [*COMMON, *TABLET, "resize", "views.metal", "borders.metal"]
     kit = build / ("tuning" if tuning else "tablet")
     with tarfile.open(fileobj=files, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name in names:

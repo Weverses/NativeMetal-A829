@@ -5582,7 +5582,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             static const bool sLrzPrefix = []() {
                                 const char *v = std::getenv("NATIVE_METAL_A829_LRZ_PREFIX");
-                                return v && std::strcmp(v, "1") == 0;
+                                return !v || std::strcmp(v, "0") != 0;
                             }();
                             // A scoped fetch pass starts with the normal sysmem raster mode.
                             // Never run LRZ under pass-wide feedback ordering or a scheduled replay.

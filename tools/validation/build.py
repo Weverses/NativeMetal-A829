@@ -22,8 +22,11 @@ REFERENCE = {s.stem: s for s in (HERE / "apple7").glob("*.mm")}
 TABLET = {name: HERE / "cases" / (name + ".mm") for name in ("barrier", "corpus", "smoke")}
 
 
-TUNING = {"mrt": COMMON["mrt"], **{n: TOOLS / "nm-gpubench/tests" / (n + ".mm")
-                                  for n in ("fetch_window", "fbd_reuse")}}
+TUNING = {
+    "mrt": COMMON["mrt"], "filters": COMMON["filters"],
+    "fetch_window": TOOLS / "nm-gpubench/tests/fetch_window.mm",
+    "fbd_reuse": TOOLS / "nm-gpubench/tests/fbd_reuse.mm",
+}
 
 
 def sign(path):
@@ -45,8 +48,7 @@ def build_probes(out, tablet, board=None):
         sources["resize"] = board / "tests/desktop_resize.mm"
 
     compile_probes(out, tablet, sources)
-    for path in (HERE / "cases/views.metal", TOOLS / "loops/borders.metal"):
-        shutil.copyfile(path, out / path.name)
+    shutil.copyfile(HERE / "cases/views.metal", out / "views.metal")
 
 
 def compile_probes(out, tablet, sources):
@@ -73,3 +75,5 @@ def compile_probes(out, tablet, sources):
 
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         list(pool.map(compile_one, sources.items()))
+    if "filters" in sources:
+        shutil.copyfile(TOOLS / "loops/borders.metal", out / "borders.metal")
