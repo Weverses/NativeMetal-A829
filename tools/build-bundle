@@ -232,6 +232,10 @@ step_objects() {
     # front end: Core Foundation's rules for exceptions, and plain calls of objc_msgSend, whose stubs the pointer signing step does not know
     local objc=(-fobjc-arc -fno-objc-exceptions -fno-objc-arc-exceptions -fno-objc-msgsend-selector-stubs "-DNM_V2_BUNDLE_NAME=$NAME" -Wno-deprecated-declarations
         -Iobjc/NativeAdrenoMetalV2 -Icpp/air-to-nir/include)
+    # Some 27.0 SDKs define __MAC_27_0 but predate this Metal typedef.
+    if ! printf '#import <Metal/Metal.h>\nMTLForwardProgressUsage probe;\n' | "$CXX" -isysroot "$SDK" -x objective-c++ -fsyntax-only - 2>/dev/null; then
+        objc+=(-DNM_SDK_NO_FORWARD_PROGRESS_USAGE)
+    fi
     { # one script for each source, so that xargs can run them side by side
         for f in cpp/pm4-a740/src/*.cpp; do quoted "$o/pm4_$(basename "$f" .cpp).o" "${cxx[@]}" "${pm4[@]}" -c "$f"; done
         for f in cpp/pm4-a8xx/src/*.cpp cpp/pm4-a830/src/*.cpp; do quoted "$o/pm4a8_$(basename "$f" .cpp).o" "${cxx[@]}" "${pm4[@]}" -c "$f"; done

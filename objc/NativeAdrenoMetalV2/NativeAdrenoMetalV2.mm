@@ -27429,7 +27429,7 @@ static NMV2ComputePipelineReflection *nm_v2_opencl_image_reflection(NSString *na
     _shaderSlab = nil;
 }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
-#if defined(__MAC_27_0)
+#if defined(__MAC_27_0) && !defined(NM_SDK_NO_FORWARD_PROGRESS_USAGE)
 - (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
 #else
 - (NSUInteger)forwardProgressUsage { return 0; }
