@@ -401,6 +401,9 @@ typedef struct NmRenderPassBeginPayload {
 /* A829 fetch pipeline: VS/FS reflection proves no external buffer, texture
  * or vertex bindings. Attachment write and alias checks are still required. */
 #define NM_FS_READONLY_BINDINGS (UINT32_C(1) << 18)
+/* Render pipelines only: complete VS and FS reflection proves no writable
+ * bindings. Does not imply that depth or color attachments are read-only. */
+#define NM_FS_NO_BINDING_WRITES (UINT32_C(1) << 19)
 /* In the box: its rectangles overlap each other (or nobody looked). */
 #define NM_PATH_RECT_OVERLAPS (UINT64_C(1) << 63)
 

@@ -53780,6 +53780,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     const bool noBindingWrites = st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && pso->_hasBindingReflection &&
         !pso->_openGLModeEnabled && !pso->_rwBufSlotMask && !pso->_rwTexSlotMaskLo && !pso->_rwTexSlotMaskHi &&
         !pso->_usesArgbufSlots;
+    if (noBindingWrites) pso->_descTemplate.fs_flags |= NM_FS_NO_BINDING_WRITES;
     // Even a read-only texture could alias another attachment. For repeated
     // framebuffer fetch, require the attachments to be the only resource inputs.
     if (noBindingWrites && pso->_fsFbFetchMask && !pso->_usesBufferVaTable && !attrCount &&
