@@ -826,25 +826,16 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
 }
 
 NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count) {
-    // Drop NM_PM4_GEN7_ONLY(...) slots ({ .reg = 0 }) before packing the bunch.
-    bool any_zero = false;
-    for (size_t i = 0; reg_vals && i < count; ++i) any_zero |= (reg_vals[i].first == 0u);
-    if (any_zero) {
-        std::vector<std::pair<uint32_t, uint32_t>> kept;
-        kept.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            if (reg_vals[i].first != 0u) kept.push_back(reg_vals[i]);
-        }
-        if (kept.empty()) return NM_EMIT_OK;
-        return emit_context_reg_bunch(kept.data(), kept.size());
-    }
-    if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
+    if (!reg_vals || count == 0) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    // Size the packet by live slots, without allocating a temporary vector.
+    size_t live = 0;
+    for (size_t i = 0; i < count; ++i) live += reg_vals[i].first != 0u;
+    if (!live) return NM_EMIT_OK;
+    if (live > 0x3fffu / 2u) return NM_EMIT_ERR_INVALID_ARGUMENT;
     if (!segment_open_ || batch_.segments.empty()) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
+    const uint32_t total_dwords = 1u + static_cast<uint32_t>(live * 2u);
     auto &seg = batch_.segments.back();
     if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
                           current_segment_ib2_dwords_) > limits_.max_dwords_per_ib) {
@@ -852,6 +843,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     }
     for (size_t i = 0; i < count; ++i) {
         const uint32_t reg = reg_vals[i].first;
+        if (!reg) continue;
         // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
         // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
         if (reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u) {
@@ -859,12 +851,13 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
         }
     }
     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
-                                      static_cast<uint16_t>(count * 2u));
+                                      static_cast<uint16_t>(live * 2u));
     const size_t base = batch_.words.size();
     batch_.words.resize(base + total_dwords);
     uint32_t *dst = batch_.words.data() + base;
     *dst++ = hdr;
     for (size_t i = 0; i < count; ++i) {
+        if (!reg_vals[i].first) continue;
         *dst++ = reg_vals[i].first;
         *dst++ = reg_vals[i].second;
     }

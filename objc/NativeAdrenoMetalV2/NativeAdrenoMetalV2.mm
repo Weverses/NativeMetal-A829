@@ -1651,6 +1651,18 @@ static inline BOOL nm_v2_desc_page_align_enabled(void) {
     return sEnabled;
 }
 
+#include "DescriptorBlock.hpp"
+static_assert(NMDescBlock::kSlotBytes == NM_A740_BINDLESS_DESC_BYTES);
+static_assert(NM_A740_SLOT_BUFFER_BASE == 0u && NM_A740_SLOT_TEXTURE_BASE == 32u && NM_A740_SLOT_SAMPLER_BASE == 160u);
+static_assert(NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX <= NMDescBlock::kTableSlots);
+static inline BOOL nm_v2_desc_blocks_enabled(void) {
+    static const BOOL sEnabled = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_DESC_BLOCKS");
+        return (e && e[0] != '\0' && e[0] != '0') ? NO : YES;
+    }();
+    return sEnabled;
+}
+
 static inline BOOL nm_v2_disable_bindless_skip(void) {
     static const BOOL sDisabled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_BINDLESS_SKIP");
@@ -15404,6 +15416,10 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint64_t _descArenaOffset;
     BOOL _descArenaMarkedForBatch;
     os_unfair_lock _cbArenaLocalLock;
+    __unsafe_unretained NMV2TransientBO *_cbDescBlockChunk;   // holds the block that tables with known slots share
+    uint64_t _cbDescBlockOffset;
+    uint32_t _cbDescBlockRefills;
+    NMDescBlock _cbDescBlock;
     __unsafe_unretained NMV2TransientBO *_cbDataLocalChunk;
     uint64_t _cbDataLocalCur;
     uint64_t _cbDataLocalEnd;
@@ -28728,6 +28744,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                     cand->_cbDataLocalCur = 0ULL;
                     cand->_cbDataLocalEnd = 0ULL;
                     cand->_cbDescLocalChunk = nil;
+                    cand->_cbDescBlockChunk = nil;
                     cand->_cbDescLocalCur = 0ULL;
                     cand->_cbDescLocalEnd = 0ULL;
                     os_unfair_lock_unlock(&cand->_cbArenaLocalLock);
@@ -30574,6 +30591,44 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (outOffset) *outOffset = off;
     return YES;
 }
+// A bindless table whose slots are known (`used`, none at or above `span`), in the holes between this command buffer's other
+// tables. The slots are not cleared.
+static BOOL nm_v2_cb_desc_table(
+    __unsafe_unretained NMV2CommandBuffer *cb,
+    const uint64_t used[4],
+    uint32_t span,
+    __unsafe_unretained NMV2TransientBO **outChunk,
+    uint64_t *outOffset) {
+    uint32_t base = 0u;
+    __unsafe_unretained NMV2TransientBO *cached = nil;
+    os_unfair_lock_lock(&cb->_cbArenaLocalLock);
+    if (cb->_cbDescBlockChunk && cb->_cbDescBlock.place(used, span, &base)) {
+        cached = cb->_cbDescBlockChunk;
+        *outOffset = cb->_cbDescBlockOffset + (uint64_t)base * NMDescBlock::kSlotBytes;
+    }
+    const BOOL first = cb->_cbDescBlockRefills == 0u;
+    os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
+    if (cached) {
+        *outChunk = cached;
+        return YES;
+    }
+    const uint32_t slots = first ? NMDescBlock::kMaxSlots / 4u : NMDescBlock::kMaxSlots;
+    uint64_t off = 0;
+    __unsafe_unretained NMV2TransientBO *chunk = nil;
+    if (!nm_v2_cb_desc_arena_slice_fast(cb, slots * NMDescBlock::kSlotBytes, NO, &chunk, &off))
+        return NO;
+    os_unfair_lock_lock(&cb->_cbArenaLocalLock);
+    cb->_cbDescBlock.reset(slots);
+    cb->_cbDescBlockOffset = off;
+    ++cb->_cbDescBlockRefills;
+    const bool placed = cb->_cbDescBlock.place(used, span, &base);
+    cb->_cbDescBlockChunk = (!cb->_committedFlag && !cb->_finished) ? chunk : nil;
+    os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
+    if (!placed) return NO;
+    *outChunk = chunk;
+    *outOffset = off + (uint64_t)base * NMDescBlock::kSlotBytes;
+    return YES;
+}
 - (NMV2TransientBO *)_allocDataArenaSlice:(const void *)initBytes
                                   byteLen:(size_t)byteLen
                                allocBytes:(size_t)allocBytes
@@ -31139,6 +31194,7 @@ static bool nm_v2_gpu_times_on(void) {
         _cbDataLocalCur = 0ULL;
         _cbDataLocalEnd = 0ULL;
         _cbDescLocalChunk = nil;
+        _cbDescBlockChunk = nil;
         _cbDescLocalCur = 0ULL;
         _cbDescLocalEnd = 0ULL;
         os_unfair_lock_unlock(&_cbArenaLocalLock);
@@ -31301,6 +31357,7 @@ static bool nm_v2_gpu_times_on(void) {
         _cbDataLocalCur = 0ULL;
         _cbDataLocalEnd = 0ULL;
         _cbDescLocalChunk = nil;
+        _cbDescBlockChunk = nil;
         _cbDescLocalCur = 0ULL;
         _cbDescLocalEnd = 0ULL;
         os_unfair_lock_unlock(&_cbArenaLocalLock);
@@ -42574,7 +42631,34 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
                  nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
             uint64_t descPoolOff = 0ULL;
             __unsafe_unretained NMV2TransientBO *descPool = nil;
-            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
+            // Only fixed-slot tables. Dynamic mip, compact and argument-buffer slots
+            // have their own packing rules and keep their dedicated slices.
+            if (!zeroInitFull && !hasCompactSlots && !argbufTpPtrCount && !levelTextures.count &&
+                !nm_v2_desc_page_align_enabled() && nm_v2_desc_blocks_enabled() &&
+                _cmdBuf->_deviceState->_devInfo.chip_id == NM_ADRENO829_CHIP_ID) {
+                // Everything the shader can read and everything written below.
+                uint64_t used[4] = {reflSlotMask[0], reflSlotMask[1], reflSlotMask[2], reflSlotMask[3]};
+                used[0] |= (uint64_t)activeBufMask | (usesBufferVaTable ? 1ULL << NM_A740_SLOT_BUF_VA_TABLE : 0ULL) |
+                           (activeTexMaskLo << 32u);
+                used[1] |= (activeTexMaskLo >> 32u) | (activeTexMaskHi << 32u);
+                used[2] |= (activeTexMaskHi >> 32u) | ((uint64_t)activeSampMask << 32u);
+                for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
+                    const uint32_t isSlot = inlineSamps[i].slot;
+                    if (isSlot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
+                        isSlot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
+                        used[isSlot >> 6u] |= 1ULL << (isSlot & 63u);
+                    }
+                }
+                const uint32_t span = (uint32_t)(poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES);
+                if (span < NMDescBlock::kTableSlots) {   // the slice below never covers a slot reflection names past its end
+                    used[span >> 6u] &= (1ULL << (span & 63u)) - 1ULL;
+                    for (uint32_t w = (span >> 6u) + 1u; w < 4u; ++w) used[w] = 0ULL;
+                }
+                (void)nm_v2_cb_desc_table(_cmdBuf, used, span, &descPool, &descPoolOff);
+            }
+            if (!descPool) {
+                (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
+            }
             if (!descPool || !descPool->_res.cpu_ptr) {
                 [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
                 return NO;
