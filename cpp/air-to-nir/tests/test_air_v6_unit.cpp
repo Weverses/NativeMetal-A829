@@ -1506,7 +1506,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     std::string expected_rev = NM_AIR_COMPILER_REVISION;
 #ifdef IR3_HAS_NM_FETCH_LIMIT
     const char *fetch = std::getenv("NM_AIR_FETCH_WINDOW");
-    if (fetch && std::strcmp(fetch, "1") == 0) {
+    const char *tuning = std::getenv("NM_IR3_TUNE");
+    if ((!fetch || std::strcmp(fetch, "0") != 0) && !(tuning && *tuning)) {
         const auto suffix = expected_rev.find("-a750r3-");
         if (suffix == std::string::npos) return false;
         expected_rev.insert(suffix, "-fetch-window10");

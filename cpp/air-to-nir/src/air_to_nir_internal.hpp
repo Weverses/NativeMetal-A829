@@ -58,7 +58,7 @@ inline bool fetch_window_on() {
     static const bool on = [] {
         const char *mode = std::getenv("NM_AIR_FETCH_WINDOW");
         const char *tune = std::getenv("NM_IR3_TUNE");
-        return mode && mode[0] == '1' && !mode[1] && !(tune && tune[0]);
+        return !(mode && mode[0] == '0' && !mode[1]) && !(tune && tune[0]);
     }();
     return on;
 #else

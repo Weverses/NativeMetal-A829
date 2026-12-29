@@ -1,8 +1,9 @@
 # A829 compute fetch-window A/B
 
 Use separate processes with the same bundle and an otherwise identical environment.
-`NM_AIR_FETCH_WINDOW=0` keeps Mesa's eight-fetch preference (default).
-`NM_AIR_FETCH_WINDOW=1` tries ten on fetch-heavy W64 compute shaders.
+`NM_AIR_FETCH_WINDOW=0` keeps Mesa's eight-fetch preference.
+`NM_AIR_FETCH_WINDOW=1` (default) tries ten on fetch-heavy A829 W64 compute shaders
+below half the device's wave capacity. Higher-residency filters retain their original schedule.
 The scheduler changes only the priority of additional producers, not dependencies
 or required waits. The compiler keeps a spill-free trial only if it reduces all
 three: sync flags, estimated stalls and expanded instructions. Neither (sy) nor

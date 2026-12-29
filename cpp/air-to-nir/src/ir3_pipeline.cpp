@@ -14371,7 +14371,11 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
     auto needs_safe_delay = [&](const ir3_shader_variant *variant) {
         return safe_delay_nir && ir3_bin_uses_relgpr_a0(variant->bin, variant->info.sizedwords);
     };
+    // At high residency ready waves can already cover a fetch. Even a
+    // shorter nested filter with fewer waits regressed on real hardware.
+    // Restrict the extra compile to the same half-residency boundary as LICM.
     if (try_fetch && occ_tight_nir && !v->pvtmem_size && v->info.sy > 1 &&
+        nm_waves(v) > 0 && nm_waves(v) < compiler->info->max_waves / 2u &&
         v->info.instrs_per_cat[5] > default_limit && v->info.instrs_count <= kLargeOptimizedInstrs &&
         !needs_safe_delay(v)) {
         auto trial_opts = final_sh_opts;

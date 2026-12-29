@@ -81,6 +81,8 @@ def measure(out, report, directory, prefix, remote):
         elif test == "shader":
             require(not any(a_hits) and all({s.split("fn=")[1].split()[0] for s in records} == {"buf_lags"}
                                             for records in b_hits), "wrong automatic scheduler selections")
+        elif test == "filters":
+            require(not any(a_hits + b_hits), "unexpected scheduling change to a high-residency filter")
         for metric in samples[0]["metrics"]:
             a, b = [median(r["metrics"][metric] for r in samples if r["active"] == mode) for mode in (0, 1)]
             report["metrics"].update({f"{test}.{metric}.A": a, f"{test}.{metric}.B": b,
