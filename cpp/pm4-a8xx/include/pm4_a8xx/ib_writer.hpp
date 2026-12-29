@@ -683,6 +683,7 @@ struct NmSysmemLrzState {
     bool active = false;                 // Pass has valid cleared LRZ buffer bound
     bool valid = false;                  // LRZ contents remain valid for remaining draws in pass
     bool dirty = false;                  // Re-evaluate & emit LRZ regs before next draw
+    bool suspended = false;              // No more LRZ tests, but a proven read-only tail preserves the image
     bool zmode_dirty = false;            // Re-evaluate & emit DEPTH_PLANE_CNTL (EARLY_Z_LATE_Z) before next draw
     bool disable_write_for_rp = false;   // Permanently disable lrz_write for rest of pass
     bool is_gmem_binning = false;        // VSC BINNING_PASS mode: strict Mesa tu_lrz binning write guards (PR #71)
@@ -710,6 +711,8 @@ struct NmSysmemLrzState {
     bool keep_for_next_pass = false;
 };
 
+// Tile and binning bodies must not enable LRZ until its backing slot is known to fit.
+bool lrz_slot_fits(uint32_t chip_id, uint32_t w, uint32_t h, uint32_t slot_bytes);
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
                                    const NmRenderPassBeginPayload &rp,

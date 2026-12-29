@@ -285,6 +285,7 @@ std::atomic<uint64_t> g_pm4_a840_ubwc_passes{0};
 // Sysmem passes begun on the Adreno 840 with hardware LRZ on: a depth target whose LRZ image was cleared for the
 // pass or kept from the pass before.
 std::atomic<uint64_t> g_pm4_a840_lrz_passes{0};
+std::atomic<uint64_t> g_pm4_a829_tail_lrz_seeds{0}, g_pm4_a829_tail_lrz_reuses{0};
 // GMEM passes on the Adreno 840 whose binning pass filled LRZ, and those in which a draw ended the LRZ writes early.
 std::atomic<uint64_t> g_pm4_a840_gmem_lrz_passes{0}, g_pm4_a840_gmem_lrz_stopped{0};
 
@@ -1515,6 +1516,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool binning_only = false;
         NmSysmemLrzState lrz{};
         uint32_t lrz_prefix_end = UINT32_MAX;
+        uint32_t lrz_tail_bind = UINT32_MAX;
         bool pipe_has_a2c_or_sample_shading = false;
         bool pipe_base_late_z = false;
         // An Adreno 840 sysmem pass (set when it begins), whether any of its pipelines reads its
@@ -1564,6 +1566,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     uint64_t batch_a840_compositor_sysmem = 0ULL;
     uint64_t batch_a840_ubwc_passes = 0ULL;
     uint64_t batch_a840_lrz_passes = 0ULL;
+    uint64_t tail_lrz_seeds = 0, tail_lrz_reuses = 0;
     uint64_t batch_a840_gmem_lrz_passes = 0ULL, batch_a840_gmem_lrz_stopped = 0ULL;
     uint64_t batch_a840_fbd_draws = 0ULL;
     uint64_t batch_a840_fbd_fetch_draws = 0ULL;
@@ -1823,18 +1826,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint32_t end = UINT32_MAX, indexed = 0;
         bool bound = false, wrote = false;
     };
+    const auto safe_lrz_shader = [](const BoundPipeline &p) {
+        constexpr uint32_t unsafe = NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_FS_HAS_KILL |
+                                    NM_LINK_FLAG_SAMPLE_SHADING | NM_LINK_FLAG_POST_DEPTH_COVERAGE;
+        return p.has_ext2 && (p.link.flags & NM_LINK_FLAG_FS_NO_SIDE_EFFECTS) && !(p.link.flags & unsafe) &&
+               p.mrt.fs_depth_regid == 0xfcu && p.mrt.fs_smask_regid == 0xfcu &&
+               p.link.fs_stencilref_regid == 0xfcu && !p.ext2.masked_samples &&
+               !(p.ext2.ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_RASTER_DISCARD));
+    };
     auto extend_lrz_prefix = [&](LrzPrefix &scan, uint32_t j, uint32_t clear) {
         const auto &c = commands[j];
         switch (c.opcode) {
         case NM_CMD_BIND_RENDER_PIPELINE: {
             const auto &p = bound_pipeline(c);
-            constexpr uint32_t unsafe = NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_FS_HAS_KILL |
-                                        NM_LINK_FLAG_SAMPLE_SHADING | NM_LINK_FLAG_POST_DEPTH_COVERAGE;
-            if (!p.has_ext2 || (p.pl.fs_flags & 0xff00u) || !(p.link.flags & NM_LINK_FLAG_FS_NO_SIDE_EFFECTS) ||
-                (p.link.flags & unsafe) || p.mrt.fs_depth_regid != 0xfcu || p.mrt.fs_smask_regid != 0xfcu ||
-                p.link.fs_stencilref_regid != 0xfcu || p.ext2.masked_samples ||
-                (p.ext2.ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_RASTER_DISCARD)))
-                return false;
+            if ((p.pl.fs_flags & 0xff00u) || !safe_lrz_shader(p)) return false;
             scan.bound = true;
             break;
         }
@@ -1879,6 +1884,88 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             return false;
         }
         return true;
+    };
+    // Peek only: the GMEM recording can still be discarded for a sysmem fallback.
+    // CLEAR prefers the old image, then a free slot, then LRU. LOAD never allocates.
+    auto lrz_slot_for = [&](const NmRenderPassBeginPayload &rp) -> int32_t {
+        const auto &ds = rp.depth_stencil;
+        const bool reuse = ds.load_action == NM_LOAD_ACTION_LOAD;
+        int32_t free_slot = -1, oldest = 0;
+        const auto *slots = limits.lrz_tracker->slots;
+        for (uint32_t i = 0; i < nm::kPm4LrzSlots; ++i) {
+            const auto &slot = slots[i];
+            if (slot.depth_va == ds.va && (!reuse || (slot.valid && slot.width == rp.render_width &&
+                slot.height == rp.render_height && slot.pixel_format == ds.pixel_format))) return static_cast<int32_t>(i);
+            if (!slot.valid && free_slot < 0) free_slot = static_cast<int32_t>(i);
+            if (slot.last_use_seq < slots[oldest].last_use_seq) oldest = static_cast<int32_t>(i);
+        }
+        return reuse ? -1 : (free_slot >= 0 ? free_slot : oldest);
+    };
+    static const bool sDisableCrossPassLrz = [] {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_CROSS_PASS_LRZ");
+        return e && e[0] && e[0] != '0';
+    }();
+    static const bool sTailLrz = [] {
+        const char *opt = std::getenv("NATIVE_METAL_A829_TAIL_LRZ");
+        const char *legacy = std::getenv("NATIVE_METAL_DISABLE_LRZ_V126");
+        return opt && !std::strcmp(opt, "1") && !(legacy && legacy[0] && legacy[0] != '0');
+    }();
+    // A disjoint final color read is not a depth dependency. Prove the WHOLE
+    // pass before preserving a slot: either opaque monotone CLEAR writes, or
+    // a LOAD with no depth writes (including the final fetch). The latter can
+    // blend freely. As in Turnip tu6_calculate_lrz_state, opposite-direction
+    // read-only tests skip LRZ temporarily without changing the saved direction.
+    auto tail_lrz_ok = [&](const NmRenderPassBeginPayload &rp, uint32_t begin, uint32_t fetch_bind,
+                           uint32_t end, bool binning) {
+        const auto &depth = rp.depth_stencil;
+        const bool reuse = depth.load_action == NM_LOAD_ACTION_LOAD;
+        if (!sTailLrz || !limits.lrz_tracker || sDisableCrossPassLrz ||
+            (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) ||
+            depth.pixel_format != NM_FMT_DEPTH32_FLOAT || depth.store_action != NM_STORE_ACTION_STORE ||
+            (!reuse && depth.load_action != NM_LOAD_ACTION_CLEAR) ||
+            depth.width != rp.render_width || depth.height != rp.render_height ||
+            !lrz_slot_fits(limits.chip_id, depth.width, depth.height, limits.lrz_tracker->slot_bytes)) return false;
+        const int32_t idx = lrz_slot_for(rp);
+        if (idx < 0) return false;
+        const auto &slot = limits.lrz_tracker->slots[idx];
+        if (!slot.lrz_buf_va || (slot.lrz_buf_va & 0xfffu)) return false;
+        const uint32_t clear = reuse ? slot.clear_depth_bits : depth.clear_value[0];
+        if (clear != 0u && clear != 0x3f800000u) return false;
+        const uint8_t dir = clear ? 1u : 2u;
+        if (reuse && slot.prev_dir != dir) return false;
+
+        NmDepthStencilPayload ds{};
+        bool bound = false, tested = false;
+        for (uint32_t j = begin + 1; j < end; ++j) {
+            const auto &c = commands[j];
+            if (c.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+                const auto &p = bound_pipeline(c);
+                if (!safe_lrz_shader(p) || !(p.pl.fs_flags & NM_FS_NO_BINDING_WRITES)) return false;
+                // Binning can reject an EARLIER draw using a later draw's
+                // depth. Don't seed from blended or partial MRT writes there.
+                if (binning && !reuse && j < fetch_bind) {
+                    if (p.output_mask() != pass_color_mask(rp)) return false;
+                    for (uint32_t k = 0; k < rp.color_count; ++k) {
+                        const auto &m = p.mrt.mrts[k];
+                        if (m.blend_enable || (m.color_write_mask & 0xfu) != 0xfu) return false;
+                    }
+                }
+                bound = true;
+            } else if (c.opcode == NM_CMD_SET_DEPTH_STENCIL_STATE) {
+                if (c.payload_bytes < sizeof(ds)) return false;
+                std::memcpy(&ds, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(ds));
+            } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                if (!bound || ((reuse || j > fetch_bind) && ds.depth_write_enable)) return false;
+                if (j > fetch_bind) continue;
+                const auto cmp = ds.depth_compare_func;
+                const bool same = ds.depth_test_enable && (dir == 1u ?
+                    (cmp == NM_COMPARE_LESS || cmp == NM_COMPARE_LESS_EQUAL) :
+                    (cmp == NM_COMPARE_GREATER || cmp == NM_COMPARE_GREATER_EQUAL));
+                if (!reuse && (!same || !ds.depth_write_enable)) return false;
+                tested |= same;
+            }
+        }
+        return tested;
     };
     uint32_t active_sysmem_resolve_mask = 0u;
     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
@@ -2065,6 +2152,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (c.payload_bytes < sizeof(NmRenderPipelinePayload)) {
                     return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_payload_bytes", c.payload_bytes,
                                               sizeof(NmRenderPipelinePayload));
+                }
+                if (idx == pstate.lrz_tail_bind && pstate.lrz.active) {
+                    // Disable both units before the input attachment bind, in
+                    // sysmem, binning and tile replay. Keep metadata for END.
+                    if (!record_only) {
+                        rs = dst_writer.ensure_budget(6u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                        if (rs != NM_EMIT_OK) return rs;
+                    }
+                    pstate.lrz.suspended = true;
+                    pstate.lrz.dirty = true;
+                    rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
+                    if (rs != NM_EMIT_OK) return rs;
                 }
                 const uint64_t sds_va = c.inline_args[2];
                 const uint64_t sds_dw_raw = c.inline_args[3];
@@ -3808,10 +3907,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // into lrz_tracker; actual tracker mutation happens only after committing to
                         // GMEM below). Gen8 only behind NM_A840_GMEM_LRZ (default on); CLEAR takes a
                         // fresh slot, LOAD only reuses a valid cross-pass slot. No LOAD-miss enable.
-                        static const bool sDisableCrossPassLrzGmem = []() {
-                            const char *e = getenv("NATIVE_METAL_DISABLE_CROSS_PASS_LRZ");
-                            return e && e[0] != '\0' && e[0] != '0';
-                        }();
+                        const bool gmem_tail_lrz = tail.admit && a840_gmem_lrz_enabled() &&
+                            tail_lrz_ok(rp, ci, tail.fetch_bind, tail.end, true);
                         bool gmem_lrz_eligible = false;
                         bool gmem_lrz_is_reuse = false;
                         int32_t gmem_lrz_reuse_slot = -1;
@@ -3829,29 +3926,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             rp.has_depth_stencil &&
                             rp.depth_stencil.va != 0ULL &&
                             rp.depth_stencil.pixel_format != NM_FMT_STENCIL8 &&
-                            scan_pass_fb_fetch_mask(ci, end_ci) == 0u) {
+                            (gmem_tail_lrz || scan_pass_fb_fetch_mask(ci, end_ci) == 0u)) {
                             const auto &ds = rp.depth_stencil;
                             if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
                                 gmem_lrz_eligible = true;
                             } else if (ds.load_action == NM_LOAD_ACTION_LOAD &&
-                                       !sDisableCrossPassLrzGmem &&
+                                       !sDisableCrossPassLrz &&
                                        (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u) {
-                                for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                    const auto &s = limits.lrz_tracker->slots[si];
-                                    if (s.valid && s.depth_va == ds.va &&
-                                        s.width == rp.render_width && s.height == rp.render_height &&
-                                        s.pixel_format == ds.pixel_format) {
-                                        gmem_lrz_eligible = true;
-                                        gmem_lrz_is_reuse = true;
-                                        gmem_lrz_reuse_slot = static_cast<int32_t>(si);
-                                        gmem_lrz_init_prev_dir = s.prev_dir;
-                                        break;
-                                    }
+                                gmem_lrz_reuse_slot = lrz_slot_for(rp);
+                                if (gmem_lrz_reuse_slot >= 0) {
+                                    gmem_lrz_eligible = gmem_lrz_is_reuse = true;
+                                    gmem_lrz_init_prev_dir = limits.lrz_tracker->slots[gmem_lrz_reuse_slot].prev_dir;
                                 }
                             }
                         }
                         if (gmem_lrz_eligible) {
                             // Tile replay reads LRZ only; the binning pass populates it (below).
+                            if (gmem_tail_lrz) gmem_pstate.lrz_tail_bind = tail.fetch_bind;
                             gmem_pstate.lrz.active = true;
                             gmem_pstate.lrz.valid = true;
                             gmem_pstate.lrz.dirty = true;
@@ -5230,6 +5321,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 bin_pstate.color_mask = pass_color_mask(rp);
                                 bin_pstate.binning_only = true;
                                 if (gmem_lrz_eligible && si == 0u) {
+                                    if (gmem_tail_lrz) bin_pstate.lrz_tail_bind = tail.fetch_bind;
                                     bin_pstate.lrz.active = true;
                                     bin_pstate.lrz.valid = true;
                                     bin_pstate.lrz.dirty = true;
@@ -5458,30 +5550,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (gmem_lrz_eligible && limits.lrz_tracker) {
                                 const auto &ds = rp.depth_stencil;
                                 if (!gmem_lrz_is_reuse) {
-                                    int32_t chosen = -1;
-                                    for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                        if (limits.lrz_tracker->slots[si].depth_va == ds.va) {
-                                            chosen = static_cast<int32_t>(si);
-                                            break;
-                                        }
-                                    }
-                                    if (chosen < 0) {
-                                        for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                            if (!limits.lrz_tracker->slots[si].valid) {
-                                                chosen = static_cast<int32_t>(si);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if (chosen < 0) {
-                                        uint64_t best_seq = UINT64_MAX;
-                                        for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                            if (limits.lrz_tracker->slots[si].last_use_seq < best_seq) {
-                                                best_seq = limits.lrz_tracker->slots[si].last_use_seq;
-                                                chosen = static_cast<int32_t>(si);
-                                            }
-                                        }
-                                    }
+                                    const int32_t chosen = lrz_slot_for(rp);
                                     auto &slot = limits.lrz_tracker->slots[chosen];
                                     st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
                                                                limits.lrz_tracker->slot_bytes, rp,
@@ -5502,7 +5571,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         gmem_lrz_state.tracker_slot = chosen;
                                         gmem_lrz_state.keep_for_next_pass =
                                             run_hw_vsc &&
-                                            !sDisableCrossPassLrzGmem &&
+                                            !sDisableCrossPassLrz &&
                                             (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u &&
                                             (ds.store_action == NM_STORE_ACTION_STORE);
                                     } else {
@@ -5696,6 +5765,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     if (keep_next && lrz_remained_valid) {
                                         slot.valid = 1u;
                                         slot.prev_dir = final_dir;
+                                        if (gmem_tail_lrz) {
+                                            if (gmem_lrz_is_reuse) ++tail_lrz_reuses;
+                                            else ++tail_lrz_seeds;
+                                        }
                                         slot.last_use_seq = ++limits.lrz_tracker->seq;
                                     } else {
                                         slot.valid = 0u;
@@ -5732,6 +5805,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
+                                if (gmem_tail_lrz && gmem_lrz_was_active) pe.flags |= 1u << 13;
                                 pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
                                 pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
                                 pe.ts_start_slot = prof_gmem_start;
@@ -5898,7 +5972,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             constexpr auto depth_cache = ccu.color_ccu_offset - ccu.depth_ccu_offset;
                             const bool compact = sys_end - ci - 1u <= (16u * 1024u) / sizeof(NmCommandRecord);
                             LrzPrefix prefix;
-                            bool inspecting = sLrzPrefix && !sDisableLrz && limits.chip_id == NM_ADRENO829_CHIP_ID &&
+                            const bool sys_tail_lrz = tail.valid && scope_fetch && !scheduled_end && !sDisableLrz &&
+                                tail_lrz_ok(rp, ci, tail.fetch_bind, tail.end, false);
+                            bool inspecting = !sys_tail_lrz && sLrzPrefix && !sDisableLrz && limits.chip_id == NM_ADRENO829_CHIP_ID &&
                                 limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u &&
                                 (scope_fetch || (!sys_fb_raster_order && sys_has_any_barrier)) &&
                                 rp.color_count > 1u && rp.has_depth_stencil && !scheduled_end &&
@@ -5944,7 +6020,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     note_unseen(limits.oq_scratch_token);
                                 }
                             }
-                            if (prefix.end != UINT32_MAX && (compact || prefix.indexed >= 8u)) {
+                            if (sys_tail_lrz) {
+                                cur_pass_state.lrz_tail_bind = tail.fetch_bind;
+                                est_dw += 6u;
+                            } else if (prefix.end != UINT32_MAX && (compact || prefix.indexed >= 8u)) {
                                 cur_pass_state.lrz_prefix_end = prefix.end;
                                 est_dw += 6u;
                             }
@@ -6137,43 +6216,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                     }
-                    // Sysmem hardware LRZ: CLEAR starts a fresh image. Only whole passes
-                    // may reuse the image on LOAD or keep it for a later pass.
-                    static const bool sDisableCrossPassLrz = []() {
-                        const char *e = getenv("NATIVE_METAL_DISABLE_CROSS_PASS_LRZ");
-                        return e && e[0] != '\0' && e[0] != '0';
-                    }();
+                    // A truncated prefix is discarded. A proven read-only
+                    // suffix may retain the image and direction through END.
                     const bool lrz_pass_env_ok =
                         !sDisableLrz && !need_msaa_gmem_clear_prepass &&
-                        ((!sys_fb_raster_order && !sys_has_any_barrier) || cur_pass_state.lrz_prefix_end != UINT32_MAX);
+                        ((!sys_fb_raster_order && !sys_has_any_barrier) || cur_pass_state.lrz_prefix_end != UINT32_MAX ||
+                         cur_pass_state.lrz_tail_bind != UINT32_MAX);
                     if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
                         if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
                             const auto &ds = rp.depth_stencil;
                             if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
-                                int32_t chosen = -1;
-                                for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                    if (limits.lrz_tracker->slots[si].depth_va == ds.va) {
-                                        chosen = static_cast<int32_t>(si);
-                                        break;
-                                    }
-                                }
-                                if (chosen < 0) {
-                                    for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                        if (!limits.lrz_tracker->slots[si].valid) {
-                                            chosen = static_cast<int32_t>(si);
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (chosen < 0) {
-                                    uint64_t best_seq = UINT64_MAX;
-                                    for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                        if (limits.lrz_tracker->slots[si].last_use_seq < best_seq) {
-                                            best_seq = limits.lrz_tracker->slots[si].last_use_seq;
-                                            chosen = static_cast<int32_t>(si);
-                                        }
-                                    }
-                                }
+                                const int32_t chosen = lrz_slot_for(rp);
                                 auto &slot = limits.lrz_tracker->slots[chosen];
                                 st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
                                                            limits.lrz_tracker->slot_bytes, rp,
@@ -6201,16 +6254,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             } else if (ds.load_action == NM_LOAD_ACTION_LOAD &&
                                        !sDisableCrossPassLrz &&
                                        (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u) {
-                                int32_t found = -1;
-                                for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
-                                    const auto &s = limits.lrz_tracker->slots[si];
-                                    if (s.valid && s.depth_va == ds.va &&
-                                        s.width == rp.render_width && s.height == rp.render_height &&
-                                        s.pixel_format == ds.pixel_format) {
-                                        found = static_cast<int32_t>(si);
-                                        break;
-                                    }
-                                }
+                                const int32_t found = lrz_slot_for(rp);
                                 if (found >= 0) {
                                     auto &slot = limits.lrz_tracker->slots[found];
                                     st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
@@ -6222,7 +6266,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         cur_pass_state.lrz.prev_dir = slot.prev_dir;
                                         // Per Mesa tu_lrz_begin_renderpass (tu_lrz.cc:418), disable_write_for_rp
                                         // is scoped per render pass rather than carried across passes.
-                                        cur_pass_state.lrz.disable_write_for_rp = false;
+                                        cur_pass_state.lrz.disable_write_for_rp = cur_pass_state.lrz_tail_bind != UINT32_MAX;
                                         cur_pass_state.lrz.color_written_with_z_test = false;
                                         cur_pass_state.lrz.tracker_slot = found;
                                         cur_pass_state.lrz.keep_for_next_pass = (ds.store_action == NM_STORE_ACTION_STORE);
@@ -6249,6 +6293,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // emit_sysmem_lrz_end clears active; capture it at begin.
                         if (cur_pass_state.lrz.active) {
                             t_prof.entries.back().flags |= 1u << 1;
+                            if (cur_pass_state.lrz_tail_bind != UINT32_MAX) t_prof.entries.back().flags |= 1u << 13;
                         } else if (rp.has_depth_stencil) {
                             d->lrz_veto = unsigned(sDisableLrz) | (unsigned(sys_fb_raster_order) << 1) |
                                 (unsigned(sys_has_any_barrier) << 2) | (unsigned(need_msaa_gmem_clear_prepass) << 3) |
@@ -6392,6 +6437,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (keep_next && cur_pass_state.lrz.valid) {
                             slot.valid = 1u;
                             slot.prev_dir = cur_pass_state.lrz.prev_dir;
+                            if (cur_pass_state.lrz.suspended) {
+                                if (cur_pass_state.lrz.disable_write_for_rp) ++tail_lrz_reuses;
+                                else ++tail_lrz_seeds;
+                            }
                             slot.disable_write_for_rp = cur_pass_state.lrz.disable_write_for_rp ? 1u : 0u;
                             slot.color_written_with_z_test = cur_pass_state.lrz.color_written_with_z_test ? 1u : 0u;
                         } else {
@@ -9026,6 +9075,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         if (batch_a840_ubwc_passes > 0ULL) {
             g_pm4_a840_ubwc_passes.fetch_add(batch_a840_ubwc_passes, std::memory_order_relaxed);
         }
+        if (tail_lrz_seeds) g_pm4_a829_tail_lrz_seeds.fetch_add(tail_lrz_seeds, std::memory_order_relaxed);
+        if (tail_lrz_reuses) g_pm4_a829_tail_lrz_reuses.fetch_add(tail_lrz_reuses, std::memory_order_relaxed);
         if (batch_a840_lrz_passes > 0ULL) {
             g_pm4_a840_lrz_passes.fetch_add(batch_a840_lrz_passes, std::memory_order_relaxed);
         }
@@ -9690,6 +9741,8 @@ void nm_pm4_a8xx_reset_pass_emit_stats(void) {
     nm::pm4_a8xx::g_pm4_a840_compositor_sysmem.store(0ULL, std::memory_order_relaxed);
     nm::pm4_a8xx::g_pm4_a840_ubwc_passes.store(0ULL, std::memory_order_relaxed);
     nm::pm4_a8xx::g_pm4_a840_lrz_passes.store(0ULL, std::memory_order_relaxed);
+    nm::pm4_a8xx::g_pm4_a829_tail_lrz_seeds.store(0ULL, std::memory_order_relaxed);
+    nm::pm4_a8xx::g_pm4_a829_tail_lrz_reuses.store(0ULL, std::memory_order_relaxed);
     nm::pm4_a8xx::g_pm4_a840_gmem_lrz_passes.store(0ULL, std::memory_order_relaxed);
     nm::pm4_a8xx::g_pm4_a840_gmem_lrz_stopped.store(0ULL, std::memory_order_relaxed);
     nm::pm4_a8xx::g_pm4_a840_fbd_draws.store(0ULL, std::memory_order_relaxed);
@@ -9748,6 +9801,14 @@ uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void) {
 
 uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void) {
     return nm::pm4_a8xx::g_pm4_a840_lrz_passes.load(std::memory_order_relaxed);
+}
+
+uint64_t nm_pm4_a8xx_get_a829_tail_lrz_seeds(void) {
+    return nm::pm4_a8xx::g_pm4_a829_tail_lrz_seeds.load(std::memory_order_relaxed);
+}
+
+uint64_t nm_pm4_a8xx_get_a829_tail_lrz_reuses(void) {
+    return nm::pm4_a8xx::g_pm4_a829_tail_lrz_reuses.load(std::memory_order_relaxed);
 }
 
 uint64_t nm_pm4_a8xx_get_a840_gmem_lrz_passes(void) {

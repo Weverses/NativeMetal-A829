@@ -94,6 +94,10 @@ uint64_t nm_pm4_a8xx_get_a840_compositor_sysmem(void);
 uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void);
 /* Sysmem passes begun on the Adreno 840 with hardware LRZ on (0 with NATIVE_METAL_DISABLE_LRZ=1). */
 uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void);
+/* A829 final input attachment: completed CLEAR producers and read-only LOAD
+ * consumers with preserved LRZ. Reset by nm_pm4_a8xx_reset_pass_emit_stats. */
+uint64_t nm_pm4_a8xx_get_a829_tail_lrz_seeds(void);
+uint64_t nm_pm4_a8xx_get_a829_tail_lrz_reuses(void);
 /* GMEM passes on the Adreno 840 whose binning pass filled LRZ (0 with NM_A840_GMEM_LRZ=0), and how many of them had a
  * draw after which LRZ is not written any more (see-through, not all colour written, stencil test: sysmem_3d.cpp). */
 uint64_t nm_pm4_a8xx_get_a840_gmem_lrz_passes(void);

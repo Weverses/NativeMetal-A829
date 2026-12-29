@@ -2012,11 +2012,12 @@ struct TablePass {
     uint32_t barrier_before = UINT32_MAX;
     bool raster_feedback = false, depth_load = false, combined_stencil = false;
     uint32_t index_count = 0;
+    uint32_t tail_mrt = 0; // 3 or 6: D32, one disjoint final fetch and its automatic dependency
 };
 std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear, TablePass pass = {}) {
-    constexpr uint32_t W = 3392, H = 2400;
+    const uint32_t W = pass.tail_mrt ? 3840 : 3392, H = pass.tail_mrt ? 2160 : 2400;
     constexpr uint64_t kColor2Va = 0x0000000130000000ULL;
-    const uint16_t dfmt = pass.sysmem && !pass.combined_stencil ? NM_FMT_DEPTH32_FLOAT : NM_FMT_DEPTH32_FLOAT_STENCIL8;
+    const uint16_t dfmt = (pass.sysmem || pass.tail_mrt) && !pass.combined_stencil ? NM_FMT_DEPTH32_FLOAT : NM_FMT_DEPTH32_FLOAT_STENCIL8;
     NmA740Tiled63Layout dl{};
     CHECK(nm_a740_compute_tiled63_layout(W, H, dfmt, 1, 1, &dl) == NM_EMIT_OK, "depth-stencil layout");
     std::vector<NmResourceDescriptor> ress = {
@@ -2038,7 +2039,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     };
     NmRenderPassBeginPayload rp{};
     rp.render_mode = pass.sysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
-    rp.color_count = 2;
+    rp.color_count = pass.tail_mrt ? pass.tail_mrt : 2;
     rp.sample_count = 1;
     rp.render_width = W;
     rp.render_height = H;
@@ -2054,6 +2055,15 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
     rp.colors[1] = rp.colors[0];
     rp.colors[1].va = kColor2Va;
+    for (uint32_t i = 2; i < rp.color_count; ++i) {
+        rp.colors[i] = rp.colors[0];
+        rp.colors[i].va = 0x160000000ULL + i * 0x4000000ULL;
+        auto extra = ress[0];
+        extra.token.id = 8 + i;
+        extra.gpu_addr.va = rp.colors[i].va;
+        ress.insert(ress.begin() + i + 1u, extra);
+    }
+    const uint32_t shaders = rp.color_count + 1;
     rp.has_depth_stencil = 1;
     rp.depth_stencil.va = kDepthVa;
     rp.depth_stencil.size_bytes = dl.total_bo_bytes;
@@ -2082,6 +2092,21 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
         if (k == TableDraw::Discard) p.link.flags |= NM_LINK_FLAG_FS_HAS_KILL;
         if (k == TableDraw::ReadsPicture) p.pl.fs_flags |= (1u << 8);
         if (k == TableDraw::NoSample) p.ext2.masked_samples = 1u;
+        if (pass.tail_mrt) {
+            p.pl.fs_flags |= NM_FS_NO_BINDING_WRITES;
+            if (k == TableDraw::NoColour) p.pl.fs_flags &= ~NM_FS_NO_BINDING_WRITES;
+            p.link.flags |= NM_LINK_FLAG_FS_NO_SIDE_EFFECTS;
+            p.mrt.mrt_count = rp.color_count;
+            const bool lighting = k == TableDraw::ReadsPicture;
+            if (lighting) p.pl.fs_flags |= (rp.color_count == 3 ? 3u : 39u) << 8;
+            for (uint32_t i = 0; i < rp.color_count; ++i) {
+                auto &m = p.mrt.mrts[i];
+                m = p.mrt.mrts[0];
+                m.ps_output_regid = 4u * i;
+                m.color_write_mask = lighting ? (i == (rp.color_count == 3 ? 2u : 4u) ? 15u : 0u) : mask;
+            }
+            p.pl.color_write_mask = p.mrt.mrts[0].color_write_mask;
+        }
         pipe_off[k] = push(&p.pl, sizeof(p.pl));
         push(&p.mrt, sizeof(p.mrt));
         push(&p.link, sizeof(p.link));
@@ -2112,20 +2137,22 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     };
     {
         NmCommandRecord &c = cmd(NM_CMD_BEGIN_PASS, rp_off, sizeof(rp));
-        c.resource_count = 3;
+        c.resource_count = shaders;
         if (pass.raster_feedback) c.inline_args[2] |= NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK;
         c.inline_args[0] = 1;
         c.inline_args[1] = 1;
         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
         rels.push_back(NmRelocEntry{0, 1, 0, kColor2Va, 2, 0});
         rels.push_back(NmRelocEntry{0, 2, 0, kDepthVa, 2, 0});
+        for (uint32_t i = 2; i < rp.color_count; ++i)
+            rels.push_back(NmRelocEntry{0, i + 1, 0, rp.colors[i].va, 2, 0});
     }
     std::vector<TableDraw> all = draws;
     TableDraw idle;                 // fills the pass up to 20 draws, so that no few-draw rule takes it off the tile path
     idle.pipe = TableDraw::NoColour;
     idle.zwrite = false;
     idle.cmp = clear == 0.0f ? NM_COMPARE_GREATER : NM_COMPARE_LESS;
-    while (!pass.sysmem && all.size() < 20u) all.push_back(idle);
+    while (!pass.sysmem && !pass.tail_mrt && all.size() < 20u) all.push_back(idle);
     for (size_t i = 0; i < all.size(); ++i) {
         const TableDraw &d = all[i];
         if (i == pass.barrier_before) {
@@ -2134,10 +2161,10 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
         }
         const uint32_t ci = static_cast<uint32_t>(cmds.size());
         NmCommandRecord &b = cmd(NM_CMD_BIND_RENDER_PIPELINE, pipe_off[d.pipe], pipe_bytes);
-        b.resource_start = 3;
+        b.resource_start = shaders;
         b.resource_count = 2;
-        rels.push_back(NmRelocEntry{ci, 3, 0, kVsVa, 4, 0});
-        rels.push_back(NmRelocEntry{ci, 4, 0, kFsVa, 4, 0});
+        rels.push_back(NmRelocEntry{ci, shaders, 0, kVsVa, 4, 0});
+        rels.push_back(NmRelocEntry{ci, shaders + 1, 0, kFsVa, 4, 0});
         if (i == 0) cmd(NM_CMD_SET_VIEWPORT_SCISSOR, vp_off, sizeof(vp));
         NmDepthStencilPayload ds{};
         ds.depth_test_enable = 1;
@@ -2150,15 +2177,21 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
             ds.stencil_read_write_mask = 0xFFFFFFFFu;
         }
         cmd(NM_CMD_SET_DEPTH_STENCIL_STATE, push(&ds, sizeof(ds)), sizeof(ds));
-        if (pass.index_count) {
+        if (pass.tail_mrt && d.pipe == TableDraw::ReadsPicture) {
+            auto &dep = cmd(NM_CMD_BARRIER, 0, 0);
+            dep.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            dep.inline_args[0] = 1;
+            dep.inline_args[3] = NM_BARRIER_AUTO_FB_FETCH;
+        }
+        if (pass.index_count && d.pipe != TableDraw::ReadsPicture) {
             auto &idx = cmd(NM_CMD_DRAW_INDEXED_PRIMITIVES, 0, 0);
             idx.inline_args[0] = indices;
             idx.inline_args[1] = NM_PRIM_TRIANGLE_STRIP;
             idx.inline_args[2] = (1ULL << 32u) | pass.index_count;
             idx.inline_args[4] = 2u * pass.index_count;
-            idx.resource_start = 5;
+            idx.resource_start = shaders + 2;
             idx.resource_count = 1;
-            rels.push_back({static_cast<uint32_t>(cmds.size() - 1), 5, 0, indices, 1, 0});
+            rels.push_back({static_cast<uint32_t>(cmds.size() - 1), shaders + 2, 0, indices, 1, 0});
             continue;
         }
         NmCommandRecord &c = cmd(NM_CMD_DRAW_PRIMITIVES, 0, 0);
@@ -3722,6 +3755,130 @@ void test_lrz_prefix(bool enabled) {
     check("load", {solid, solid, fetch}, 0, {true, UINT32_MAX, false, true});
     check("short slot", {solid, solid, fetch}, 0, sys, 1, a829, 2u << 20);
     check("A840", {solid, solid, fetch}, 0, sys, 1, NM_ADRENO840_CHIP_ID);
+}
+
+// Follow IB2 calls instead of interpreting texture descriptors as packets.
+// Check the controls at every draw, including the binning copy and each tile.
+void test_lrz_tail(bool enabled, bool tiled) {
+    const uint32_t chip = NM_ADRENO829_CHIP_ID;
+    auto run = [&](const char *name, LrzScratch &lrz, const std::vector<TableDraw> &draws,
+                   float clear, bool load, bool expect, bool explicit_barrier = false) {
+        TablePass pass{.barrier_before = explicit_barrier ? 1u : UINT32_MAX, .depth_load = load,
+                       .index_count = 128, .tail_mrt = load ? 3u : 6u};
+        const auto batch = make_table_batch(draws, clear, pass);
+        auto cfg = live_cfg(chip);
+        cfg.vsc_bo_va = 0x126000000ULL;
+        cfg.vsc_bo_bytes = 8u << 20;
+        cfg.lrz_scratch_va = kLrzVa;
+        cfg.lrz_scratch_bytes = lrz.bytes;
+        cfg.lrz_tracker = &lrz.tracker;
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        nm_pm4_a8xx_profile_arm(0x188000000ULL, 32);
+        NmPm4SegmentedResult r{};
+        const auto st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
+        CHECK(st == NM_EMIT_OK, "%s: emit %d: %s", name, int(st), nm_pm4_a8xx_last_error_detail());
+        if (st != NM_EMIT_OK) return;
+        NmPm4PassProfileEntry entries[8]{};
+        uint32_t slots, start, end;
+        const auto n = nm_pm4_a8xx_profile_take(entries, 8, &slots, &start, &end);
+        const bool want = enabled && expect;
+        CHECK(n && bool(entries[n-1].flags & (1u << 13)) == want, "%s: tail LRZ profile", name);
+        CHECK(nm_pm4_a8xx_get_a829_tail_lrz_seeds() == (want && !load) &&
+              nm_pm4_a8xx_get_a829_tail_lrz_reuses() == (want && load), "%s: seed/reuse counters", name);
+        const auto &slot = lrz.tracker.slots[0];
+        CHECK(!want || (slot.valid && slot.depth_va == kDepthVa && slot.prev_dir == (clear ? 1u : 2u)),
+              "%s: depth image or direction lost", name);
+        if (want || load) {
+            const LrzStream stream({r.words, r.words + r.word_count});
+            CHECK(stream.clears == (want && !load), "%s: unexpected LRZ clear", name);
+            if (want) {
+                CHECK(entries[n-1].kind == (tiled ? 1u : 2u) && bool(entries[n-1].flags & 1u) == tiled,
+                      "%s: wrong render path", name);
+                CHECK(stream.flushes == (tiled ? 2u : 1u) &&
+                      stream.wrote(kRegLrzDepthClear, clear ? 0x3f800000u : 0u), "%s: LRZ flush or clear value", name);
+            }
+            unsigned draw = 0;
+            uint32_t ctrl = 0, ctrl2 = 0, rb = 0;
+            auto walk = [&](auto &self, const uint32_t *words, uint32_t count) -> void {
+                for (uint32_t i = 0; i < count;) {
+                    const auto w = words[i];
+                    if ((w >> 28) == 4u) {
+                        const uint32_t reg = (w >> 8) & 0x3ffffu, len = w & 0x7fu;
+                        for (uint32_t j = 0; j < len; ++j) {
+                            if (reg + j == kRegLrzCntl) ctrl = words[i+1+j];
+                            if (reg + j == kRegLrzCntl2) ctrl2 = words[i+1+j];
+                            if (reg + j == REG_A6XX_RB_LRZ_CNTL) rb = words[i+1+j];
+                        }
+                        i += 1 + len;
+                    } else if ((w >> 28) == 7u) {
+                        const uint32_t op = (w >> 16) & 0x7fu;
+                        if (op == CP_INDIRECT_BUFFER) {
+                            for (uint32_t j = 0; j < r.ib2_patch_count; ++j) {
+                                const auto &p = r.ib2_patches[j];
+                                if (p.ib1_word_offset == i+1) self(self, r.ib2_words + p.ib2_word_offset, p.ib2_word_count);
+                            }
+                        } else if (is_draw_op(op)) {
+                            const auto &d = draws[draw % draws.size()];
+                            const bool same = clear ? d.cmp == NM_COMPARE_LESS : d.cmp == NM_COMPARE_GREATER;
+                            const bool active = want && same && d.pipe != TableDraw::ReadsPicture;
+                            const bool write = active && !load && (!tiled || draw < draws.size());
+                            CHECK(active ? (ctrl & A8XX_GRAS_LRZ_CNTL_ENABLE) && ctrl2 && rb &&
+                                      bool(ctrl & A8XX_GRAS_LRZ_CNTL_GREATER) == !clear &&
+                                      bool(ctrl & A8XX_GRAS_LRZ_CNTL_LRZ_WRITE) == write &&
+                                      (!load || !(ctrl & A8XX_GRAS_LRZ_CNTL_DIR_WRITE)) : !(ctrl || ctrl2 || rb),
+                                  "%s: draw %u ctrl=%x ctrl2=%x rb=%x", name, draw, ctrl, ctrl2, rb);
+                            ++draw;
+                        }
+                        i += 1 + (w & 0x3fffu);
+                    } else ++i;
+                }
+            };
+            walk(walk, r.words, r.word_count);
+            CHECK(draw && !(draw % draws.size()) && (!want || (draw > draws.size()) == tiled),
+                  "%s: missing draws (%u)", name, draw);
+        }
+        nm_pm4_a8xx_result_free(&r);
+    };
+    for (float clear : {1.f, 0.f}) {
+        TableDraw write, fetch;
+        write.cmp = clear ? NM_COMPARE_LESS : NM_COMPARE_GREATER;
+        fetch.pipe = TableDraw::ReadsPicture;
+        fetch.zwrite = false;
+        fetch.cmp = write.cmp; // matching compare: only suspension can disable LRZ here
+        TableDraw blend = write;
+        blend.pipe = TableDraw::Blend;
+        blend.zwrite = false;
+        TableDraw opposite = blend;
+        opposite.cmp = clear ? NM_COMPARE_GREATER : NM_COMPARE_LESS;
+        LrzScratch seed(4u << 20);
+        run("six-target seed", seed, {write, write, write, fetch}, clear, false, true);
+        auto retained = seed;
+        run("mixed read-only load", retained, {blend, opposite, blend, fetch}, clear, true, true);
+        run("second load", retained, {blend, blend, blend, fetch}, clear, true, true);
+        auto reject = [&](const char *name, LrzScratch lrz, TableDraw bad, TableDraw final, bool barrier = false) {
+            run(name, lrz, {blend, bad, blend, final}, clear, true, false, barrier);
+        };
+        reject("load writes depth", seed, write, fetch);
+        auto bad = blend;
+        bad.pipe = TableDraw::Discard;
+        reject("discard", seed, bad, fetch);
+        bad.pipe = TableDraw::NoColour;
+        reject("unknown UAV access", seed, bad, fetch);
+        reject("extra barrier", seed, blend, fetch, true);
+        auto stale = seed;
+        stale.tracker.slots[0].prev_dir = 0;
+        reject("direction unknown", stale, blend, fetch);
+        stale = seed;
+        stale.tracker.slots[0].width++;
+        reject("wrong width", stale, blend, fetch);
+        stale = seed;
+        stale.tracker.slot_bytes = 0x2000;
+        reject("undersized slot", stale, blend, fetch);
+        fetch.zwrite = true;
+        reject("fetch writes depth", seed, blend, fetch);
+        run("unsafe producer", seed, {write, write, write, fetch}, clear, false, false);
+        CHECK(!seed.tracker.slots[0].valid, "unsafe producer kept its LRZ image");
+    }
 }
 
 // Make the first reading draw match the gen8 draw bundle. The next one reads and writes
@@ -5772,7 +5929,7 @@ int main(int argc, char **argv) {
     static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm", "fbd-ref", "fbd-reuse", "cost-on", "cost-off",
                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
-                                         "prefix-on", "prefix-off", "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                         "tail-lrz-sys", "tail-lrz-gmem", "tail-lrz-off", "prefix-on", "prefix-off", "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
@@ -5787,7 +5944,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr,
                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
                      "fbd-all|fbd-spm|fbd-ref|fbd-reuse|cost-on|cost-off|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
-                     "prefix-on|prefix-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
+                     "tail-lrz-sys|tail-lrz-gmem|tail-lrz-off|prefix-on|prefix-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
                      argv[0]);
         return 2;
     }
@@ -5959,6 +6116,13 @@ int main(int argc, char **argv) {
         std::printf("PASS: perf counters %s: %s\n", argv[1],
                     perfctr_on ? "A829 reads only the timestamp; A840 reads the full catalogue; A740 rejects"
                                : "NM_A840_PERFCTR=0: A829, A840 and A740 reject the command");
+        return 0;
+    }
+    if (!std::strcmp(argv[1], "tail-lrz-sys") || !std::strcmp(argv[1], "tail-lrz-gmem") ||
+        !std::strcmp(argv[1], "tail-lrz-off")) {
+        test_lrz_tail(std::strcmp(argv[1], "tail-lrz-off"), !std::strcmp(argv[1], "tail-lrz-gmem"));
+        if (g_fail) return 1;
+        std::printf("PASS: A829 %s\n", argv[1]);
         return 0;
     }
     if (!std::strcmp(argv[1], "prefix-on") || !std::strcmp(argv[1], "prefix-off")) {

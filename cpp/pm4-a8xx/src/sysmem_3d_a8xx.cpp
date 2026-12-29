@@ -4096,6 +4096,53 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
     return NM_EMIT_OK;
 }
 
+struct LrzLayout {
+    uint32_t pitch, slice_pitch;
+    uint64_t layer_size;
+};
+
+static LrzLayout compute_lrz_layout(uint32_t chip_id, uint32_t w, uint32_t h, uint32_t lrz_scratch_bytes) {
+    // Mesa's fdl6_lrz_layout_init<A8XX> and fdl6_lrz_get_fc_size<A8XX> for this chip at 1x, one layer
+    // (src/freedreno/fdl/freedreno_lrz_layout.h, MIT; no text copied). Mesa's device table gives the A840 three
+    // slices (freedreno_devices.py, num_slices = 3): one LRZ block then covers 192 x 128 pixels and holds
+    // 8 x 16 LRZ tiles in each slice. The slices are stacked in the LRZ image and the hardware is told their
+    // pitch (GRAS_LRZ_BUFFER_SLICE_PITCH below). Fast clear keeps 2 bits per 256-byte LRZ block, each slice
+    // padded to 256 bits and the layer to 64 bytes, in a flag RAM of 2048 bytes. fd_lrzfc_layout<A8XX>
+    // (src/freedreno/common/freedreno_lrz.h) is 0x7F40 bytes, with the metadata blocks kaanapali (SM8850) added.
+    // The A829 has two slices: a block covers 128 x 128 pixels (fdl6_lrz_layout_init lrz_block_sizes[1]).
+    const bool lrz_a829 = chip_id == NM_ADRENO829_CHIP_ID;
+    const uint32_t kLrzSlices = lrz_a829 ? NM_ADRENO829_NUM_SLICES : 3u;
+    const uint32_t lrz_block_w = lrz_a829 ? 128u : 192u;
+    constexpr uint32_t kLrzFcBytesMax = 2048u;
+    constexpr uint64_t kLrzFcLayoutBytes = 0x7F40ULL;
+    const uint32_t blocks_w = (w + lrz_block_w - 1u) / lrz_block_w;
+    const uint32_t blocks_h = (h + 127u) / 128u;
+    const uint32_t lrz_pitch = (blocks_w * 8u + 31u) & ~31u;
+    const uint32_t lrz_height = kLrzSlices * blocks_h * 16u;
+    const uint32_t lrz_slice_pitch = blocks_h * 16u * lrz_pitch * 2u;
+    const uint32_t lrz_fc_slice_bytes = ((lrz_slice_pitch * 2u / 256u + 255u) & ~255u) / 8u;
+    const uint32_t lrz_fc_bytes = (lrz_fc_slice_bytes * kLrzSlices + 63u) & ~63u;
+    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_slice_pitch) * kLrzSlices;
+    // The fast-clear bits must cover the whole LRZ image: LRZ_CLEAR clears only what they cover.
+    if (lrz_fc_bytes == 0u || lrz_fc_bytes > kLrzFcBytesMax) {
+        return {};
+    }
+    if (((lrz_height - 1u) >> 14u) != 0u) {
+        return {};
+    }
+    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
+    const uint64_t lrz_total_size = lrz_dbl_size + kLrzFcLayoutBytes;
+    if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
+        return {};
+    }
+
+    return {lrz_pitch, lrz_slice_pitch, lrz_layer_size};
+}
+
+bool lrz_slot_fits(uint32_t chip_id, uint32_t w, uint32_t h, uint32_t slot_bytes) {
+    return compute_lrz_layout(chip_id, w, h, slot_bytes).layer_size != 0u;
+}
+
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
                                    const NmRenderPassBeginPayload &rp,
@@ -4128,41 +4175,10 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     if (w == 0u || h == 0u) {
         return NM_EMIT_OK;
     }
-    // Adreno 840, the only gen8 chip whose emit config carries LRZ (nm_pm4_a8xx emit entry). The values are
-    // those of Mesa's fdl6_lrz_layout_init<A8XX> and fdl6_lrz_get_fc_size<A8XX> for this chip at 1x, one layer
-    // (src/freedreno/fdl/freedreno_lrz_layout.h, MIT; no text copied). Mesa's device table gives the A840 three
-    // slices (freedreno_devices.py, num_slices = 3): one LRZ block then covers 192 x 128 pixels and holds
-    // 8 x 16 LRZ tiles in each slice. The slices are stacked in the LRZ image and the hardware is told their
-    // pitch (GRAS_LRZ_BUFFER_SLICE_PITCH below). Fast clear keeps 2 bits per 256-byte LRZ block, each slice
-    // padded to 256 bits and the layer to 64 bytes, in a flag RAM of 2048 bytes. fd_lrzfc_layout<A8XX>
-    // (src/freedreno/common/freedreno_lrz.h) is 0x7F40 bytes, with the metadata blocks kaanapali (SM8850) added.
-    // The A829 has two slices: a block covers 128 x 128 pixels (fdl6_lrz_layout_init lrz_block_sizes[1]).
-    const bool lrz_a829 = writer.chip_id() == NM_ADRENO829_CHIP_ID;
-    const uint32_t kLrzSlices = lrz_a829 ? NM_ADRENO829_NUM_SLICES : 3u;
-    const uint32_t lrz_block_w = lrz_a829 ? 128u : 192u;
-    constexpr uint32_t kLrzFcBytesMax = 2048u;
-    constexpr uint64_t kLrzFcLayoutBytes = 0x7F40ULL;
-    const uint32_t blocks_w = (w + lrz_block_w - 1u) / lrz_block_w;
-    const uint32_t blocks_h = (h + 127u) / 128u;
-    const uint32_t lrz_pitch = (blocks_w * 8u + 31u) & ~31u;
-    const uint32_t lrz_height = kLrzSlices * blocks_h * 16u;
-    const uint32_t lrz_slice_pitch = blocks_h * 16u * lrz_pitch * 2u;
-    const uint32_t lrz_fc_slice_bytes = ((lrz_slice_pitch * 2u / 256u + 255u) & ~255u) / 8u;
-    const uint32_t lrz_fc_bytes = (lrz_fc_slice_bytes * kLrzSlices + 63u) & ~63u;
-    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_slice_pitch) * kLrzSlices;
-    // The fast-clear bits must cover the whole LRZ image: LRZ_CLEAR clears only what they cover.
-    if (lrz_fc_bytes == 0u || lrz_fc_bytes > kLrzFcBytesMax) {
-        return NM_EMIT_OK;
-    }
-    if (((lrz_height - 1u) >> 14u) != 0u) {
-        return NM_EMIT_OK;
-    }
+    const auto layout = compute_lrz_layout(writer.chip_id(), w, h, lrz_scratch_bytes);
+    if (!layout.layer_size) return NM_EMIT_OK;
+    const auto [lrz_pitch, lrz_slice_pitch, lrz_layer_size] = layout;
     const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
-    const uint64_t lrz_total_size = lrz_dbl_size + kLrzFcLayoutBytes;
-    if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
-        return NM_EMIT_OK;
-    }
-
     const uint64_t lrz_va = lrz_scratch_va;
     const uint64_t lrz_fc_va = lrz_scratch_va + lrz_dbl_size;
     const auto lrz_base = __GRAS_LRZ_BUFFER_BASE<NM_PM4_CHIP>({.qword = lrz_va});
@@ -4283,7 +4299,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
     uint32_t cntl2_val = 0u;
     uint32_t rb_val = 0u;
 
-    if (do_lrz && lrz.valid && z_test) {
+    if (do_lrz && lrz.valid && !lrz.suspended && z_test) {
         bool disable_lrz = false;
         bool temporary_disable_lrz = false;
         bool draw_disable_lrz_write = false;
@@ -4421,7 +4437,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
             cntl2_val = static_cast<uint32_t>(g_cntl2.value);
             rb_val = static_cast<uint32_t>(r_cntl.value);
         }
-    } else if (do_lrz && lrz.valid && z_write) {
+    } else if (do_lrz && lrz.valid && !lrz.suspended && z_write) {
         // Depth write without depth test writes arbitrary depth -> invalidate LRZ for rest of pass.
         lrz.valid = false;
     }
