@@ -4290,6 +4290,47 @@ static void test_ubwc_pool_single_clear(id<MTLDevice> dev) {
     printf("PASS: test_ubwc_pool_single_clear (flags, pixels, padding and resized tail)\n");
 }
 
+// Reuse a bigger owned BO for a shorter texture. Compare the whole mapping,
+// including final page padding and the tail outside the new logical image.
+static void test_gen8_mapped_pool_donor(id<MTLDevice>) {
+    if (!nmv2_mock_is_a840()) return;
+    // A separate pool prevents another test's closer-fitting donor winning.
+    id<MTLDevice> dev = nm_v2_create_host_test_device();
+    assert(dev);
+    const char *off = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
+    const bool reinit = !(off && off[0] == '1');
+    auto test = [&](MTLPixelFormat fmt, NSUInteger w, NSUInteger large, NSUInteger small, uint16_t layout) {
+        auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:large mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget;
+        void *donor = nullptr;
+        uint64_t capacity = 0;
+        @autoreleasepool {
+            id<MTLTexture> a = [dev newTextureWithDescriptor:d];
+            assert(a && nm_v2_host_test_texture_layout(a) == layout);
+            donor = nm_v2_host_test_texture_bo_bytes(a, &capacity);
+            assert(donor && capacity);
+            memset(donor, 0xa5, capacity);
+            a = nil;
+        }
+        @autoreleasepool {
+            d.height = small;
+            id<MTLTexture> b = [dev newTextureWithDescriptor:d];
+            assert(b && nm_v2_host_test_texture_layout(b) == layout);
+            uint64_t len = 0;
+            auto *p = static_cast<uint8_t *>(nm_v2_host_test_texture_bo_bytes(b, &len));
+            assert(p == donor && len == capacity);
+            for (uint64_t i = 0; i < len; ++i) assert(p[i] == (reinit ? 0 : 0xa5));
+        }
+    };
+    test(MTLPixelFormatBGRA8Unorm, 8, 1733, 1417, NM_LAYOUT_LINEAR);
+    test(MTLPixelFormatDepth32Float, 8, 3021, 2401, NM_LAYOUT_TILED_6_3);
+    const char *tile = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
+    if (reinit && tile && strcmp(tile, "0") == 0)
+        test(MTLPixelFormatR8Unorm, 512, 384, 288, NM_LAYOUT_TILED_6_3);
+    printf("PASS: test_gen8_mapped_pool_donor (full capacity, reinit=%d)\n", reinit);
+}
+
 // A texture BO recycled through the owned pool is handed out like a fresh BO, Private
 // render targets included (port of zus12873/NativeMetal ddfac71's method). Three owned layouts, each with sizes no
 // other test uses: linear (an 8-pixel-wide colour target is below the UBWC minimum width), TILE6_3 (an 8-pixel-wide
@@ -4298,7 +4339,11 @@ static void test_ubwc_pool_single_clear(id<MTLDevice> dev) {
 // on that BO and hold no 0xA5 byte. With NATIVE_METAL_DISABLE_POOL_REINIT=1 (upstream's "R7 Fix 2"): the linear and
 // TILE6_3 targets keep the 0xA5 bytes and are counted as stale; UBWC is still reset by the back end (upstream), and
 // nothing is counted as re-initialised.
-static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
+static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice>) {
+    // The counter assertions require exactly one hit per pair, not a
+    // cross-layout reuse from an earlier test's size bucket.
+    id<MTLDevice> dev = nm_v2_create_host_test_device();
+    assert(dev);
     const char *offEnv = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
     const bool reinitOff = (offEnv != nullptr && offEnv[0] == '1');
     uint64_t n0 = 0, u0 = 0, b0 = 0, s0 = 0;
@@ -4360,9 +4405,10 @@ static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
     ubwcTd.storageMode = MTLStorageModePrivate;
     ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 
+    // Ascending allocation sizes keep the preceding pair out of each lookup.
+    const uint64_t ubwcStale = recycle(ubwcTd, NM_LAYOUT_UBWC_4, "UBWC Private RT");
     const uint64_t linStale = recycle(linTd, NM_LAYOUT_LINEAR, "linear Private RT");
     const uint64_t depthStale = recycle(depthTd, NM_LAYOUT_TILED_6_3, "TILE6_3 Private depth RT");
-    const uint64_t ubwcStale = recycle(ubwcTd, NM_LAYOUT_UBWC_4, "UBWC Private RT");
     uint64_t n1 = 0, u1 = 0, b1 = 0, s1 = 0;
     nm_v2_host_test_pool_reinit_stats(dev, &n1, &u1, &b1, &s1);
     assert(ubwcStale == 0);
@@ -8081,6 +8127,7 @@ int main() {
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
         NMV2_RUN_TEST(test_ubwc_pool_single_clear, dev);
         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+        NMV2_RUN_TEST(test_gen8_mapped_pool_donor, dev);
         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
         NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);

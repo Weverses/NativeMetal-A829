@@ -18465,6 +18465,17 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
 @end
 
+// Only for mapped, device-owned pool entries. Both owned allocation paths
+// reject CPU mappings shorter than the aligned BO size; redescribing a donor
+// changes its logical dimensions but not that mapping or info.size_bytes.
+// With pool reinitialisation off keep the old logical range and skip policy.
+static uint64_t nm_v2_pool_zero_bytes(const NmV2ResourceInfo &info, uint64_t logicalBytes,
+                                      uint32_t chipId, bool reinit) {
+    if (reinit && nm_chip_is_gen8(chipId) && info.cpu_ptr && info.size_bytes >= logicalBytes)
+        return info.size_bytes;
+    return info.size_bytes ? std::min(info.size_bytes, logicalBytes) : logicalBytes;
+}
+
 // Creation and restoration must agree about layout, clearing, flag reset and CPU visibility.
 // The pool owns the entire BO, including any spare capacity of a resized donor.
 static BOOL nm_v2_reuse_ubwc(NMV2DeviceState *st, MTLTextureDescriptor *desc, uint16_t fmt,
@@ -47505,9 +47516,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             const BOOL skipPoolZero = !poolReinit &&
                 (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
                 ((desc.usage & MTLTextureUsageRenderTarget) != 0);
-            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
-                ? info.size_bytes
-                : tiled.total_bo_bytes;
+            const uint64_t zeroBytes = nm_v2_pool_zero_bytes(info, tiled.total_bo_bytes, chipId, poolReinit);
             if (!skipPoolZero) {
                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
                 if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
@@ -47767,10 +47776,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 gotBo = NO;
             }
             if (gotBo && info.cpu_ptr && (!colorPrivRt || isSmallColorT63)) {
-                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
-                    ? info.size_bytes
-                    : tiled.total_bo_bytes;
+                const bool reinit = gen8 && nm_v2_pool_reinit_enabled();
+                const uint64_t zeroBytes = nm_v2_pool_zero_bytes(info, tiled.total_bo_bytes, chipId, reinit);
                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                if (reinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
                                                 info.token_kind, info.token_flags);
             }
@@ -47998,9 +48007,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         const BOOL skipPoolZero = !poolReinit &&
             (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
             ((desc.usage & MTLTextureUsageRenderTarget) != 0);
-        const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
-            ? info.size_bytes
-            : totalBytes;
+        const uint64_t zeroBytes = nm_v2_pool_zero_bytes(info, totalBytes, chipId, poolReinit);
         if (!skipPoolZero) {
             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
             if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
