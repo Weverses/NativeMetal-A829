@@ -116,11 +116,20 @@ def corpus_failures(log, compiled):
     return failures
 
 
+def quiet_start(pre):
+    return not pre["bg_noise_detected"] and pre["gpu_busy_pct"] <= 10
+
+
 def save(folder, report):
     data = json.dumps(report, indent=2, allow_nan=False)
     (folder / "report.json").write_text(data + "\n")
     lines = [f'# {report["target"]} · {report["result"]}', '',
              ("Test source: " if report["target"] == "reference" else "Driver: ") + report["source"], '', '| Check | Result | Seconds |', '|---|---|---:|']
+    if "meta" in report:
+        pre = report["meta"]["preconditions"]
+        status = "eligible for paired checks" if quiet_start(pre) else "excluded: background activity"
+        lines[3:3] = ["", f'Timing: {status}. Start: GPU {pre["gpu_busy_pct"]}%, '
+                      f'TSENS {pre["start_tsens_max_c"]} °C, DDR {pre["ddr_kbps"]} kbps.']
     for test in report["phases"]:
         n = test["name"]
         lines.append(f'| [{n}]({n}.log) | {test["result"]} | {test["duration_s"]:.3f} |')

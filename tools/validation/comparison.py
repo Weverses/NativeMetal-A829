@@ -4,7 +4,7 @@ import json
 import math
 import sys
 
-from checks import require
+from checks import quiet_start, require
 
 
 def load(folder):
@@ -15,7 +15,7 @@ def load(folder):
             "incomplete tablet checks")
     require(report["meta"]["profile"] == "opd2515-gpu-v1", "unknown workload profile")
     pre = report["meta"]["preconditions"]
-    require(not pre["bg_noise_detected"] and pre["gpu_busy_pct"] <= 10, "background activity at start")
+    require(quiet_start(pre), "background activity at start")
     require(report["metrics"] and all(math.isfinite(v) and v > 0 for v in report["metrics"].values()),
             "missing or invalid measurement")
     return report

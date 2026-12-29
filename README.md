@@ -8,7 +8,13 @@ Mainline native **Metal -> Adreno 740/750** GPU driver for UniXNU on macOS 27 an
 
 Build and interface details: [documentation](https://unixnu.com/drivers/native-metal). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
 
-## Build for the Adreno 829 (branch `opd2515`)
+## Adreno 829 development (branch `integration`)
+
+Start new OPD2515 changes here. This GPU-only line builds on `opd2515` at `5b5e2af`.
+[Validation and integration decisions](tools/validation/README.md) cover the host, Apple reference GPU,
+isolated tablet bundle, performance comparisons, and offline 3DMark / Geekbench results.
+
+## Build for the Adreno 829
 
 On a Mac with Apple silicon, the Command Line Tools and a macOS 27 SDK; nothing else has to be installed, and nothing is:
 
@@ -25,5 +31,5 @@ ICB client, launch it with `NATIVE_METAL_ENABLE_ICB=1`. Draw ICBs and dispatches
 unchanged. `NATIVE_METAL_ENABLE_ICB=0` still disables both draw and compute ICBs.
 
 Every input is pinned: Mesa by commit and tree (`manifests/mesa_pin_a8xx.json`), the tools and Rust by SHA-256 (`manifests/bundle_downloads.txt`).
-`tools/build-bundle --help` lists the steps. The bundle is signed ad hoc; the system that loads it has to trust its CDHash. This branch is kept for the
-[OPPO Pad Mini port](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release), which pins a commit of it. Origins and licences: [NOTICE](NOTICE).
+`tools/build-bundle --help` lists the steps. The bundle is signed ad hoc; the system that loads it has to trust its CDHash. The
+[OPPO Pad Mini port](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) pins its release separately. Origins and licences: [NOTICE](NOTICE).
