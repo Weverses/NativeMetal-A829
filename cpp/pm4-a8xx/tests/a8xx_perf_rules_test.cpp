@@ -2543,10 +2543,8 @@ void test_dsresolve(bool ds_on) {
 }
 
 // NM_A840_PERFCTR (default ON gen8, NM_A840_PERFCTR=0 turns it off):
-// SAMPLE_PERF_COUNTERS programs the fixed A8XX catalogue selects (CP_PERFCTR_CP_SEL[1..2] — slot
-// 0 is the one NORDWR-protected reserved reg — plus RBBM/PC/VPC/TSE/RAS/UCHE/RB/LRZ slot 0) and
-// reads timestamp + 10 counters to dst via CP_REG_TO_MEM. Off (and any A7XX emit) rejects the
-// command honestly. Modes: perfctr-on (no switch in env), perfctr-off (NM_A840_PERFCTR=0).
+// A829 must never program a selector. A840 retains the full catalogue;
+// off (and any A7XX emit) rejects the command.
 void test_perfctr(bool perf_on) {
     constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
     constexpr uint64_t kPerfVa = 0x0000000112000000ULL;
@@ -2564,36 +2562,57 @@ void test_perfctr(bool perf_on) {
         {0x8710u, 1u}, {0x8720u, 1u}, {0x0e20u, 1u}, {0x8e10u, 1u}, {0x8730u, 1u}};
     static constexpr uint32_t kWantCtr[] = {0x8e7u, 0x1b2u, 0x1b4u, 0x1ccu, 0x1d4u,
                                             0x200u, 0x216u, 0x21eu, 0x226u, 0x29eu, 0x2b2u};
-    for (uint32_t chip : {kA840, kA740}) {
-        const bool gen8 = chip == kA840;
+    for (uint32_t chip : {NM_ADRENO829_CHIP_ID, kA840, kA740}) {
+        const bool gen8 = chip != kA740;
+        const bool a829 = chip == NM_ADRENO829_CHIP_ID;
         std::vector<uint32_t> words;
         const NmEmitStatus st = emit(chip, gen8, batch, &words);
-        const bool want_ok = perf_on && gen8;
-        if (!want_ok) {
-            CHECK(st == NM_EMIT_ERR_UNSUPPORTED_FEATURE,
-                  "perfctr %s: rc=%d, want UNSUPPORTED_FEATURE (%s)", gen8 ? "A840" : "A740",
-                  static_cast<int>(st), gen8 ? "NM_A840_PERFCTR=0" : "A7XX never samples");
+        if (!perf_on || !gen8) {
+            // The separate A7XX emitter has no such opcode; the gen8 switch
+            // rejects a known operation. Neither rejection may leave a stream.
+            const auto expected = gen8 ? NM_EMIT_ERR_UNSUPPORTED_FEATURE : NM_EMIT_ERR_INVALID_COMMAND_OPCODE;
+            CHECK(st == expected && words.empty(), "perfctr 0x%x: rc=%d, want %d", chip, int(st), int(expected));
             continue;
         }
-        CHECK(st == NM_EMIT_OK && !words.empty(), "perfctr A840: emit rc=%d [%s]", static_cast<int>(st),
+        CHECK(st == NM_EMIT_OK && !words.empty(), "perfctr 0x%x: emit rc=%d [%s]", chip, static_cast<int>(st),
               nm_pm4_a8xx_last_error_detail());
         const auto regs = reg_writes(words);
-        for (const auto &w : kWantSel) {
-            bool found = false;
-            for (const auto &r : regs) found = found || (r.first == w[0] && r.second == w[1]);
-            CHECK(found, "perfctr A840: select reg 0x%x = %u not in stream", w[0], w[1]);
+        if (a829) {
+            auto timestamp = c;
+            timestamp.opcode = NM_CMD_WRITE_TIMESTAMP;
+            std::vector<uint32_t> control;
+            CHECK(emit(chip, true, build_batch({timestamp}, ress, rels, {}), &control) == NM_EMIT_OK,
+                  "perfctr A829: timestamp control");
+            CHECK(regs == reg_writes(control), "perfctr A829: unexpected register write");
+        } else {
+            for (const auto &w : kWantSel) {
+                bool found = false;
+                for (const auto &r : regs) found = found || (r.first == w[0] && r.second == w[1]);
+                CHECK(found, "perfctr A840: select reg 0x%x = %u not in stream", w[0], w[1]);
+            }
         }
         // CP_REG_TO_MEM reads in order: timestamp (CP_ALWAYS_ON_COUNTER 0x8e7), then catalogue.
         std::vector<std::pair<uint32_t, uint64_t>> reads;
+        uint32_t previous = 0u, tails = 0u;
         for (size_t i = 0; i < words.size();) {
             const uint32_t w = words[i];
             if ((w >> 28) == 7u) {
                 const uint32_t count = w & 0x7FFFu;
                 const uint32_t opcode = (w >> 16) & 0x7Fu;
                 if (opcode == CP_REG_TO_MEM && count == 3u && i + 3u < words.size()) {
+                    if (a829 && reads.empty())
+                        CHECK(previous == CP_WAIT_FOR_IDLE, "perfctr A829: no idle wait before sampling");
+                    CHECK((words[i + 1u] >> 18u) == ((1u << 12u) | 2u), "perfctr: expected atomic 64-bit read");
                     reads.emplace_back(words[i + 1u] & 0x3FFFFu,
                                        words[i + 2u] | (static_cast<uint64_t>(words[i + 3u]) << 32));
+                } else if (a829 && opcode == CP_MEM_WRITE && count == 20u && i + count < words.size()) {
+                    ++tails;
+                    const uint64_t dst = words[i + 1] | (uint64_t(words[i + 2]) << 32);
+                    CHECK(dst == kPerfVa + 16u, "perfctr A829: wrong unavailable offset");
+                    for (size_t j = i + 3; j <= i + count; ++j)
+                        CHECK(words[j] == UINT32_MAX, "perfctr A829: unavailable value not marked");
                 }
+                previous = opcode;
                 i += 1u + count;
             } else if ((w >> 28) == 4u) {
                 i += 1u + (w & 0x7Fu);
@@ -2601,12 +2620,18 @@ void test_perfctr(bool perf_on) {
                 i += 1u;
             }
         }
+        if (a829) {
+            CHECK((reads == std::vector<std::pair<uint32_t, uint64_t>>{{0x8e7u, kPerfVa}, {0x1b0u, kPerfVa + 8u}}),
+                  "perfctr A829: expected only timestamp and CP[0]");
+            CHECK(tails == 1u, "perfctr A829: missing unavailable slots");
+            continue;
+        }
         CHECK(reads.size() == sizeof(kWantCtr) / sizeof(kWantCtr[0]),
               "perfctr A840: %zu REG_TO_MEM reads, want %zu", reads.size(),
               sizeof(kWantCtr) / sizeof(kWantCtr[0]));
         for (size_t i = 0; i < reads.size() && i < sizeof(kWantCtr) / sizeof(kWantCtr[0]); ++i) {
             CHECK(reads[i].first == kWantCtr[i] && reads[i].second == kPerfVa + 8ull * i,
-                  "perfctr A840: read %zu reg=0x%x dst=0x%llx, want reg=0x%x dst=+88*%zu", i, reads[i].first,
+                  "perfctr A840: read %zu reg=0x%x dst=0x%llx, want reg=0x%x dst=+8*%zu", i, reads[i].first,
                   static_cast<unsigned long long>(reads[i].second), kWantCtr[i], i);
         }
         std::printf("%-30s selects=%zu reads=%zu first=0x%x last=0x%x\n", "A840 perfctr sample", regs.size(),
@@ -5932,9 +5957,8 @@ int main(int argc, char **argv) {
             return 1;
         }
         std::printf("PASS: perf counters %s: %s\n", argv[1],
-                    perfctr_on ? "A840 programs the fixed catalogue selects and reads timestamp + 10 "
-                                 "counters to dst; A740 rejects"
-                               : "NM_A840_PERFCTR=0: A840 and A740 both reject the command");
+                    perfctr_on ? "A829 reads timestamp + CP[0] without selectors; A840 reads the full catalogue; A740 rejects"
+                               : "NM_A840_PERFCTR=0: A829, A840 and A740 reject the command");
         return 0;
     }
     if (!std::strcmp(argv[1], "prefix-on") || !std::strcmp(argv[1], "prefix-off")) {

@@ -169,6 +169,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <vector>
 
 #include "NativeMetalV2FFI.h"
+#include "NMV2A829Counters.h"
 #include "NativeMetalXR10.h"
 #include "nm_a829_tiled.hpp"
 #include "native_metal/command_batch.h"
@@ -15403,7 +15404,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     return *mp;
 }
 
-@interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+@interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer, NMV2A829CounterSampling> {
 @public
     NMV2Lock _lock;
     __weak id<MTLDevice> _device;
@@ -29468,6 +29469,38 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 - (CFTimeInterval)kernelEndTime { NMV2_LOCK(self) { return _kernelEndTime; } }
 - (CFTimeInterval)GPUStartTime { NMV2_LOCK(self) { return _gpuStartTime; } }
 - (CFTimeInterval)GPUEndTime { NMV2_LOCK(self) { return _gpuEndTime; } }
+// No automatic sampling: even an opted-in process pays only for explicit markers.
+// Use a fresh owned buffer so a sample cannot alias the workload or outlive a ring slot.
+- (id<MTLBuffer>)nm_sampleA829Counters {
+    static const bool enabled = [] {
+        const char *request = getenv("NM_A829_PERF_COUNTERS");
+        const char *emitter = getenv("NM_A840_PERFCTR");
+        return request && !strcmp(request, "1") && !(emitter && emitter[0] == '0');
+    }();
+    if (!enabled || nm_v2_state_chip_id(_deviceState) != NM_ADRENO829_CHIP_ID ||
+        nm_v2_is_window_server_proc() || !nm_v2_commit_wait_on()) return nil;
+
+    const NMV2A829CounterSample empty{};
+    NMV2Buffer *dst = (NMV2Buffer *)[_device newBufferWithBytes:&empty length:sizeof(empty)
+                                                       options:MTLResourceStorageModeShared];
+    if (!dst || !dst->_res.cpu_ptr) return nil;
+    NMV2_LOCK(self) {
+        if (!_batch || _committedFlag || _status >= MTLCommandBufferStatusCommitted || _error ||
+            _inRenderPass || _t1OpenEncoders.load(std::memory_order_acquire)) return nil;
+        const auto &r = dst->_res;
+        const int32_t rc = nm_v2_batch_sample_perf_counters(
+            _batch, r.token_id, r.token_generation, r.token_kind, r.token_flags, 0);
+        if (rc != NM_V2_OK) {
+            _error = nm_make_error(rc, @"A829 counter sample failed");
+            return nil;
+        }
+        nm_v2_latch_buffer_gpu_written(dst);
+        [_retainedObjects addObject:dst];
+        _hasGpuCommands = YES;
+        _curBatchHasGpuBufferWrite = YES;
+    }
+    return dst;
+}
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 - (void)setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(uint32_t)count {

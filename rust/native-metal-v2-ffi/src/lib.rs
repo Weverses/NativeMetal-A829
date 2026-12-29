@@ -9725,8 +9725,8 @@ pub extern "C" fn nm_v2_batch_write_timestamp(
 /// Record one gen8 perf-counter sample (88-byte entry: timestamp +
 /// 10-counter fixed catalogue, see `PlanarCommandBatch::sample_perf_counters`) into `dst` at
 /// `dst_offset` (8-byte aligned) at this point of the batch. Gen8-only in the emitter
-/// (`NM_A840_PERFCTR`, default on); A7XX rejects the command. No ObjC caller yet:
-/// `MTLCounterSampleBuffer` stays unimplemented (see STATUS).
+/// (`NM_A840_PERFCTR`, default on); A7XX rejects the command. The private A829
+/// diagnostic reads only the timestamp and CP_ALWAYS_COUNT; the other nine slots are u64::MAX.
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_sample_perf_counters(
     batch: *mut NmV2CommandBatch,

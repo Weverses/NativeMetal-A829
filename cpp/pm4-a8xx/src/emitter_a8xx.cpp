@@ -8708,16 +8708,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_SAMPLE_PERF_COUNTERS: {
-                // gen8-only fixed-catalogue perf-counter sample.
-                // Entry (88 bytes at dst_va): [0] CP_ALWAYS_ON_COUNTER timestamp, then ten
-                // u64 counter values in the catalogue order below. Selects are the A8XX
-                // a8xx_perfcntrs.json groups whose SEL regs are CP-writable under the kernel
-                // protect table (the kernel's GPU driver protect[]; analysis in
-                // nmb/scripts/perfctr_protect.py): CP_SEL[1..2] (slot 0 is the one protected,
-                // reserved reg), RBBM/PC/VPC/TSE/RAS/UCHE/RB/LRZ slot 0. Counter-value regs
-                // are RDONLY-protected (CP reads allowed). Slice-aperture groups (SP/VFD/TP)
-                // are deliberately absent in v1: kernel UAPI owns slice selection on Linux
-                // (Turnip tu_device.cc:1936 "gen8 must use kernel UAPI for perfcntr").
+                // One 88-byte entry: timestamp, CP_ALWAYS_COUNT, then nine more
+                // catalogue values (UINT64_MAX where unavailable on OPD2515).
                 const uint64_t dst_va = cmd.inline_args[0];
                 if (dst_va == 0 || (dst_va & 7u) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -8730,6 +8722,39 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
 
+                const auto emit_ctr_read = [&](uint32_t reg, uint64_t va) -> NmEmitStatus {
+                    const auto r2m0 = CP_REG_TO_MEM_0(.reg = reg, .cnt = 2, .is_64b = true);
+                    const uint32_t pkt[3] = {
+                        static_cast<uint32_t>(r2m0.value),
+                        static_cast<uint32_t>(va & 0xFFFFFFFFu),
+                        static_cast<uint32_t>(va >> 32u),
+                    };
+                    return writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
+                };
+                if (limits.chip_id == NM_ADRENO829_CHIP_ID) {
+                    // OPD2515 Opd2515GpuProbe.cpp: kGen890Protect forbids ALL
+                    // catalogue selector writes. coreProgramRegs already selects
+                    // CP_ALWAYS_COUNT in CP[0]. Read only that slot and the timer.
+                    // Match emit_prof_ts: finish the preceding work before sampling.
+                    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                    if (st != NM_EMIT_OK) return st;
+                    st = emit_ctr_read(REG_A8XX_CP_ALWAYS_ON_COUNTER, dst_va);
+                    if (st != NM_EMIT_OK) return st;
+                    st = emit_ctr_read(REG_A8XX_RBBM_PERFCTR_CP(0), dst_va + 8u);
+                    if (st != NM_EMIT_OK) return st;
+
+                    // Fill the rest of the existing ABI even for a reused destination.
+                    const uint64_t tail = dst_va + 16u;
+                    uint32_t missing[2 + 2 * 9];
+                    std::memset(missing, 0xff, sizeof(missing));
+                    missing[0] = static_cast<uint32_t>(tail);
+                    missing[1] = static_cast<uint32_t>(tail >> 32u);
+                    st = writer.emit_pkt7(CP_MEM_WRITE, missing, sizeof(missing) / sizeof(missing[0]));
+                    if (st != NM_EMIT_OK) return st;
+                    break;
+                }
+
+                // Other gen8 chips retain the original non-slice catalogue.
                 // (sel_reg, sel_val, counter_reg) — append-only catalogue; the Rust
                 // PERF_COUNTER_SAMPLE_BYTES (88) and the host test pin this order.
                 struct PerfCtr { uint32_t sel_reg; uint32_t sel_val; uint32_t ctr_reg; };
@@ -8753,15 +8778,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.emit_pkt4(kCatalogue[i].sel_reg, &kCatalogue[i].sel_val, 1);
                     if (st != NM_EMIT_OK) return st;
                 }
-                const auto emit_ctr_read = [&](uint32_t reg, uint64_t va) -> NmEmitStatus {
-                    const auto r2m0 = CP_REG_TO_MEM_0(.reg = reg, .cnt = 2, .is_64b = true);
-                    const uint32_t pkt[3] = {
-                        static_cast<uint32_t>(r2m0.value),
-                        static_cast<uint32_t>(va & 0xFFFFFFFFu),
-                        static_cast<uint32_t>(va >> 32u),
-                    };
-                    return writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
-                };
                 st = emit_ctr_read(REG_A8XX_CP_ALWAYS_ON_COUNTER, dst_va);
                 if (st != NM_EMIT_OK) return st;
                 for (size_t i = 0; i < sizeof(kCatalogue) / sizeof(kCatalogue[0]); ++i) {

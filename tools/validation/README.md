@@ -215,3 +215,49 @@ pixels. The compute probes check zero and one trip before timing longer
 loops in groups of eight after 1.2 seconds of warm-up. Use the reported
 per-dispatch distribution alongside the output checks. A shorter program
 can still be slower when a branch is frequently taken.
+
+### Read the A829 clock and CP counter around an encoder
+
+Build the isolated probe from the repository root with the same signing helper
+as the other tablet checks:
+
+```sh
+PYTHONPATH=tools/validation python3 - <<'PY'
+from build import HERE, compile_probes
+from pathlib import Path
+compile_probes(Path("build/counters"), True, {"a829_counters": HERE / "cases/a829_counters.mm"})
+PY
+```
+
+Under the board's exclusive UI lease, stage `a829_counters` next to the
+signed candidate bundle in a private directory on OPD2515. Run each command
+there in a fresh process, with the usual tablet health checks before and after:
+
+```sh
+export OPD_BUNDLE="$PWD/NMAdrenoMetal.bundle" NM_NPU_OFFLOAD=0
+unset NM_A829_PERF_COUNTERS NM_A840_PERFCTR
+./a829_counters --expect-off
+NM_A829_PERF_COUNTERS=1 ./a829_counters
+```
+
+Expect `PASS A829 counters checked=65536` with positive `ticks` and
+`cp_always_delta` and `unavailable=9`. The probe compares every output
+word against the CPU and bounds the GPU interval by commit through completion.
+A missing, frozen or reset counter fails the run.
+
+For a different workload, call the private
+[`nm_sampleA829Counters`](../../objc/NativeAdrenoMetalV2/NMV2A829Counters.h)
+on its command buffer before opening the first encoder and after ending the
+last encoder of interest. Read the two returned buffers after successful
+completion. Only explicit markers insert idle waits and reads. They change
+timing; keep these runs separate from benchmarks. The method returns nil
+in WindowServer, with encoder tracking disabled, inside an encoder or with
+`NM_A840_PERFCTR=0`. It does not expose `MTLCounterSampleBuffer`.
+
+The board kernel's `Opd2515GpuProbe.cpp` selects `CP_ALWAYS_COUNT` in CP[0]
+at bring-up (`coreProgramRegs`). Its `kGen890Protect` table disallows all ten
+selector writes of the generic catalogue. The A829 path reads only the
+19.2 MHz timer and that preselected counter. The remaining nine 64-bit fields
+of each 88-byte record are `UINT64_MAX` (unavailable). The CP delta is a
+device-wide count across the sampled interval, **not** shader busy time,
+memory traffic or utilization. There is no programmable counter selection.

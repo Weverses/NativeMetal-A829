@@ -59,6 +59,8 @@ RULES = [
     ("blinv-change", "NM_A840_BINDLESS_INVALIDATE=1"),
     ("blinv-off", "NM_A840_BINDLESS_INVALIDATE=0"),
     ("times", ""),
+    ("perfctr-on", ""),
+    ("perfctr-off", "NM_A840_PERFCTR=0"),
     ("prefix-off", "NATIVE_METAL_A829_LRZ_PREFIX=0"),
     ("prefix-on", ""),
     ("prefix-off", "NATIVE_METAL_A829_LRZ_PREFIX=1 NATIVE_METAL_DISABLE_LRZ=1"),

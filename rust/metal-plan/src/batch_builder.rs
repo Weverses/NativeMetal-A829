@@ -653,9 +653,8 @@ enum PlannedOp {
         dst: NmResourceToken,
         dst_offset: u64,
     } = 34038,
-    // gen8 perf-counter sample. The emitter programs a fixed
-    // 10-counter catalogue (a8xx_perfcntrs.json groups) and reads one 88-byte entry:
-    // [0]=CP_ALWAYS_ON_COUNTER timestamp, [1..]=catalogue values in emitter order.
+    // Gen8, 88 bytes: [0] CP_ALWAYS_ON_COUNTER, [1..] catalogue in emitter order.
+    // A829 reads the kernel-selected CP_ALWAYS_COUNT and marks slots [2..] unavailable.
     SamplePerfCounters {
         dst: NmResourceToken,
         dst_offset: u64,
