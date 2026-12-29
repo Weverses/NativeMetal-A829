@@ -54,11 +54,27 @@ issues no explicit barrier.
 * `6 clear --unorm` replaces R32Uint with RGBA8Unorm to isolate integer-fetch
   problems. It does not replace the R32Uint result.
 
+## Distinguish LRZ reuse from a new LRZ image
+
+With a driver that exports the A829 tail LRZ counters, compare
+`NATIVE_METAL_A829_TAIL_LRZ=0` and `1`. Both `seeds` and `reuses` are deltas
+over just the nine timed passes, excluding the depth prepass and warm-up.
+
+| Command | Expected with tail LRZ enabled | Check |
+|---|---|---|
+| `3 load --read-only` | `seeds=0 reuses=9` | A separate command buffer clears depth to 1 and writes 0.5 with a full-screen Less draw. Geometry uses LessEqual without writes. Every stored depth must still be 0.5. |
+| `6 clear --opaque` | `seeds=9 reuses=0` | Disable blending on all six targets. Only the last visible layer contributes in each region. |
+| Either command with `--overlap` | `seeds=0 reuses=0` | Self-feedback must not take the disjoint tail path. |
+| Original `3 load` | `seeds=0 reuses=0` | The depth-writing prefix follows a clear-only seed. |
+
+With tail LRZ disabled, check for two zero counters. An older bundle reports
+`tail_lrz=unavailable`, which cannot demonstrate selection or rejection.
+
 ## Read the result
 
 The prefix draws seven layers of 128-triangle indexed meshes in nine or 59
-regions. Six layers pass the depth test and blend additively, except that the
-six-target first color is replaced. The far layer reaches the five-pixel
+regions. By default six layers pass the depth test and blend additively,
+except that the six-target first color is replaced. The far layer reaches the five-pixel
 gutters only with cleared depth. One full-screen triangle reads colors 0/1
 or 0/1/2/5 and writes 2 or 4. On the final timed frame a separate blit reads
 back that output and depth. The CPU checks all four bytes and exact depth

@@ -20,9 +20,11 @@ vertex Vertex grid(uint id [[vertex_id]], constant float4 *params [[buffer(0)]])
     float2 uv = float2(id % 9, id / 9) * 0.125f;
     return {float4(params[0].xy + uv * params[0].zw, params[1].x, 1.f), params[1].yzw};
 }
-vertex float4 full(uint id [[vertex_id]]) {
-    return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, 0.f, 1.f);
+float4 triangle(uint id, float z) {
+    return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, z, 1.f);
 }
+vertex float4 full(uint id [[vertex_id]]) { return triangle(id, 0.f); }
+vertex float4 seedDepth(uint id [[vertex_id]]) { return triangle(id, 0.5f); }
 #if SIX && !UNORM
 using First = uint4;
 #else
@@ -101,7 +103,8 @@ static bool complete(id<MTLCommandBuffer> cb) {
 // Scope the counters to the same nine submissions as the timing samples.
 struct Counts {
     NmPm4PassEmitStats passes{};
-    uint64_t vsc = 0, unbinned = 0;
+    uint64_t vsc = 0, unbinned = 0, seeds = 0, reuses = 0;
+    bool tailLrz = false;
     bool read() {
         auto stats = (decltype(&nm_pm4_a8xx_get_pass_emit_stats))dlsym(bundleLib, "nm_pm4_a8xx_get_pass_emit_stats");
         auto bins = (decltype(&nm_pm4_a8xx_get_hw_vsc_passes))dlsym(bundleLib, "nm_pm4_a8xx_get_hw_vsc_passes");
@@ -113,13 +116,22 @@ struct Counts {
         stats(&passes);
         vsc = bins();
         unbinned = other();
+        using Counter = uint64_t (*)();
+        auto seed = (Counter)dlsym(bundleLib, "nm_pm4_a8xx_get_a829_tail_lrz_seeds");
+        auto reuse = (Counter)dlsym(bundleLib, "nm_pm4_a8xx_get_a829_tail_lrz_reuses");
+        tailLrz = seed && reuse;
+        if (tailLrz) {
+            seeds = seed();
+            reuses = reuse();
+        }
         return true;
     }
 };
 #endif
 
 struct Scene {
-    bool six, load, overlap, unorm;
+    bool six, load;
+    bool overlap = false, unorm = false, readOnly = false, opaque = false;
     unsigned columns() const { return six ? 10 : 3; }
     unsigned rows() const { return six ? 6 : 3; }
     unsigned cells() const { return six ? 59 : 9; }
@@ -169,15 +181,18 @@ struct Scene {
                 const bool interior = cell < cells() && x%w >= inset && x%w < w-inset &&
                                       y%h >= inset && y%h < h-inset;
                 const bool far = !interior && cell < cells() && !load;
-                // Either all six near layers (sum of IDs = 15), only layer 6, or none.
-                const unsigned n = interior ? 6 : unsigned(far), sum = interior ? 15 : far ? 6 : 0;
+                // Add six near layers (sum of IDs = 15), or keep just ID 5 if
+                // opaque. Outside, only the far layer (ID 6) can contribute.
+                const unsigned n = interior ? (opaque ? 1 : 6) : unsigned(far);
+                const unsigned sum = interior ? (opaque ? 5 : 15) : far ? 6 : 0;
                 const unsigned r0 = 1 + (x & 15), z0 = 3 + ((x ^ y) & 15);
                 const unsigned r = six ? (n ? r0 + (interior ? 5 : 6) : 0) : n*r0 + sum;
                 const unsigned g = n*(2 + ((y + cell) & 7)) + sum + (overlap ? (six ? n*z0 : 32) : 0);
                 const unsigned b = n*(z0 + (six ? 3 : 0));
                 const unsigned a = n*(4 + (frame & 15) + (six ? 5 : 0)) + sum;
                 const uint32_t expected = r | (g << 8) | (b << 16) | (a << 24);
-                const float z = interior ? ((cell & 1) ? .375f : .25f) : far ? .75f : load ? .5f : 1.f;
+                const float z = readOnly ? .5f : interior ? ((cell & 1) ? .375f : .25f)
+                                                          : far ? .75f : load ? .5f : 1.f;
                 if (rgba[p] != expected || depth[p] != z) {
                     if (!wrong && !wrongDepth)
                         fprintf(stderr, "first mismatch at %u,%u: %08x depth %.6g expected %08x depth %.6g\n",
@@ -221,7 +236,7 @@ static int run(Scene s) {
         a.clearColor = MTLClearColorMake(0, !s.six && i == 2 ? 32./255 : 0, 0, 0);
         a.storeAction = !s.six && i == 0 ? MTLStoreActionDontCare : MTLStoreActionStore;
         if (!s.six && i == 2) c.writeMask = MTLColorWriteMaskNone;
-        else if (!s.six || i != 0) {
+        else if (!s.opaque && (!s.six || i != 0)) {
             c.blendingEnabled = YES;
             c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = MTLBlendFactorOne;
         }
@@ -232,12 +247,28 @@ static int run(Scene s) {
     if (!za.texture) return 5;
     za.loadAction = MTLLoadActionClear;
     za.storeAction = MTLStoreActionStore;
-    za.clearDepth = s.load ? .5 : 1.;
+    za.clearDepth = s.load && !s.readOnly ? .5 : 1.;
     if (s.load) {
         auto seed = [MTLRenderPassDescriptor renderPassDescriptor];
         seed.depthAttachment = za;
         auto cb = [q commandBuffer];
-        [[cb renderCommandEncoderWithDescriptor:seed] endEncoding];
+        auto enc = [cb renderCommandEncoderWithDescriptor:seed];
+        if (s.readOnly) {
+            // A clear alone does not establish a comparison direction for LRZ.
+            auto sp = [MTLRenderPipelineDescriptor new];
+            sp.vertexFunction = [lib newFunctionWithName:@"seedDepth"];
+            sp.depthAttachmentPixelFormat = za.texture.pixelFormat;
+            auto pipeline = [dev newRenderPipelineStateWithDescriptor:sp error:&err];
+            auto sd = [MTLDepthStencilDescriptor new];
+            sd.depthCompareFunction = MTLCompareFunctionLess;
+            sd.depthWriteEnabled = YES;
+            auto less = [dev newDepthStencilStateWithDescriptor:sd];
+            if (!pipeline || !less) { NSLog(@"depth seed: %@", err); return 6; }
+            [enc setRenderPipelineState:pipeline];
+            [enc setDepthStencilState:less];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [enc endEncoding];
         if (!complete(cb)) return 6;
         za.loadAction = MTLLoadActionLoad;
     }
@@ -256,7 +287,7 @@ static int run(Scene s) {
     if (!lighting) { NSLog(@"lighting: %@", err); return 7; }
     auto ds = [MTLDepthStencilDescriptor new];
     ds.depthCompareFunction = MTLCompareFunctionLessEqual;
-    ds.depthWriteEnabled = YES;
+    ds.depthWriteEnabled = !s.readOnly;
     auto depth = [dev newDepthStencilStateWithDescriptor:ds];
     ds.depthCompareFunction = MTLCompareFunctionAlways;
     ds.depthWriteEnabled = NO;
@@ -310,7 +341,7 @@ static int run(Scene s) {
            width, height, mrt, s.cells()*7+1, !s.six ? "rgba16f" : s.unorm ? "rgba8" : "r32u",
            s.load ? "load" : "clear", (s.six ? 39u : 3u) | (s.overlap ? 1u << s.output() : 0u),
            1u << s.output(), warm, warmMs, samples);
-    printf(" gpu_samples_ms=");
+    printf(" read_only=%u opaque=%u gpu_samples_ms=", unsigned(s.readOnly), unsigned(s.opaque));
     for (unsigned i = 0; i < samples; ++i) printf("%s%.3f", i ? "," : "", gpu[i]);
     std::sort(gpu.begin(),gpu.end());
     std::sort(wall.begin(),wall.end());
@@ -319,6 +350,10 @@ static int run(Scene s) {
     printf(" gmem=%llu sysmem=%llu vsc=%llu unbinned=%llu",
            after.passes.gmem_emitted-before.passes.gmem_emitted, after.passes.sysmem_emitted-before.passes.sysmem_emitted,
            after.vsc-before.vsc, after.unbinned-before.unbinned);
+    if (before.tailLrz && after.tailLrz)
+        printf(" seeds=%llu reuses=%llu", after.seeds-before.seeds, after.reuses-before.reuses);
+    else
+        printf(" tail_lrz=unavailable");
 #else
     printf(" counters=unavailable");
 #endif
@@ -328,15 +363,18 @@ static int run(Scene s) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         auto usage = [] {
-            fprintf(stderr, "usage: tail_fetch 3|6 clear|load [--overlap] [--unorm (6 only)]\n");
+            fprintf(stderr, "usage: tail_fetch 3|6 clear|load [--overlap] [--unorm (6 only)] "
+                            "[--read-only (3 load)] [--opaque (6 clear)]\n");
             return 2;
         };
         if (argc < 3 || (strcmp(argv[1],"3") && strcmp(argv[1],"6")) ||
             (strcmp(argv[2],"clear") && strcmp(argv[2],"load"))) return usage();
-        Scene scene{!strcmp(argv[1],"6"), !strcmp(argv[2],"load"), false, false};
+        Scene scene{!strcmp(argv[1],"6"), !strcmp(argv[2],"load")};
         for (int i = 3; i < argc; ++i) {
             if (!strcmp(argv[i],"--overlap")) scene.overlap = true;
             else if (scene.six && !strcmp(argv[i],"--unorm")) scene.unorm = true;
+            else if (!scene.six && scene.load && !strcmp(argv[i],"--read-only")) scene.readOnly = true;
+            else if (scene.six && !scene.load && !strcmp(argv[i],"--opaque")) scene.opaque = true;
             else return usage();
         }
         return run(scene);
