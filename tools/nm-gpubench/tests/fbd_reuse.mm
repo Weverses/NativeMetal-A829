@@ -13,8 +13,7 @@
 #include <vector>
 
 // As in nm-gpubench's PassProbe, look in locally loaded plug-ins too.
-static auto counters() -> decltype(&nm_pm4_a8xx_get_a840_fb_fetch_drain) {
-    constexpr auto name = "nm_pm4_a8xx_get_a840_fb_fetch_drain";
+template<typename Fn> static Fn counter(const char *name) {
     void *p = dlsym(RTLD_DEFAULT, name);
     for (uint32_t i = 0, n = _dyld_image_count(); !p && i < n; ++i) {
         const char *img = _dyld_get_image_name(i);
@@ -24,7 +23,7 @@ static auto counters() -> decltype(&nm_pm4_a8xx_get_a840_fb_fetch_drain) {
             dlclose(h);
         }
     }
-    return reinterpret_cast<decltype(&nm_pm4_a8xx_get_a840_fb_fetch_drain)>(p);
+    return reinterpret_cast<Fn>(p);
 }
 
 static bool submit(id<MTLCommandBuffer> cb) {
@@ -88,7 +87,9 @@ fragment Output feed1(half4 v [[color(1)]]) { return {half4(v.y, v.x, 1.0h - v.z
         }
         auto buf = [dev newBufferWithLength:w*h*4 options:MTLResourceStorageModeShared];
         if (!buf.contents) return 6;
-        auto stats = counters();
+        auto stats = counter<decltype(&nm_pm4_a8xx_get_a840_fb_fetch_drain)>("nm_pm4_a8xx_get_a840_fb_fetch_drain");
+        auto syncs = counter<decltype(&nm_pm4_a8xx_get_a840_fast_sync_barriers)>("nm_pm4_a8xx_get_a840_fast_sync_barriers");
+        const uint64_t before = syncs ? syncs() : 0;
         NmPm4A840FbFetchDrainStats start{}, end{};
         if (stats) stats(&start);
         std::vector<double> times;
@@ -134,8 +135,10 @@ fragment Output feed1(half4 v [[color(1)]]) { return {half4(v.y, v.x, 1.0h - v.z
                mrt, 1+2*stripes, frames, times[times.size()/2], times.front(), times.back(), wrong, w*h*frames);
         if (stats) {
             stats(&end);
-            printf("mode=%u fetches=%llu drains=%llu\n", end.mode, (unsigned long long)(end.fetch_draws-start.fetch_draws),
+            printf("mode=%u fetches=%llu drains=%llu", end.mode, (unsigned long long)(end.fetch_draws-start.fetch_draws),
                    (unsigned long long)(end.drained_draws-start.drained_draws));
+            if (syncs) printf(" fastsync=%llu", (unsigned long long)(syncs() - before));
+            puts("");
         } else {
             puts("counters=unavailable");
         }

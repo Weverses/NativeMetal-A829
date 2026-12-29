@@ -1703,8 +1703,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             // Metal's descriptor stencil_enable is then masked off before reaching RB.
             if (!scan.bound || !scan.ds.depth_test_enable || !same_dir) return false;
             if (scan.wrote) scan.end = j + 1u;
-            if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)
-                ++scan.indexed;
+            // A pair of screen-sized triangles didn't amortize LRZ on A829,
+            // even with heavy overdraw. Count only known mesh draws towards
+            // the long-pass threshold; an indirect count is not a proof.
+            if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                const uint32_t prim = static_cast<uint32_t>(c.inline_args[1]);
+                const uint32_t count = static_cast<uint32_t>(c.inline_args[2]);
+                if ((prim == NM_PRIM_TRIANGLE_LIST && count >= 9u) ||
+                    (prim == NM_PRIM_TRIANGLE_STRIP && count >= 5u)) ++scan.indexed;
+            }
             scan.wrote |= scan.ds.depth_write_enable != 0u;
             break;
         }

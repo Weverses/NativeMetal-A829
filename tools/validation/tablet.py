@@ -118,6 +118,7 @@ def run(board, build, out, report, tuning=False):
         stage(build, directory, receipt, tuning)
         if tuning:
             from tuning import measure
+            execute("page_hazards", ["./page_hazards"])
             measure(out, report, directory, prefix, remote)
             return
         for name in ("nir", "nir-local", "ir3"):

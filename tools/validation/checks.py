@@ -62,6 +62,8 @@ def check(name, text):
                     metric(row["name"] + "." + stat + "_ms", row["wall_ms"][stat])
     elif name in COUNTS:
         require(len(re.findall("^PASS ", text, re.M)) == COUNTS[name], f"{name}: incomplete cases")
+    elif name == "page_hazards":
+        require(text.strip() == "PASS page hazards: 65536 bytes, 8 pages, RAW/WAR/WAW", "incomplete blit readback")
     elif name == "texture":
         require("bad=0/262144" in text, "mixed texture/buffer readback")
     elif name == "trav":

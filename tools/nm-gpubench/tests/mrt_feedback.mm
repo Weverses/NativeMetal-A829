@@ -13,10 +13,25 @@
 
 // --depth-prefix: two visible distances, then fully hidden geometry, then
 // equality-tested fetches at both distances. Test both conventions for Z.
-static int run(id<MTLDevice> dev, bool prefix, bool reverse) {
+// --indexed-depth: long geometry pass with 512 triangles per draw.
+static int run(id<MTLDevice> dev, bool prefix, bool reverse, bool indexed) {
     @autoreleasepool {
-        constexpr int w = 1024, h = 768, mrt = 4, draws = 256, layers = 3, steps = 128;
-        constexpr int hidden = 32;
+        constexpr int mrt = 4, draws = 256, layers = 3, steps = 128;
+        const unsigned w = indexed ? 1920 : 1024, h = indexed ? 1080 : 768;
+        const int hidden = indexed ? 128 : 32;
+        // Cover the same image with independently indexed triangles. Keep the
+        // projected coordinates exact so equal-depth feedback tests every pixel.
+        std::vector<uint16_t> ids;
+        id<MTLBuffer> indices = nil;
+        if (indexed) {
+            for (unsigned y = 0; y < 16; ++y)
+                for (unsigned x = 0; x < 16; ++x)
+                    for (unsigned offset : {0, 1, 17, 1, 18, 17})
+                        ids.push_back(y * 17 + x + offset);
+            indices = [dev newBufferWithBytes:ids.data() length:ids.size() * sizeof(uint16_t)
+                                       options:MTLResourceStorageModeShared];
+            if (!indices) return 24;
+        }
         uint64_t (*lrzPasses)() = nullptr;
 #ifdef MTLCreateSystemDefaultDevice
         // The tablet validation harness supplies the handle of the isolated driver.
@@ -38,6 +53,10 @@ vertex V depthVert(uint i [[vertex_id]],constant float2& param [[buffer(0)]]) {
   float2 a = float2(i & 1, i >> 1);
   return {float4(a*2.0-1.0,param.x,1.0),float2(param.y,a.y)};
 }
+vertex V gridVert(uint i [[vertex_id]],constant float2& param [[buffer(0)]]) {
+  float2 a = float2(i % 17, i / 17) * (1.f/16);
+  return {float4(a*2.0-1.0,param.x,1.0),float2(param.y,a.y)};
+}
 struct O {half4 a [[color(0)]];half4 b [[color(1)]];half4 c [[color(2)]];half4 d [[color(3)]];};
 fragment O frag(V v [[stage_in]]) {
   half4 x=half4(v.uv.x,v.uv.y,0.5,1.0);
@@ -54,7 +73,7 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
             return 12;
         }
         auto pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:prefix ? @"depthVert" : @"vert"];
+        pd.vertexFunction = [lib newFunctionWithName:indexed ? @"gridVert" : prefix ? @"depthVert" : @"vert"];
         pd.fragmentFunction = [lib newFunctionWithName:@"frag"];
         auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
         for (int i = 0; i <= mrt; i++) {
@@ -118,7 +137,11 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
                     auto draw = [&](float z, float red) {
                         float param[] = {reverse ? 1.f - z : z, red};
                         [enc setVertexBytes:param length:sizeof(param) atIndex:0];
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                        if (indexed)
+                            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:ids.size()
+                                indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:0];
+                        else
+                            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
                     };
                     [enc setScissorRect:{0, 0, w / 2, h}];
                     draw(.25f, .25f);
@@ -208,11 +231,12 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        const bool prefix = argc == 2 && !std::strcmp(argv[1], "--depth-prefix");
+        const bool indexed = argc == 2 && !std::strcmp(argv[1], "--indexed-depth");
+        const bool prefix = indexed || (argc == 2 && !std::strcmp(argv[1], "--depth-prefix"));
         if (argc != 1 && !prefix) return 2;
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return 11;
-        int rc = run(dev, prefix, false);
-        return prefix && !rc ? run(dev, true, true) : rc;
+        int rc = run(dev, prefix, false, indexed);
+        return prefix && !rc ? run(dev, true, true, indexed) : rc;
     }
 }

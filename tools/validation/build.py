@@ -24,6 +24,8 @@ TABLET = {name: HERE / "cases" / (name + ".mm") for name in ("barrier", "corpus"
 
 TUNING = {
     "mrt": COMMON["mrt"], "filters": COMMON["filters"],
+    "page_hazards": HERE / "cases/page_hazards.mm",
+    "half_select": TOOLS / "nm-gpubench/tests/half_select.mm",
     "fetch_window": TOOLS / "nm-gpubench/tests/fetch_window.mm",
     "fbd_reuse": TOOLS / "nm-gpubench/tests/fbd_reuse.mm",
 }
