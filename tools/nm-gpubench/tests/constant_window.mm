@@ -36,6 +36,36 @@ int main(int argc, char **argv) {
         auto dev = MTLCreateSystemDefaultDevice();
         auto queue = [dev newCommandQueue];
         NSError *err = nil;
+#ifdef NM_FETCH_SAVE_LIBRARY
+        // Compiler-only negative controls. Keep the device oracle's library
+        // and its bindings unchanged, even when testing an older driver.
+        source = [source stringByAppendingString:@R"(
+struct DeviceArgs { device const Params *table [[id(0)]]; };
+#define NEGATIVE(name, Type, Addr, lastValue, before, after) \
+kernel void name(constant Type &args [[buffer(0)]], constant uint &offset [[buffer(1)]], \
+                 texture2d<uint, access::write> dst [[texture(0)]], device uint *sink [[buffer(2)]], \
+                 uint2 g [[thread_position_in_grid]]) { \
+    Addr Params *p = (Addr Params *)((Addr uchar *)args.table + offset); \
+    uint seed = p->lo.x ^ (g.y * 256 + g.x), last = lastValue, n = p->lo.y; \
+    before; \
+    if (seed & 4) { dst.write(uint4(seed + last), g); return; } \
+    for (uint k = 0; k < n; ++k) { \
+        if (seed & 1) seed = seed * p->a.y + p->b.x; \
+        else seed = (seed ^ p->c.z) + p->d.w; \
+        seed ^= seed >> 9; \
+    } \
+    after; \
+    dst.write(uint4(seed ^ last), g); \
+}
+NEGATIVE(outside, Args, constant, p->lo.z, , )
+NEGATIVE(prior_store, Args, constant, p->hi.w, dst.write(uint4(seed + last), g), )
+NEGATIVE(shifted, Args, constant, p->hi.w,
+         p = (constant Params *)((constant uchar *)args.table + (offset >> 1)), )
+NEGATIVE(as1, DeviceArgs, device const, p->hi.w, , )
+NEGATIVE(writable, Args, constant, p->hi.w, , sink[g.y * 256 + g.x] = seed)
+NEGATIVE(barrier, Args, constant, p->hi.w, threadgroup_barrier(mem_flags::mem_device), )
+)"];
+#endif
         auto lib = [dev newLibraryWithSource:source options:nil error:&err];
         if (!lib || !queue) { NSLog(@"Metal: %@", err); return 1; }
 #ifdef NM_FETCH_SAVE_LIBRARY
