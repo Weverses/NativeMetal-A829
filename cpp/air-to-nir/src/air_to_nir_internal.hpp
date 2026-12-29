@@ -51,12 +51,23 @@ inline bool gen8_passes_on() {
     return on;
 }
 
-inline bool fs_loop_pressure_on() {
+inline bool fs_select_fold_on() {
     static const bool on = [] {
-        const char *e = std::getenv("NM_AIR_FS_LOOP_PRESSURE");
-        return e && e[0] == '1' && !e[1];
+        const char *e = std::getenv("NM_AIR_FS_SELECT_FOLD");
+        return !(e && e[0] == '0' && !e[1]);
     }();
     return on;
+}
+
+// By default only try the shorter live ranges for a proven case map.
+// An explicit 0 still suppresses the extra loop compilation.
+inline bool fs_loop_pressure_on(bool case_map = false) {
+    static const int mode = [] {
+        const char *e = std::getenv("NM_AIR_FS_LOOP_PRESSURE");
+        if (!e) return -1;
+        return e[0] == '1' && !e[1] ? 1 : 0;
+    }();
+    return mode < 0 ? case_map : mode != 0;
 }
 
 inline bool fs_global_addr_on() {

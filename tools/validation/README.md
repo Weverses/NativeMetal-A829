@@ -207,7 +207,8 @@ caches disabled, and alternate off/on/on/off. Test one switch at a time.
 | `fragment_bits --gather` | Select compact native offsets for read-only fields | `NM_AIR_FS_GLOBAL_ADDR=0` disables |
 | `fragment_demote` | Move a legal transparent-fragment discard before independent work | `NM_AIR_NO_EARLY_DISCARD=1` disables |
 | `guarded_window` | Reuse constant fields in a loop after a dominating access | `NM_AIR_GUARDED_WINDOWS=0` disables |
-| `fragment_bits --loop` and `--loop-hot` | Restrict motion of loop-invariant expressions to reduce register pressure | `NM_AIR_FS_LOOP_PRESSURE=1` opts in |
+| `fragment_bits --cases` | Reuse an integer case predicate, including when other arms collide | `NM_AIR_FS_SELECT_FOLD=0` disables |
+| `fragment_bits --loop` and `--loop-hot` | Restrict motion of loop-invariant expressions to reduce register pressure | Automatic for matched case maps only. `NM_AIR_FS_LOOP_PRESSURE=1` expands to other eligible loops; `=0` disables this retry. |
 | `loop_sample` | Overlap arithmetic with conditional sampling and simplify narrow layer conversions | `NM_AIR_LOOP_SAMPLE=1` opts in |
 
 The discard probe checks three attachments both with and without discarded

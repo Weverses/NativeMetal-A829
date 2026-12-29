@@ -7334,6 +7334,66 @@ static bool can_move_fragment_demote(nir_shader *nir) {
     return true;
 }
 
+// Equality after a scalar integer case map can reuse the original
+// predicate. Check every arm, including the default: if two inputs map
+// to the requested value, one predicate alone would be insufficient.
+nir_def *case_predicate(nir_alu_instr *eq) {
+    if (eq->op != nir_op_ieq || eq->def.num_components != 1) return nullptr;
+    auto split_eq = [](nir_alu_instr *op, nir_scalar &key, uint64_t &value) {
+        unsigned c = nir_src_is_const(op->src[1].src) ? 1 : 0;
+        if (!nir_src_is_const(op->src[c].src)) return false;
+        auto &src = op->src[1 - c];
+        key = nir_get_scalar(src.src.ssa, src.swizzle[0]);
+        value = nir_alu_src_as_uint(op->src[c]);
+        return true;
+    };
+
+    nir_scalar map{}, key{};
+    constexpr unsigned max_cases = 16; // Bound the scan even for pathological select trees.
+    uint64_t target, cases[max_cases];
+    if (!split_eq(eq, map, target)) return nullptr;
+    unsigned count = 0;
+    nir_def *predicate = nullptr;
+    while (!nir_scalar_is_const(map)) {
+        auto *select = nir_def_as_alu_or_null(map.def);
+        if (!select || select->op != nir_op_bcsel || select->def.num_components != 1 ||
+            !nir_src_is_const(select->src[1].src) || count == max_cases) return nullptr;
+        auto *test = nir_def_as_alu_or_null(select->src[0].src.ssa);
+        nir_scalar input{};
+        if (!test || test->op != nir_op_ieq || test->def.num_components != 1 ||
+            !split_eq(test, input, cases[count])) return nullptr;
+        if (count && !nir_scalar_equal(input, key)) return nullptr;
+        for (unsigned i = 0; i < count; ++i) if (cases[i] == cases[count]) return nullptr;
+        key = input;
+        ++count;
+        if (nir_alu_src_as_uint(select->src[1]) == target) {
+            if (predicate) return nullptr;
+            predicate = &test->def;
+        }
+        map = nir_get_scalar(select->src[2].src.ssa, select->src[2].swizzle[0]);
+    }
+    if (count < 2 || !predicate || nir_scalar_as_uint(map) == target) return nullptr;
+    return predicate;
+}
+
+bool reuse_case_predicate(nir_builder *, nir_alu_instr *eq, void *) {
+    auto *predicate = case_predicate(eq);
+    if (!predicate) return false;
+    nir_def_rewrite_uses(&eq->def, predicate);
+    return true;
+}
+
+bool has_case_predicate(nir_shader *s) {
+    nir_foreach_function_impl (impl, s) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (ins, block) {
+                if (ins->type == nir_instr_type_alu && case_predicate(nir_instr_as_alu(ins))) return true;
+            }
+        }
+    }
+    return false;
+}
+
 // The front-end passes for gen8: those its programs were tested with. The ones above were tuned on gen7;
 // NATIVE_METAL_AIR_GEN8_PASSES=1 takes them for gen8 as well (tuned_passes_on).
 bool run_plain_frontend_nir_passes(nir_shader *nir, std::string &budget_err, bool try_demote) {
@@ -13807,6 +13867,13 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         has_fragment_gather(nir))
         pre_global_ir3_nir = nir_shader_clone(nullptr, nir);
 
+    // Folding a case map can lengthen predicate live ranges. Keep the
+    // original compile and compare the actual schedule and wave budget.
+    nir_shader *case_nir = nullptr;
+    if (!tuned && chip_id == NM_AIR_CHIP_ADRENO_829 && entry.stage == AirStage::Fragment &&
+        !legacy_v34_mode() && fs_select_fold_on() && has_case_predicate(nir))
+        case_nir = nir_shader_clone(nullptr, nir);
+
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
@@ -13816,6 +13883,7 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         if (pre_f2f32_phi_nir) ralloc_free(pre_f2f32_phi_nir);
         if (pre_hoist_nir) ralloc_free(pre_hoist_nir);
         if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
+        if (case_nir) ralloc_free(case_nir);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
@@ -13838,6 +13906,7 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         if (pre_f2f32_phi_nir) ralloc_free(pre_f2f32_phi_nir);
         if (pre_hoist_nir) ralloc_free(pre_hoist_nir);
         if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
+        if (case_nir) ralloc_free(case_nir);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
@@ -13855,7 +13924,7 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
     const uint32_t retry_max_insns = s_retry_max_insns >= 0 ? static_cast<uint32_t>(s_retry_max_insns) : tuned ? 0u : 12000u;
     if (retry_max_insns != 0u && v->info.sizedwords / 2u > retry_max_insns) {
         for (nir_shader **retry : {&pre_lsr_unroll_nir, &pre_licm_nir, &pre_f2f32_phi_nir, &pre_hoist_nir,
-                                   &pre_global_ir3_nir, &spill_retry_nir, &w128_retry_nir}) {
+                                   &pre_global_ir3_nir, &case_nir, &spill_retry_nir, &w128_retry_nir}) {
             if (*retry) ralloc_free(*retry);
             *retry = nullptr;
         }
@@ -13976,14 +14045,21 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         // when loop-carried lighting branches contain invariant expressions.
         // The low-wave fallback above has already tried this mode.
         if (entry.stage != AirStage::Fragment || chip_id != NM_AIR_CHIP_ADRENO_829 ||
-            !fs_loop_pressure_on() || !air_wave_enabled() || needs_licm_fb() ||
+            !fs_loop_pressure_on(case_nir != nullptr) || !air_wave_enabled() || needs_licm_fb() ||
             nm_waves(v) == compiler->info->max_waves || v->info.instrs_count < 512 || !v->info.sy) {
             ralloc_free(pre_licm_nir);
             pre_licm_nir = nullptr;
         }
     }
 
-    auto try_fragment_variant = [&](nir_shader *snapshot, bool trim_licm, bool split_addr) {
+    auto try_fragment_variant = [&](nir_shader *snapshot, bool trim_licm, bool split_addr, bool fold_cases) {
+        if (fold_cases) {
+            if (!nir_shader_alu_pass(snapshot, reuse_case_predicate, nir_metadata_control_flow, nullptr)) {
+                ralloc_free(snapshot);
+                return;
+            }
+            nir_opt_dce(snapshot);
+        }
         if (trim_licm) {
             run_nm_licm(snapshot, NmLicmMode::DomOnly);
             round_half_conversions(snapshot);
@@ -13997,6 +14073,7 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         // compensate for spills or a substantial increase in synchronization.
         auto better = [&] {
             const auto &a = trial->info, &b = v->info;
+            if (fold_cases && a.instrs_count >= b.instrs_count) return false;
             if (trim_licm && nm_waves(trial) > nm_waves(v))
                 return a.instrs_count <= b.instrs_count + b.instrs_count / 32 &&
                        a.sy <= b.sy + b.sy / 16 && a.ss <= b.ss && trial->instrlen <= v->instrlen + v->instrlen / 16;
@@ -14011,7 +14088,8 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
             if (s_log_w128)
                 std::fprintf(stderr, "[NM-AIR] %s fn=%s fr=%d->%d waves=%d->%d "
                              "instr=%u->%u sy=%u->%u ss=%u->%u\n",
-                             trim_licm ? "FS-LOOP-PRESSURE" : "FS-GLOBAL-ADDR", entry.func_name.c_str(),
+                             fold_cases ? (trim_licm ? "FS-CASE-LOOP" : "FS-CASE") :
+                                          (trim_licm ? "FS-LOOP-PRESSURE" : "FS-GLOBAL-ADDR"), entry.func_name.c_str(),
                              v->info.max_reg + 1, trial->info.max_reg + 1, v->info.max_waves, trial->info.max_waves,
                              v->info.instrs_count, trial->info.instrs_count, v->info.sy, trial->info.sy,
                              v->info.ss, trial->info.ss);
@@ -14026,8 +14104,9 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
 
     if (!tuned) {
         const bool split_addr = pre_global_ir3_nir != nullptr;
-        if (pre_global_ir3_nir) try_fragment_variant(pre_global_ir3_nir, false, true);
-        if (pre_licm_nir) try_fragment_variant(pre_licm_nir, true, split_addr);
+        if (pre_global_ir3_nir) try_fragment_variant(pre_global_ir3_nir, false, true, false);
+        if (pre_licm_nir) try_fragment_variant(pre_licm_nir, true, split_addr, case_nir != nullptr);
+        if (case_nir) try_fragment_variant(case_nir, false, split_addr, true);
         pre_global_ir3_nir = pre_licm_nir = nullptr;
     }
 

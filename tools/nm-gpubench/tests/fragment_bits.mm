@@ -6,6 +6,7 @@
 // processes. A cold run with NATIVE_METAL_LOG_LICM=1 reports BITREV-FOLD.
 // --gather instead tests Tier-2 record addressing: NM_AIR_FS_GLOBAL_ADDR
 // 0 vs 1, with NATIVE_METAL_LOG_W128=1 reporting FS-GLOBAL-ADDR.
+// --cases checks a case map and rejects ambiguous defaults and mixed inputs.
 // --loop and --loop-hot vary branch frequency without changing shaders.
 // NM_AIR_FS_LOOP_PRESSURE 0 vs 1, NATIVE_METAL_LOG_W128=1: FS-LOOP-PRESSURE.
 #import <Foundation/Foundation.h>
@@ -44,6 +45,22 @@ fragment uint4 scrambled(float4 pos [[position]], constant uint &seed [[buffer(0
     for (uint i = 0; i < 8; ++i) {
         uint b = tap((off & ~112u) | (i << 4));
         sum += uint4(b, b >> 5, b ^ off, b * b);
+    }
+    return sum;
+}
+
+fragment uint4 case_map(float4 pos [[position]], constant uint2 &p [[buffer(0)]]) {
+    uint4 sum = uint4(uint(pos.x), uint(pos.y), p.y, 0);
+    for (uint i = 0; i < p.x; ++i) {
+        uint a = sum.x & 7, b = sum.y & 7;
+        uint tag = a == 0 ? 13 : a == 1 ? 29 : a == 2 ? 11 : a == 3 ? 19 : 97;
+        uint shared = a == 0 ? 23 : a == 1 ? 19 : a == 2 ? 23 : 11;
+        uint other = a == 0 ? 11 : b == 1 ? 29 : a == 2 ? 13 : 97;
+        uint fallback = a == 0 ? 17 : a == 1 ? 31 : a == 2 ? 3 : 17;
+        sum.x += tag == 13 ? sum.z : tag == 29 ? 5 : tag == 11 ? 7 : tag == 19 ? sum.y : 3;
+        sum.y = (sum.y >> 1) ^ (shared == 23 ? sum.x : 7);
+        sum.z += other == 29 ? 13 : sum.x;
+        sum.w ^= fallback == 17 ? sum.z : sum.y;
     }
     return sum;
 }
@@ -101,6 +118,19 @@ static Pixel oracle(unsigned x, unsigned y, unsigned seed) {
         p[3] += b * b;
     }
     return p;
+}
+
+static Pixel case_oracle(unsigned x, unsigned y, unsigned seed, unsigned count) {
+    Pixel v{x, y, seed, 0};
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned a = v[0] % 8, b = v[1] % 8;
+        const unsigned increments[] = {v[2], 5, 7, v[1], 3, 3, 3, 3};
+        v[0] += increments[a];
+        v[1] = (v[1] >> 1) ^ ((a == 0 || a == 2) ? v[0] : 7);
+        v[2] += a != 0 && b == 1 ? 13 : v[0];
+        v[3] ^= a == 1 || a == 2 ? v[1] : v[2];
+    }
+    return v;
 }
 
 static Pixel gather(unsigned x, unsigned y, unsigned offset, unsigned count,
@@ -163,8 +193,9 @@ int main(int argc, const char **argv) {
         bool records = argc == 2 && !std::strcmp(argv[1], "--gather");
         bool hot = argc == 2 && !std::strcmp(argv[1], "--loop-hot");
         bool loop = hot || (argc == 2 && !std::strcmp(argv[1], "--loop"));
-        if (argc != 1 && !records && !loop) return 9;
-        NSString *name = records ? @"gather_fields" : loop ? @"branch_taps" : @"scrambled";
+        bool cases = argc == 2 && !std::strcmp(argv[1], "--cases");
+        if (argc != 1 && !records && !loop && !cases) return 9;
+        NSString *name = records ? @"gather_fields" : loop ? @"branch_taps" : cases ? @"case_map" : @"scrambled";
         pd.fragmentFunction = [lib newFunctionWithName:name];
         pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Uint;
         auto pipe = [device newRenderPipelineStateWithDescriptor:pd error:&err];
@@ -212,15 +243,15 @@ int main(int argc, const char **argv) {
             auto cb = [queue commandBuffer];
             auto enc = [cb renderCommandEncoderWithDescriptor:rp];
             [enc setRenderPipelineState:pipe];
-            uint32_t params[] = {7u, seed};
+            uint32_t params[] = {cases ? 48u : 7u, seed};
             if (records) {
                 [enc setFragmentBuffer:ab offset:0 atIndex:0];
                 [enc setFragmentBytes:params length:sizeof(params) atIndex:1];
                 [enc useResource:fields usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
                 [enc useResource:list usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-            } else if (loop) {
+            } else if (loop || cases) {
                 [enc setFragmentBytes:params length:sizeof(params) atIndex:0];
-                [enc setFragmentBuffer:fields offset:0 atIndex:1];
+                if (loop) [enc setFragmentBuffer:fields offset:0 atIndex:1];
             } else {
                 [enc setFragmentBytes:&seed length:sizeof(seed) atIndex:0];
             }
@@ -256,6 +287,8 @@ int main(int argc, const char **argv) {
                 if (records)
                     want = gather(i % W, i / W, seed, params[0], static_cast<const Pixel *>(fields.contents),
                                   static_cast<const uint32_t *>(list.contents));
+                else if (cases)
+                    want = case_oracle(i % W, i / W, seed, params[0]);
                 else if (loop)
                     want = loop_oracle(i % W, i / W, seed, params[0], static_cast<const Pixel *>(fields.contents));
                 else
