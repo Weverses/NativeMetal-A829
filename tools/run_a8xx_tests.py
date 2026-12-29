@@ -27,6 +27,8 @@ RULES = [
     ("fsync-refused", "NATIVE_METAL_ENABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_FAST_SYNC=1"),
     ("fsync-off", "NATIVE_METAL_DISABLE_FAST_SYNC=1"),
     ("fbd-all", "NATIVE_METAL_FB_FETCH_DRAIN=2"),
+    ("fbd-ref", ""),
+    ("fbd-reuse", "NATIVE_METAL_A829_FBD_REUSE=1"),
     ("fbd-spm", "NATIVE_METAL_FB_FETCH_SPM=1"),
     ("first-2", "NATIVE_METAL_A840_SYSMEM_FIRST=2"),
     ("present-on", ""),

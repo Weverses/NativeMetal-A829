@@ -1276,6 +1276,16 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
+    // The planner tags its in-pass FB-fetch barrier [1,0,0]. Record the actual emitted
+    // clean/invalidate + WMW/WFI, not just the request: scoped, elided or partial barriers
+    // cannot supply this proof. A clean blit cache has no pending resolve to write back.
+    // IB1 is append-only; even a single intervening packet invalidates this position.
+    if (in_pass() && src_stages == 1u && dst_stages == 0u && resource_hints == 0u &&
+        flush_writes && invalidate_reads && want_ccu_clean_color && want_ccu_clean_depth &&
+        want_uche_inv && (!has_dirty_blit || emitted_resolve_clean)) {
+        fb_fetch_sync_end_ = word_count();
+    }
+
     if (want_ccu_clean_color) dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
     if (want_ccu_clean_depth) dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
     if (want_ccu_clean_blit || emitted_resolve_clean) dirty_domains_ &= ~NM_DIRTY_BLIT_CACHE;
@@ -1674,7 +1684,13 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
     return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
 }
 
-NmEmitStatus IbWriter::emit_a840_sysmem_fb_feedback_drain() {
+NmEmitStatus IbWriter::emit_a840_sysmem_fb_feedback_drain(bool allow_reuse, bool &reused) {
+    reused = allow_reuse && fb_fetch_sync_end_ != 0u && word_count() == fb_fetch_sync_end_ && last_pkt_was_wfi();
+    if (reused) {
+        // Keep the original drain's final ME wait and its effect on barrier coalescing.
+        reset_barrier_state();
+        return emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    }
     // Method of lenzhang/UniXNU-xiaomipad8pro tooling/metal/turnip-a830/mesa/
     // 0007-turnip-darwin-sysmem-feedback-flush.patch (main f51637c9, MIT): in a sysmem pass a fragment shader that
     // reads the attachment being rendered reads it through UCHE while the earlier draws' pixels may still sit in the

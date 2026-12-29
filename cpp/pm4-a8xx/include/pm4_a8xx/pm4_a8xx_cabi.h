@@ -94,7 +94,8 @@ uint64_t nm_pm4_a8xx_get_a840_gmem_lrz_stopped(void);
 /* The Adreno 840 framebuffer-fetch drain. mode: 0 off (NATIVE_METAL_FB_FETCH_DRAIN=0 or the
  * boot word nm-fbfetch-drain=0), 1 before each sysmem draw whose pipeline reads its attachments (default), 2 before
  * every draw of a sysmem pass with such a pipeline. spm_overlap: NATIVE_METAL_FB_FETCH_SPM=1 (FLUSH_PER_OVERLAP).
- * drained_draws: draws emitted behind the drain; fetch_draws: sysmem draws whose pipeline reads its attachments
+ * drained_draws: full standalone drains (excludes A829 NATIVE_METAL_A829_FBD_REUSE=1 barrier reuse);
+ * fetch_draws: sysmem draws whose pipeline reads the pass attachments
  * (counted in every mode); passes: sysmem passes with such a pipeline or the raster-order feedback flag.
  * Reset by nm_pm4_a8xx_reset_pass_emit_stats. */
 typedef struct NmPm4A840FbFetchDrainStats {

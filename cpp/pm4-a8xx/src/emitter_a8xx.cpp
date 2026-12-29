@@ -1441,6 +1441,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         // attachments or it carries the raster-order feedback flag, and whether the bound pipeline reads them.
         bool fbd_sysmem = false;
         bool fbd_pass_any = false;
+        bool allow_fbd_reuse = false;
         bool pipe_reads_fb = false;
         bool scope_fetch = false, fetch_ordered = false, pipe_feeds_back = false;
         bool path_scheduled = false, path_drain = false, path_unordered = false;
@@ -1495,6 +1496,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     uint64_t batch_zd_sys_empty = 0ULL;
     uint64_t batch_zd_gmem_tiles = 0ULL;
     const uint32_t fbd_mode = a840_fb_fetch_drain_mode();
+    static const bool sReuseFbBarrier = []() {
+        const char *v = std::getenv("NATIVE_METAL_A829_FBD_REUSE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
     // Whether a draw of an emitted (not GMEM-recorded) Adreno 840 sysmem pass waits behind the
     // framebuffer-fetch drain: mode 1, the bound pipeline reads the pass's attachments; mode 2, the pass has any
     // such pipeline or the raster-order feedback flag; mode 0, never.
@@ -1514,9 +1519,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         if (record_only || !ps.fbd_sysmem) return NM_EMIT_OK;
         if (ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
         if (fbd_wanted(ps, false)) {
-            batch_a840_fbd_draws += 1ULL;
-            const auto rc = w.emit_a840_sysmem_fb_feedback_drain();
+            // Only fold a duplicate drain into an immediately preceding FastSync barrier.
+            // No draw crosses the barrier, even when the shader reads its own output.
+            bool reused = false;
+            const auto rc = w.emit_a840_sysmem_fb_feedback_drain(ps.allow_fbd_reuse, reused);
             if (rc != NM_EMIT_OK) return rc;
+            if (!reused) ++batch_a840_fbd_draws;
         }
         // As in Turnip's dynamic prim mode, order the draws that need it, not every primitive of a pass that contains
         // one. The latest drain has finished all writes that this draw fetches, so only a draw that writes what it reads
@@ -5517,8 +5525,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
                             // SINGLE_PRIM_MODE governs colour feedback, not ordinary depth/stencil
                             // testing. In a deferred pass only a draw reading its own outputs needs
-                            // inter-primitive ordering. Keep the full CCU/UCHE drain before every
-                            // reading draw, including reads of earlier, now read-only attachments.
+                            // inter-primitive ordering. Every reading draw still needs CCU/UCHE
+                            // coherency, even when the attachment is now read-only.
                             // Never reorder geometry around depth, queries, stencil or barriers.
                             const bool dynamic_order = limits.chip_id == NM_ADRENO829_CHIP_ID &&
                                 sys_fb_mask != 0u && fbd_mode == 1u && !raster_order_feedback &&
@@ -5555,6 +5563,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     paths.build(commands, batch_bytes + hdr.payload_offset, ci, sys_end, rp, 1, bound_pipeline))
                                     scheduled_end = sys_end;
                             }
+                            // Restrict the experiment to the same A829 1x feedback passes, in
+                            // original order. PathSchedule already supplies its own level drains.
+                            cur_pass_state.allow_fbd_reuse = sReuseFbBarrier && dynamic_order && !scheduled_end;
                             if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
                                 g_pm4_last_tag = "sys_fb_layered";
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;

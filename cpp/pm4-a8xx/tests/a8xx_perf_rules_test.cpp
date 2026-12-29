@@ -50,7 +50,7 @@
 // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
 //
 // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
-//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off [batch-dir]
+//        |fbd-spm|fbd-ref|fbd-reuse|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off [batch-dir]
 //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
 //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
 //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
@@ -66,6 +66,7 @@
 //        no pass has LRZ, a sysmem pass asked by the planner clears the whole target, every GMEM tile is replayed
 //   fbd-off   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=0
 //   fbd-all   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=2
+//   fbd-ref/fbd-reuse   A829 adjacent barrier cases, with NATIVE_METAL_A829_FBD_REUSE unset/1
 //   fbd-spm   the caller has set only NATIVE_METAL_FB_FETCH_SPM=1
 //   vsc-on    only the HW VSC case runs, with no NM_A840_VSC in the environment (default on)
 //   vsc-off   only the HW VSC case runs, with only NM_A840_VSC=0 set (the 95a61eb gen8 stream)
@@ -3348,7 +3349,8 @@ void test_compositor_vsc(bool on) {
 // A 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
 // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
 // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
-std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor) {
+std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor,
+                                    const NmCommandRecord *barrier = nullptr, bool before_bind = false) {
     constexpr uint32_t w = 256u, h = 256u;
     Pipe plain = blend_pipe();
     Pipe reader = blend_pipe();
@@ -3450,7 +3452,9 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
         cmds.push_back(c);
     }
     draw();
+    if (barrier && before_bind) cmds.push_back(*barrier);
     bind(reader_off, reader_bytes);
+    if (barrier && !before_bind) cmds.push_back(*barrier);
     draw();
     draw();
     bind(plain_off, plain_bytes);
@@ -3555,6 +3559,61 @@ void test_lrz_prefix(bool enabled) {
     check("load", {solid, solid, fetch}, 0, {true, UINT32_MAX, false, true});
     check("short slot", {solid, solid, fetch}, 0, sys, 1, a829, 2u << 20);
     check("A840", {solid, solid, fetch}, 0, sys, 1, NM_ADRENO840_CHIP_ID);
+}
+
+// Make the first reading draw match the gen8 draw bundle. The next one reads and writes
+// the same colour again without another barrier: it must always get its own full drain.
+void test_fbd_reuse(bool enabled) {
+    constexpr uint16_t full = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+    struct Case {
+        const char *name;
+        uint32_t chip;
+        uint16_t flags;
+        bool tagged, before_bind, eligible;
+    };
+    for (const Case &k : {
+        Case{"adjacent", NM_ADRENO829_CHIP_ID, full, true, false, true},
+        Case{"rebind", NM_ADRENO829_CHIP_ID, full, true, true, false},
+        Case{"flush only", NM_ADRENO829_CHIP_ID, NM_CMD_FLAG_REQUIRES_CACHE_FLUSH, true, false, false},
+        Case{"invalidate only", NM_ADRENO829_CHIP_ID, NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE, true, false, false},
+        Case{"Metal barrier", NM_ADRENO829_CHIP_ID, full, false, false, false},
+        Case{"other chip", NM_ADRENO840_CHIP_ID, full, true, false, false},
+    }) {
+        NmCommandRecord barrier{};
+        barrier.opcode = NM_CMD_BARRIER;
+        barrier.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS | k.flags;
+        barrier.pass_id = 1;
+        barrier.inline_args[0] = k.tagged ? 1u : 0u;
+        barrier.inline_args[2] = k.tagged ? 0u : 32u;
+        const auto batch = make_fbf_batch(NM_RENDER_MODE_SYSMEM, true, false, &barrier, k.before_bind);
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto rc = emit(k.chip, true, batch, &words);
+        CHECK(rc == NM_EMIT_OK, "%s: emit rc=%d [%s]", k.name, int(rc), nm_pm4_a8xx_last_error_detail());
+        const auto ops = decode_pkt7(words);
+        unsigned draw = 0, mask = 0;
+        bool kept_barrier = false;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (is_draw_op(ops[i].opcode)) ++draw;
+            if (is_fbf_drain_at(ops, i)) mask |= 1u << draw;
+            if (draw == 1 && ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == CCU_CLEAN_COLOR &&
+                i + 8 < ops.size() && ops[i + 1].event == CCU_CLEAN_DEPTH &&
+                ops[i + 2].event == CCU_INVALIDATE_COLOR && ops[i + 3].event == CCU_INVALIDATE_DEPTH &&
+                ops[i + 4].event == CACHE_INVALIDATE7 && ops[i + 5].event == CCU_RESOLVE_CLEAN &&
+                ops[i + 6].opcode == CP_WAIT_MEM_WRITES && ops[i + 7].opcode == CP_WAIT_FOR_IDLE &&
+                (enabled ? ops[i + 8].opcode == CP_WAIT_FOR_ME : is_fbf_drain_at(ops, i + 8))) {
+                kept_barrier = true;
+            }
+        }
+        NmPm4A840FbFetchDrainStats stats{};
+        nm_pm4_a8xx_get_a840_fb_fetch_drain(&stats);
+        const bool folded = enabled && k.eligible;
+        CHECK(!k.eligible || kept_barrier, "%s: missing complete FB barrier or ME wait", k.name);
+        CHECK(draw == 4u && mask == (folded ? 4u : 6u) && stats.fetch_draws == 2u &&
+              stats.drained_draws == (folded ? 1u : 2u), "%s: draws=%u drain mask=%x drains=%llu fetches=%llu",
+              k.name, draw, mask, (unsigned long long)stats.drained_draws, (unsigned long long)stats.fetch_draws);
+        std::printf("%-16s dwords=%zu draws=%u drain mask=%x\n", k.name, words.size(), draw, mask);
+    }
 }
 
 // want_mode: the drain mode this run's environment asks for (0 off, 1 reading draws, 2 every draw
@@ -5494,7 +5553,7 @@ void test_srgb_tile_resolve() {
 
 int main(int argc, char **argv) {
     static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
-                                         "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                         "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm", "fbd-ref", "fbd-reuse",
                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
                                          "prefix-on", "prefix-off", "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
@@ -5510,10 +5569,14 @@ int main(int argc, char **argv) {
     if (argc < 2 || argc > 3 || !known) {
         std::fprintf(stderr,
                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
-                     "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+                     "fbd-all|fbd-spm|fbd-ref|fbd-reuse|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
                      "prefix-on|prefix-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
                      argv[0]);
         return 2;
+    }
+    if (std::strcmp(argv[1], "fbd-ref") == 0 || std::strcmp(argv[1], "fbd-reuse") == 0) {
+        test_fbd_reuse(std::strcmp(argv[1], "fbd-reuse") == 0);
+        return g_fail ? 1 : 0;
     }
     // first-off: the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0 (every other test
     // as "on", the stream without it); first-2: only NATIVE_METAL_A840_SYSMEM_FIRST=2 (the pass-mode table and the

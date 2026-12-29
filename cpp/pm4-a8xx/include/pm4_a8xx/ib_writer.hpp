@@ -361,9 +361,10 @@ public:
     // Adreno 840 sysmem passes: the drain before a draw that reads the attachments it renders to
     // (Metal framebuffer fetch), in the order of lenzhang/UniXNU-xiaomipad8pro's Turnip patch 0007 (MIT; Turnip's
     // tu6_emit_flushes order): CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_INVALIDATE7 (UCHE), CCU_RESOLVE_CLEAN (blit
-    // cache), CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME: kA840FbFeedbackDrainDwords dwords, never coalesced.
+    // cache), CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME. Reserve the full 11 dwords even
+    // when an adjacent framebuffer-fetch barrier may already cover everything up to and including WFI.
     static constexpr uint32_t kA840FbFeedbackDrainDwords = 11u;
-    NmEmitStatus emit_a840_sysmem_fb_feedback_drain();
+    NmEmitStatus emit_a840_sysmem_fb_feedback_drain(bool allow_reuse, bool &reused);
 
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
@@ -480,6 +481,7 @@ private:
     // LRZ_FLUSH_INVALIDATE / ZPASS_DONE since the last CP_WAIT_FOR_IDLE. Reset per segment.
     bool seg_had_cp_reg_to_mem_ = false;
     bool seg_had_lrz_flush_ = false;
+    uint32_t fb_fetch_sync_end_ = 0u;
     uint32_t dirty_domains_ = NM_DIRTY_ALL;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;
