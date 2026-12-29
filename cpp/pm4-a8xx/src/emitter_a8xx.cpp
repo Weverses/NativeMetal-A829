@@ -5399,11 +5399,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
-                            if (!t_prof.armed && cur_pass_oq.slots.empty() && limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_mask != 0u &&
-                                fbd_mode == 1u && !raster_order_feedback &&
-                                rp.sample_count <= 1u && rp.reserved <= 1u &&
-                                !rp.has_depth_stencil && !sep_stencil_ptr && !resolve_mask &&
-                                sysmem_feedback_single_prim_mode(true) == FLUSH_PER_OVERLAP_AND_OVERWRITE) {
+                            // SINGLE_PRIM_MODE governs colour feedback, not ordinary depth/stencil
+                            // testing. In a deferred pass only a draw reading its own outputs needs
+                            // inter-primitive ordering. Keep the full CCU/UCHE drain before every
+                            // reading draw, including reads of earlier, now read-only attachments.
+                            // Never reorder geometry around depth, queries, stencil or barriers.
+                            const bool dynamic_order = limits.chip_id == NM_ADRENO829_CHIP_ID &&
+                                sys_fb_mask != 0u && fbd_mode == 1u && !raster_order_feedback &&
+                                rp.sample_count <= 1u && rp.reserved <= 1u && !resolve_mask &&
+                                sysmem_feedback_single_prim_mode(true) == FLUSH_PER_OVERLAP_AND_OVERWRITE;
+                            if (dynamic_order && rp.has_depth_stencil && rp.color_count > 1u) {
+                                scope_fetch = true;
+                            } else if (dynamic_order && !t_prof.armed && cur_pass_oq.slots.empty() &&
+                                       !rp.has_depth_stencil && !sep_stencil_ptr) {
                                 bool reading = false, plain_draw = false, fetch_draw = false, fetch_barrier = false;
                                 for (uint32_t j = ci + 1u; j < sys_end; ++j) {
                                     const auto &op = commands[j];
