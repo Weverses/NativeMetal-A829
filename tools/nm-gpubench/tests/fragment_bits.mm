@@ -4,12 +4,15 @@
 // On OPD2515, build with tools/validation/build.py:compile_probes, set
 // NM_GPU_TIMESTAMPS=1 and compare NM_AIR_NO_BITREV_FOLD=1 vs 0 in fresh
 // processes. A cold run with NATIVE_METAL_LOG_LICM=1 reports BITREV-FOLD.
+// --gather instead tests Tier-2 record addressing: NM_AIR_FS_GLOBAL_ADDR
+// 0 vs 1, with NATIVE_METAL_LOG_W128=1 reporting FS-GLOBAL-ADDR.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #ifdef NM_FETCH_SAVE_LIBRARY
@@ -42,6 +45,24 @@ fragment uint4 scrambled(float4 pos [[position]], constant uint &seed [[buffer(0
     }
     return sum;
 }
+
+struct Light { uint4 a, b, c, d, e, f, g, h; };
+struct Grid {
+    device const Light *lights [[id(0)]];
+    device const uint *list [[id(1)]];
+};
+fragment uint4 gather_fields(float4 pos [[position]], constant Grid &grid [[buffer(0)]],
+                             constant uint2 &p [[buffer(1)]]) {
+    uint cell = (uint(pos.x) >> 3) + ((uint(pos.y) >> 3) << 6);
+    uint4 sum = 0;
+    for (uint i = 0; i < p.x; ++i) {
+        uint m = grid.list[((cell << 4) + i + p.y) & 4095u] & 255u;
+        device const Light &l = grid.lights[m];
+        if (l.a.x & 1u) sum += (l.b + l.d) * (l.c + l.e) + l.f;
+        else sum ^= l.a.xyzx + (l.g ^ l.h);
+    }
+    return sum;
+}
 )";
 
 using Pixel = std::array<uint32_t, 4>;
@@ -58,6 +79,20 @@ static Pixel oracle(unsigned x, unsigned y, unsigned seed) {
         p[3] += b * b;
     }
     return p;
+}
+
+static Pixel gather(unsigned x, unsigned y, unsigned offset, unsigned count,
+                    const Pixel *fields, const uint32_t *list) {
+    unsigned cell = x / 8 + (y / 8) * 64;
+    Pixel sum{};
+    for (unsigned i = 0; i < count; ++i) {
+        auto *l = fields + 8 * (list[(16 * cell + i + offset) % 4096] % 256);
+        for (unsigned j = 0; j < 4; ++j) {
+            if (l[0][0] & 1) sum[j] += (l[1][j] + l[3][j]) * (l[2][j] + l[4][j]) + l[5][j];
+            else sum[j] ^= l[0][j % 3] + (l[6][j] ^ l[7][j]);
+        }
+    }
+    return sum;
 }
 
 int main(int argc, const char **argv) {
@@ -80,7 +115,10 @@ int main(int argc, const char **argv) {
         constexpr unsigned W = 512, H = 256, Runs = 9, Draws = 4;
         auto pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [lib newFunctionWithName:@"fullscreen"];
-        pd.fragmentFunction = [lib newFunctionWithName:@"scrambled"];
+        bool records = argc == 2 && !std::strcmp(argv[1], "--gather");
+        if (argc != 1 && !records) return 9;
+        NSString *name = records ? @"gather_fields" : @"scrambled";
+        pd.fragmentFunction = [lib newFunctionWithName:name];
         pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Uint;
         auto pipe = [device newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!pipe) {
@@ -94,6 +132,22 @@ int main(int argc, const char **argv) {
         auto target = [device newTextureWithDescriptor:desc];
         auto output = [device newBufferWithLength:W * H * sizeof(Pixel) options:MTLResourceStorageModeShared];
         if (!target || !output) return 3;
+        id<MTLBuffer> ab = nil, fields = nil, list = nil;
+        if (records) {
+            auto ae = [pd.fragmentFunction newArgumentEncoderWithBufferIndex:0];
+            ab = [device newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+            fields = [device newBufferWithLength:256 * 8 * sizeof(Pixel) options:MTLResourceStorageModeShared];
+            list = [device newBufferWithLength:4096 * 4 options:MTLResourceStorageModeShared];
+            if (!ae || !ab || !fields || !list) return 10;
+            [ae setArgumentBuffer:ab offset:0];
+            [ae setBuffer:fields offset:0 atIndex:0];
+            [ae setBuffer:list offset:0 atIndex:1];
+            for (unsigned i = 0; i < 256 * 8; ++i)
+                for (unsigned k = 0; k < 4; ++k)
+                    static_cast<Pixel *>(fields.contents)[i][k] = ((i + 3) * 13331u + k) ^ (i / 8);
+            for (unsigned i = 0; i < 4096; ++i)
+                static_cast<uint32_t *>(list.contents)[i] = (i * 0x946531a3u) >> 15;
+        }
         auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = target;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -104,7 +158,15 @@ int main(int argc, const char **argv) {
             auto cb = [queue commandBuffer];
             auto enc = [cb renderCommandEncoderWithDescriptor:rp];
             [enc setRenderPipelineState:pipe];
-            [enc setFragmentBytes:&seed length:sizeof(seed) atIndex:0];
+            uint32_t params[] = {7u, seed};
+            if (records) {
+                [enc setFragmentBuffer:ab offset:0 atIndex:0];
+                [enc setFragmentBytes:params length:sizeof(params) atIndex:1];
+                [enc useResource:fields usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+                [enc useResource:list usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+            } else {
+                [enc setFragmentBytes:&seed length:sizeof(seed) atIndex:0];
+            }
             for (unsigned i = 0; i < Draws; ++i)
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
@@ -133,7 +195,9 @@ int main(int argc, const char **argv) {
             if (readback.status != MTLCommandBufferStatusCompleted) return 5;
             auto pixels = static_cast<const Pixel *>(output.contents);
             for (unsigned i = 0; i < W * H; ++i) {
-                auto want = oracle(i % W, i / W, seed);
+                auto want = records ? gather(i % W, i / W, seed, params[0], static_cast<const Pixel *>(fields.contents),
+                                             static_cast<const uint32_t *>(list.contents))
+                                    : oracle(i % W, i / W, seed);
                 if (pixels[i] != want) {
                     printf("FAIL seed=%08x pixel=%u,%u expected=%08x,%08x,%08x,%08x got=%08x,%08x,%08x,%08x\n",
                            seed, i % W, i / W, want[0], want[1], want[2], want[3],
@@ -143,6 +207,7 @@ int main(int argc, const char **argv) {
             }
         }
         std::sort(times.begin(), times.end());
-        printf("PASS scrambled pixels=%u median_us=%.3f samples=%u\n", (Runs + 1) * W * H, times[Runs / 2], Runs);
+        printf("PASS %s pixels=%u median_us=%.3f samples=%u\n", name.UTF8String,
+               (Runs + 1) * W * H, times[Runs / 2], Runs);
     }
 }

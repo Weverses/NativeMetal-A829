@@ -1393,6 +1393,29 @@ void mark_speculatable_global_const_loads(nir_shader *nir) {
     }
 }
 
+// Several fields in a record can share a 64-bit base and a single
+// zero-extended offset. Keep sparse or writable shaders on the original
+// path; duplicating their compile is unlikely to repay itself.
+bool has_fragment_gather(nir_shader *nir) {
+    if (nir->info.writes_memory) return false;
+    unsigned reads = 0;
+    nir_foreach_block (block, nir_shader_get_entrypoint(nir)) {
+        nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            auto *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_global &&
+                intr->intrinsic != nir_intrinsic_load_global_constant)
+                continue;
+            if (nir_intrinsic_access(intr) & ACCESS_VOLATILE) return false;
+            if (nir_src_is_const(intr->src[0])) continue;
+            auto *addr = nir_def_instr(intr->src[0].ssa);
+            if (addr->type == nir_instr_type_alu && nir_instr_as_alu(addr)->op == nir_op_iadd)
+                ++reads;
+        }
+    }
+    return reads >= 4;
+}
+
 // Lower load_global/load_global_constant/store_global directly to Adreno gen7 load_global_offset /
 // store_global_offset with split (base64, off32, .base=imm) BEFORE ir3_nir_lower_64b_global (which
 // hardcodes offset=0 and forces software 64-bit carry propagation for every offset!).
@@ -13615,6 +13638,14 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
 
+    // The tuned path snapshots the pre-address NIR for its spill retry.
+    // The short path compiles that original first, then tries address
+    // lowering on the snapshot with the same options and shader key.
+    if (!tuned && chip_id == NM_AIR_CHIP_ADRENO_829 && entry.stage == AirStage::Fragment &&
+        opts.bindless && opts.tier2_argbuf && !legacy_v34_mode() && fs_global_addr_on() &&
+        has_fragment_gather(nir))
+        pre_global_ir3_nir = nir_shader_clone(nullptr, nir);
+
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
@@ -13782,6 +13813,36 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         }
         ralloc_free(pre_licm_nir);
         pre_licm_nir = nullptr;
+    }
+
+    if (pre_global_ir3_nir && !tuned) {
+        // Avoid replacing a required safe-delay retry. Never choose a larger
+        // branch stack, fewer waves, private memory, or a longer program.
+        lower_global_to_ir3_base_offset(pre_global_ir3_nir);
+        std::string text;
+        if (opts.capture_nir) text = nir_to_string(pre_global_ir3_nir);
+        auto *alt = ir3_shader_from_nir(compiler, pre_global_ir3_nir, &final_sh_opts);
+        pre_global_ir3_nir = nullptr;
+        auto *trial = alt ? ir3_shader_get_variant(alt, &key, false, opts.capture_disasm, nullptr, nullptr) : nullptr;
+        if (trial && trial->bin && trial->info.size && trial->info.sizedwords && !trial->pvtmem_size &&
+            !trial->info.double_threadsize && trial->instrlen <= v->instrlen &&
+            nm_waves(trial) >= nm_waves(v) && ir3_shader_branchstack_hw(trial) <= ir3_shader_branchstack_hw(v) &&
+            trial->info.instrs_count < v->info.instrs_count && trial->info.sy <= v->info.sy &&
+            trial->info.ss <= v->info.ss &&
+            (!safe_delay_nir || !ir3_bin_uses_relgpr_a0(trial->bin, trial->info.sizedwords))) {
+            if (s_log_w128)
+                std::fprintf(stderr, "[NM-AIR] FS-GLOBAL-ADDR fn=%s fr=%d->%d waves=%d->%d "
+                             "instr=%u->%u sy=%u->%u ss=%u->%u\n",
+                             entry.func_name.c_str(), v->info.max_reg + 1, trial->info.max_reg + 1,
+                             v->info.max_waves, trial->info.max_waves, v->info.instrs_count,
+                             trial->info.instrs_count, v->info.sy, trial->info.sy, v->info.ss, trial->info.ss);
+            ir3_shader_destroy(shader);
+            shader = alt;
+            v = trial;
+            if (opts.capture_nir) res.nir_text = std::move(text);
+        } else if (alt) {
+            ir3_shader_destroy(alt);
+        }
     }
 
     // Zero-spill guard for lower_global_to_ir3_base_offset: if sharing 64-bit base pointers

@@ -51,6 +51,14 @@ inline bool gen8_passes_on() {
     return on;
 }
 
+inline bool fs_global_addr_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_AIR_FS_GLOBAL_ADDR");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
+}
+
 inline bool constant_windows_on() {
     static const bool on = [] {
         const char *e = std::getenv("NM_AIR_CONST_WINDOWS");
