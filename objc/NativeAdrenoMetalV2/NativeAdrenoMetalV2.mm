@@ -5638,12 +5638,22 @@ __attribute__((constructor)) static void nm_v2_prof_ext_bridge(void) {
     // A RAM boot can select workload executables even when their launcher does not
     // forward its environment. Never instrument the desktop or an unrelated process.
     const char *prog = getprogname();
-    char key[128];
-    if (prog && !nm_v2_is_compositor_name(prog) && strlen(prog) < sizeof(key) - 7) {
-        snprintf(key, sizeof(key), "nm-tl=%s", prog);
-        if (nm_v2_boot_word_present(key)) {
-            setenv("NATIVE_METAL_PROFILE_PASSES", "timeline", 0);
-            setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
+    char args[2048];
+    size_t len = sizeof(args) - 1;
+    if (prog && !nm_v2_is_compositor_name(prog) && !sysctlbyname("kern.bootargs", args, &len, nullptr, 0)) {
+        args[std::min(len, sizeof(args) - 1)] = '\0';
+        char *cursor = args;
+        while (const char *word = strsep(&cursor, " ")) {
+            if (strncmp(word, "nm-tl=", 6)) continue;
+            const char *pattern = word + 6;
+            size_t n = strlen(pattern);
+            // A trailing + requires a nonempty suffix, excluding the launcher itself.
+            if (!strcmp(pattern, prog) || (n > 1 && pattern[n-1] == '+' && strlen(prog) >= n &&
+                                           !strncmp(pattern, prog, n-1))) {
+                setenv("NATIVE_METAL_PROFILE_PASSES", "timeline", 0);
+                setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
+                break;
+            }
         }
     }
     if (getenv("NATIVE_METAL_PROFILE_PASSES_EXT") == nullptr && nm_v2_boot_word_present("nm-prof-ext=1"))
