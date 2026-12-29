@@ -91,6 +91,9 @@ enum NmVisibilityResultType {
  * stencil-resolve target desc follows that one. */
 #define NM_BEGIN_PASS_FLAG_HAS_DEPTH_RESOLVE     (UINT64_C(1) << 4)
 #define NM_BEGIN_PASS_FLAG_HAS_STENCIL_RESOLVE   (UINT64_C(1) << 5)
+/* The A829 planner proved that an unfused GMEM pass leaves the loaded depth
+ * plane unchanged. This is a tile-store hint, not a change to Metal Store. */
+#define NM_BEGIN_PASS_FLAG_DEPTH_UNCHANGED        (UINT64_C(1) << 6)
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
 enum NmLoadAction {

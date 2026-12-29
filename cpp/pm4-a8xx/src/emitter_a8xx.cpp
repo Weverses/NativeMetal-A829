@@ -3351,7 +3351,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             can_fallback_to_sysmem(rp)) {
                             const bool a829_cost = limits.chip_id == NM_ADRENO829_CHIP_ID && a829_gmem_cost_enabled();
                             bool has_fb_fetch = false, has_scissor_cmd = false, has_indirect_draw = false;
-                            bool full_area = a829_cost && !cmd.inline_args[2] && !oq_vis_va &&
+                            bool full_area = a829_cost && !(cmd.inline_args[2] & ~NM_BEGIN_PASS_FLAG_DEPTH_UNCHANGED) &&
+                                             !oq_vis_va &&
                                              !resolve_mask && !has_sep_stencil;
                             uint32_t early_draw_count = 0u, fetch_barriers = 0u;
                             for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
@@ -5461,6 +5462,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             } else {
                                 g_hw_vsc_non_vsc_gmem.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                            // Apply the proof only at tile emission. Changing the logical
+                            // store action before binning would evict the reusable LRZ image.
+                            if (limits.chip_id == NM_ADRENO829_CHIP_ID &&
+                                cmd.inline_args[2] == NM_BEGIN_PASS_FLAG_DEPTH_UNCHANGED &&
+                                fused_spans.size() == 1u && rp.has_depth_stencil && !pass_has_stencil(rp) &&
+                                rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD &&
+                                rp.depth_stencil.store_action == NM_STORE_ACTION_STORE) {
+                                rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
                             }
                             const NmA740GmemClipRect *tile_clip =
                                 scissor_clip.active ? &scissor_clip.rect : nullptr;

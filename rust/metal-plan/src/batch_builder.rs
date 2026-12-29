@@ -5215,6 +5215,7 @@ impl CommandPlan {
                     let mut vis_buf_size = 0u64;
                     let mut vis_flag_bit = 0u64;
                     let mut ds_resolve_flag_bits = 0u64;
+                    let mut depth_store_hint = 0u64;
                     let mut vis_reloc: Option<(u32, u64, u32)> = None;
                     if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
                         let mut pl = NmRenderPassBeginPayload {
@@ -6904,7 +6905,7 @@ impl CommandPlan {
                                 && can_omit_depth_store(rp, gmem_checks, registry, arenas,
                                     &self.ops[op_idx + 1..], self.pass_use_resources.get(&pass_id).map(Vec::as_slice))
                             {
-                                pl.depth_stencil.store_action = StoreAction::DontCare as u16;
+                                depth_store_hint = begin_pass_flags::DEPTH_UNCHANGED;
                             }
                         } else {
                             telemetry.sysmem_pass_count += 1;
@@ -7008,7 +7009,7 @@ impl CommandPlan {
                         begin_pass_flags::SAMPLE_POSITIONS
                     } else {
                         0
-                    } | ds_resolve_flag_bits | vis_flag_bit | uav_flag_bit;
+                    } | ds_resolve_flag_bits | vis_flag_bit | uav_flag_bit | depth_store_hint;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BeginPass as u16,
                         flags: if unsplittable {
@@ -13753,8 +13754,9 @@ mod plan_arena_tests {
                 assert_eq!(payload.render_mode, RenderMode::Gmem as u32);
                 assert_eq!(payload.depth_stencil.load_action, LoadAction::Load as u16);
             }
-            let expected = if omit { StoreAction::DontCare } else { StoreAction::Store };
-            assert_eq!(payload.depth_stencil.store_action, expected as u16, "{case}");
+            assert_eq!(payload.depth_stencil.store_action, StoreAction::Store as u16, "{case}");
+            assert_eq!(begin.inline_args[2] & native_metal_schema::begin_pass_flags::DEPTH_UNCHANGED != 0,
+                       omit, "{case}");
         }
     }
 

@@ -289,6 +289,8 @@ pub mod begin_pass_flags {
     pub const HAS_DEPTH_RESOLVE: u64 = 1 << 4;
     /// A stencil-resolve target desc follows the depth-resolve target desc, or stands in its place (gen8).
     pub const HAS_STENCIL_RESOLVE: u64 = 1 << 5;
+    /// Skip the redundant tile writeback only. Metal Store and LRZ residency remain in effect.
+    pub const DEPTH_UNCHANGED: u64 = 1 << 6;
 }
 
 /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
