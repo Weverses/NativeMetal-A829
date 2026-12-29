@@ -22,6 +22,10 @@ REFERENCE = {s.stem: s for s in (HERE / "apple7").glob("*.mm")}
 TABLET = {name: HERE / "cases" / (name + ".mm") for name in ("barrier", "corpus", "smoke")}
 
 
+TUNING = {"mrt": COMMON["mrt"], **{n: TOOLS / "nm-gpubench/tests" / (n + ".mm")
+                                  for n in ("fetch_window", "fbd_reuse")}}
+
+
 def sign(path):
     # UniXNU uses the arm64e USR00 ABI and 4 KiB signing pages.
     with path.open("r+b") as f:
@@ -36,10 +40,17 @@ def sign(path):
 
 
 def build_probes(out, tablet, board=None):
-    out.mkdir(parents=True, exist_ok=True)
     sources = COMMON | TABLET if tablet else COMMON | REFERENCE
     if tablet:
         sources["resize"] = board / "tests/desktop_resize.mm"
+
+    compile_probes(out, tablet, sources)
+    for path in (HERE / "cases/views.metal", TOOLS / "loops/borders.metal"):
+        shutil.copyfile(path, out / path.name)
+
+
+def compile_probes(out, tablet, sources):
+    out.mkdir(parents=True, exist_ok=True)
 
     def compile_one(item):
         name, src = item
@@ -48,6 +59,8 @@ def build_probes(out, tablet, board=None):
         frameworks = ["Foundation", "Metal", "IOSurface"]
         if tablet:
             frameworks.append("IOKit")
+        if name == "fbd_reuse":
+            flags.extend(["-Ischema/include", "-Icpp/pm4-a740/include", "-Icpp/pm4-a8xx/include"])
         if name in ("alias", "pairs"):
             frameworks.extend(["MetalPerformanceShaders", "MetalPerformanceShadersGraph"])
         if name == "ci":
@@ -60,5 +73,3 @@ def build_probes(out, tablet, board=None):
 
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         list(pool.map(compile_one, sources.items()))
-    for path in (HERE / "cases/views.metal", TOOLS / "loops/borders.metal"):
-        shutil.copyfile(path, out / path.name)

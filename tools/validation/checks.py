@@ -138,7 +138,7 @@ def save(folder, report):
     if "corpus" in report:
         lines += ["", "System compiler corpus (compiled/attempted): " + report["corpus"],
                   "[Known refusals by function and status](corpus.err)"]
-    if report["target"] == "OPD2515":
+    if report["target"].startswith("OPD2515"):
         lines += ["", "GPU health: " + " · ".join(f"[{tag}]({tag}.md)" for tag in
                   ("pre", "after-render", "after-compute", "post") if (folder / (tag + ".md")).exists())]
     if "error" in report:

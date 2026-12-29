@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "validation"))
 from benchmarks import read_file
-from build import HERE, ROOT, TOOLS, build_probes
+from build import HERE, ROOT, TOOLS, build_probes, compile_probes, TUNING
 from checks import require, save
 from local import run_local
 
@@ -19,11 +19,11 @@ from local import run_local
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("host", "reference", "tablet"):
+    for name in ("host", "reference", "tablet", "tuning"):
         sub = commands.add_parser(name)
         sub.add_argument("build", type=Path, help="tools/build-bundle output (scratch directory for reference)")
         sub.add_argument("--out", type=Path, help="new run directory; default BUILD/runs/TARGET-TIME")
-        if name == "tablet":
+        if name in ("tablet", "tuning"):
             sub.add_argument("--board", type=Path, default=os.getenv("OPD2515_ROOT"))
     sub = commands.add_parser("import", help="read existing 3DMark / Geekbench results offline")
     sub.add_argument("files", nargs="+", type=Path)
@@ -37,7 +37,7 @@ def main():
     if args.cmd == "import":
         print(json.dumps([read_file(p) for p in args.files], indent=2, allow_nan=False))
         return
-    if args.cmd in ("compare", "tablet"):
+    if args.cmd in ("compare", "tablet", "tuning"):
         require(args.board and (args.board / "scripts/device_lease.py").is_file(), "set --board or OPD2515_ROOT")
         board = args.board.resolve()
     if args.cmd == "compare":
@@ -58,12 +58,15 @@ def main():
         sp.run(["codesign", "--verify", "--strict", build / "NMAdrenoMetal.bundle"], check=True)
     out.mkdir(parents=True)
     print("Report:", out / "report.md", flush=True)
-    if args.cmd == "tablet":
-        build_probes(build / "tablet", True, board)
-        sp.run([sys.executable, TOOLS / "mesa-memory/build.py", build], check=True)
+    if args.cmd in ("tablet", "tuning"):
+        if args.cmd == "tuning":
+            compile_probes(build / "tuning", True, TUNING)
+        else:
+            build_probes(build / "tablet", True, board)
+            sp.run([sys.executable, TOOLS / "mesa-memory/build.py", build], check=True)
         sp.run([sys.executable, "scripts/device_lease.py", "run", "--mode", "exclusive-ui",
                 "--owner", "nm-integration", "--no-sticky", "--wait", "140", "--", sys.executable,
-                HERE / "tablet.py", board, build, out], cwd=board, check=True)
+                HERE / "tablet.py", board, build, out, args.cmd], cwd=board, check=True)
         return
     try:
         run_local(build, out, report)

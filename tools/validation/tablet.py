@@ -10,7 +10,7 @@ import tarfile
 import time
 from pathlib import Path
 
-from build import HERE, COMMON, TABLET
+from build import HERE, COMMON, TABLET, TUNING
 from checks import CASES, LIBRARIES, check, corpus_failures, require, save
 
 BUNDLE = "NMAdrenoMetal.bundle"
@@ -59,23 +59,26 @@ def preconditions(s):
                 chg_susp=int(s["chg_susp"]), ddr_kbps=int(s["ddr_kbps"]), sample_on_spike=False)
 
 
-def stage(build, directory, receipt):
+def stage(build, directory, receipt, tuning=False):
     files = io.BytesIO()
-    names = [*COMMON, *TABLET, "resize", "views.metal", "borders.metal"]
+    names = list(TUNING) if tuning else [*COMMON, *TABLET, "resize", "views.metal", "borders.metal"]
+    kit = build / ("tuning" if tuning else "tablet")
     with tarfile.open(fileobj=files, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name in names:
-            tar.add(build / "tablet" / name, arcname=name)
+            tar.add(kit / name, arcname=name)
         tar.add(build / BUNDLE, arcname=BUNDLE)
-        tar.add(build / "probe", arcname="probe")
+        if not tuning:
+            tar.add(build / "probe", arcname="probe")
+            names.append("probe")
     result = remote(f"""set -e
 cd {directory}
 tar xf -
-for f in {BUNDLE} probe {' '.join(n for n in names if not n.endswith('.metal'))}; do codesign --verify --strict "$f"; done
+for f in {BUNDLE} {' '.join(n for n in names if not n.endswith('.metal'))}; do codesign --verify --strict "$f"; done
 codesign -dvvv {BUNDLE} 2>&1 | grep '^CDHash='""", timeout=70, data=files.getvalue())
     require(result == "CDHash=" + receipt["cdhash"], "tablet signature does not match the build receipt")
 
 
-def run(board, build, out, report):
+def run(board, build, out, report, tuning=False):
     require(os.environ.get("OPD_LEASE_MODE") == "exclusive-ui", "use the board's exclusive-ui lease")
     identity = remote(IDENTITY)
     require("model=OPD2515" in identity.splitlines() and "build_id=" in identity, "not OPD2515")
@@ -112,7 +115,11 @@ def run(board, build, out, report):
             save(out, report)
 
     try:
-        stage(build, directory, receipt)
+        stage(build, directory, receipt, tuning)
+        if tuning:
+            from tuning import measure
+            measure(out, report, directory, prefix, remote)
+            return
         for name in ("nir", "nir-local", "ir3"):
             execute(name, ["./probe", name])
         for name in ("mrt", "resize", "graphics", "barrier", "mrt-sysmem"):
@@ -145,11 +152,14 @@ def run(board, build, out, report):
 
 
 if __name__ == "__main__":
-    board, build, out = map(Path, sys.argv[1:])
+    board, build, out = map(Path, sys.argv[1:4])
+    tuning = sys.argv[4:] == ["tuning"]
     receipt = dict(row.split("=", 1) for row in (build / "build.txt").read_text().splitlines())
     report = dict(target="OPD2515", source=receipt["source"], receipt=receipt, result="RUNNING", phases=[], metrics={})
     try:
-        run(board, build, out, report)
+        if tuning:
+            report["target"] = "OPD2515 tuning"
+        run(board, build, out, report, tuning)
     except Exception as error:
         report.update(result="FAIL", error=str(error))
         raise
