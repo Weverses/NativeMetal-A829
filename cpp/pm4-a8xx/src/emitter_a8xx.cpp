@@ -2594,6 +2594,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         });
     };
 
+    // A shader-only RAW barrier consumes the planner's write history, but can
+    // leave the data in UCHE. A later read of the same bytes by the CP is then
+    // read-after-read to the planner. Carry that writeback across dispatches.
+    bool deferred_uche_clean = false;
     uint32_t batch_cs_dispatch_idx = 0u;
     static const int32_t env_cs_dispatch_max = []() -> int32_t {
         const char *v = getenv("NATIVE_METAL_CS_DISPATCH_MAX");
@@ -2633,6 +2637,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         auto attach_cmd_refs = [&]() -> NmEmitStatus {
             return attach_refs_for(ci);
         };
+
+        // CP argument fetches and blits bypass UCHE. A delayed writeback can
+        // also clobber a CP fill. Drain on the domain transition, before any
+        // GMEM recording/replay or indirect-argument scratch/profile copy.
+        if (deferred_uche_clean &&
+            (cmd.opcode == NM_CMD_DISPATCH_COMPUTE_INDIRECT || cmd.opcode == NM_CMD_BEGIN_PASS ||
+             (cmd.opcode >= NM_CMD_BLIT_FILL_BUFFER && cmd.opcode <= NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER))) {
+            st = writer.ensure_budget(24, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_a740_barrier(true, false, true);
+            if (st != NM_EMIT_OK) return st;
+            if (cmd.opcode != NM_CMD_DISPATCH_COMPUTE_INDIRECT && cmd.opcode != NM_CMD_BEGIN_PASS) {
+                st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+                if (st != NM_EMIT_OK) return st;
+            }
+            deferred_uche_clean = false;
+        }
 
         // Blit / indirect-dispatch entries (see prof_ext_enabled); closed after the switch.
         uint32_t prof_ext_start = UINT32_MAX;
@@ -8044,6 +8065,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.emit_a740_barrier_ex(flush, inv, flush || inv, src_stages, dst_stages, res_hints);
                 }
                 if (st != NM_EMIT_OK) return st;
+                if (limits.chip_id == NM_ADRENO829_CHIP_ID && flush && batch_cs_dispatch_idx)
+                    deferred_uche_clean = (writer.dirty_domains() & IbWriter::NM_DIRTY_UCHE_WRITE) != 0;
                 break;
             }
 
