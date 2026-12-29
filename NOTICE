@@ -23,6 +23,7 @@ published under MIT; its notice, at the end of this file, has to stay with them.
    - cpp/pm4-a740/third_party/tessellator: the reference tessellator of Direct3D 11,
      Copyright (c) Microsoft Corporation, MIT, with the changes named in the first lines.
    - patches/0006, 0007 and 0008: Mesa merge requests 47224, 47276 and 47185.
+   - patches/0025: a per-variant scheduler preference in freedreno/ir3, based on the MIT-licensed Mesa scheduler.
    - Turnip and freedreno are the reference for register values, layouts and the order of cache events; where
      code follows them, a comment names the file.
    Copyright (c) the Mesa contributors.
