@@ -75,7 +75,7 @@ int main() {
         for (unsigned k : {3u, 0u}) {
             std::vector<double> t;
             unsigned p[] = {W - 1, H - 1, k, 0};
-            for (int j = 0; j < 14; j++)
+            for (int j = 0; j < 61; j++)
                 @autoreleasepool {
                     auto cb = [q commandBuffer];
                     auto enc = [cb renderCommandEncoderWithDescriptor:rp];
@@ -89,7 +89,7 @@ int main() {
                     [cb waitUntilCompleted];
                     if (cb.status != MTLCommandBufferStatusCompleted || cb.GPUEndTime <= cb.GPUStartTime)
                         return 5;
-                    if (j >= 3)
+                    if (j >= 30)
                         t.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6 / N);
                 }
             unsigned bad = 0;

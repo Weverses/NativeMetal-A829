@@ -6811,6 +6811,27 @@ bool atomic_in_hardware(const nir_instr *instr, const void *) {
     return op != nir_atomic_op_fadd && op != nir_atomic_op_fmin && op != nir_atomic_op_fmax;
 }
 
+static bool early_discard_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_AIR_NO_EARLY_DISCARD");
+        return !e || !*e || *e == '0';
+    }();
+    return on;
+}
+
+static void move_fragment_demotes(nir_shader *nir) {
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    if (!nir->info.fs.uses_discard || !nir_opt_move_discards_to_top(nir)) return;
+    nir_opt_dce(nir);
+    nir_opt_cse(nir);
+    static const bool log = [] {
+        const char *e = std::getenv("NM_AIR_LOG_EARLY_DISCARD");
+        return e && *e && *e != '0';
+    }();
+    if (log)
+        std::fprintf(stderr, "[NM-AIR] EARLY-DISCARD hoisted fn=%s\n", nir->info.name ? nir->info.name : "?");
+}
+
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write, uint32_t chip_id,
                              bool *out_used_shfl_deriv, BufferReadPolicy policy,
@@ -6849,15 +6870,6 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         nir_lower_compute_system_values(nir, &cs_opts);
     }
 
-    static const bool s_no_early_discard = []() {
-        const char *e = std::getenv("NM_AIR_NO_EARLY_DISCARD");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    static const bool s_log_early_discard = []() {
-        const char *e = std::getenv("NM_AIR_LOG_EARLY_DISCARD");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-
     nir_opt_peephole_select_options peephole_opts{};
     peephole_opts.limit = 16;
     peephole_opts.indirect_load_ok = true;
@@ -6866,7 +6878,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         return !e || !e[0] || e[0] != '0';
     }();
     peephole_opts.expensive_alu_ok = s_peephole_exp_alu;
-    peephole_opts.discard_ok = (nir->info.stage == MESA_SHADER_FRAGMENT) && !s_no_early_discard;
+    peephole_opts.discard_ok = (nir->info.stage == MESA_SHADER_FRAGMENT) && early_discard_enabled();
 
     // Force unrolling of loops with indirect accesses to function-local arrays (avoiding
     // Adreno 740/750 MERGEDREGS half-register `r<a0.x + K>` hazards and FP32 array spilling).
@@ -7087,7 +7099,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     //    (other than shader output writes and immutable UBO/input reads).
     // 2) Run Mesa `nir_opt_move_discards_to_top(nir)` after `mark_readonly_global_loads` so
     //    `demote_if` and its read-only/texture/depth-read dependencies hoist to shader entry.
-    if (nir->info.stage == MESA_SHADER_FRAGMENT && !s_no_early_discard) {
+    if (nir->info.stage == MESA_SHADER_FRAGMENT && early_discard_enabled()) {
         auto shader_has_side_effect_writes = [](const nir_shader *sh) -> bool {
             nir_foreach_function_impl (impl, sh) {
                 nir_foreach_block (blk, impl) {
@@ -7275,17 +7287,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
             }
         }
 
-        nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-        if (nir->info.fs.uses_discard) {
-            if (nir_opt_move_discards_to_top(nir)) {
-                nir_opt_dce(nir);
-                nir_opt_cse(nir);
-                if (s_log_early_discard) {
-                    std::fprintf(stderr, "[NM-AIR] EARLY-DISCARD hoisted fn=%s\n",
-                                 nir->info.name ? nir->info.name : "?");
-                }
-            }
-        }
+        move_fragment_demotes(nir);
     }
 
     if (lower_fs_deriv_to_shfl_xor(nir, chip_id)) {
@@ -7363,11 +7365,7 @@ bool run_plain_frontend_nir_passes(nir_shader *nir, std::string &budget_err, boo
     peephole_opts.limit = 16;
     peephole_opts.indirect_load_ok = true;
     peephole_opts.expensive_alu_ok = true;
-    static const bool allow_demote = [] {
-        const char *e = std::getenv("NM_AIR_NO_EARLY_DISCARD");
-        return !e || !*e || *e == '0';
-    }();
-    peephole_opts.discard_ok = try_demote && allow_demote && can_move_fragment_demote(nir);
+    peephole_opts.discard_ok = try_demote && early_discard_enabled() && can_move_fragment_demote(nir);
 
     // Force unrolling of loops with indirect accesses to function-local arrays so nested tile
     // loops promote to SSA rather than lowering to relative GPR loads (`mov r_full, r<a0.x + K>`),
@@ -7457,13 +7455,7 @@ bool run_plain_frontend_nir_passes(nir_shader *nir, std::string &budget_err, boo
 
     // Keep helper lanes for implicit derivatives. Mesa only hoists a demote_if
     // whose condition can be computed without crossing an ordering dependency.
-    if (peephole_opts.discard_ok) nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-    if (peephole_opts.discard_ok && nir_opt_move_discards_to_top(nir)) {
-        nir_opt_dce(nir);
-        nir_opt_cse(nir);
-        if (std::getenv("NM_AIR_LOG_EARLY_DISCARD"))
-            std::fprintf(stderr, "[NM-AIR] EARLY-DISCARD hoisted fn=%s\n", nir->info.name ? nir->info.name : "?");
-    }
+    if (peephole_opts.discard_ok) move_fragment_demotes(nir);
 
     // Sink constants, copies, and UBO loads into their consuming basic blocks to shorten live
     // ranges and skip cold-branch loads before SSBO sub-16 lowering and ir3_finalize_nir.
