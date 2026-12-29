@@ -4461,6 +4461,41 @@ pub fn send_prepared_submit(
 }
 
 impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+    /// Update both copies of the layout while the caller holds the device lock.
+    /// The planner must approve reuse before any BO metadata changes.
+    pub fn redescribe_owned_texture(
+        &mut self,
+        token: NmResourceToken,
+        registry: &mut metal_plan::ResourceRegistry,
+        min_size_bytes: u64,
+        layout: native_metal_schema::ImageLayout,
+        pixel_format: u16,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        sample_count: u32,
+    ) -> Option<(u64, u64)> {
+        let bo = self.bos.get_mut(&token.id)?;
+        if bo.token != token || bo.is_imported || bo.as_generation != self.address_space_generation
+            || token.kind != native_metal_schema::ResourceKind::Texture2D as u16
+        {
+            return None;
+        }
+        if layout == native_metal_schema::ImageLayout::Ubwc4 {
+            let shape = metal_plan::compute_ubwc_layout_for_chip(
+                self.dev_info.chip_id, width, height, pixel_format, sample_count, 1, 1,
+            )?;
+            if shape.pixel_pitch != stride_bytes || shape.total_bo_bytes != min_size_bytes {
+                return None;
+            }
+        }
+        let range = registry.redescribe_live_for_reuse(
+            token, min_size_bytes, layout, pixel_format, width, height, stride_bytes,
+        ).ok()?;
+        bo.descriptor = registry.get_live(token).expect("redescribed live texture").descriptor;
+        Some(range)
+    }
+
     pub fn bo_descriptor(&self, token: NmResourceToken) -> Option<&NmResourceDescriptor> {
         self.bos.get(&token.id).and_then(|b| {
             // C2-P0.3: Never return stale BO descriptors from a lost address-space generation.

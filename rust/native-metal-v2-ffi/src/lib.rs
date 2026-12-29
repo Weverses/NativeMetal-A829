@@ -5532,16 +5532,14 @@ pub extern "C" fn nm_v2_resource_redescribe_for_reuse(
         if g.pending_bo_free_retries.iter().any(|t| *t == tok) {
             return NM_V2_ERR_PLAN;
         }
-        match g.registry.redescribe_live_for_reuse(
-            tok,
-            min_size_bytes,
-            img_layout,
-            pixel_format,
-            width,
-            height,
-            stride_bytes,
+        if g.view_to_root.values().any(|root| *root == tok) {
+            return NM_V2_ERR_PLAN;
+        }
+        let DeviceInner { backend, registry, .. } = &mut *g;
+        match backend.redescribe_owned_texture(
+            tok, registry, min_size_bytes, img_layout, pixel_format, width, height, stride_bytes, sample_count,
         ) {
-            Ok((va, size_bytes)) => {
+            Some((va, size_bytes)) => {
                 if sample_count > 1 {
                     g.tiled_sample_counts.insert(token_id, sample_count);
                 } else {
@@ -5552,7 +5550,7 @@ pub extern "C" fn nm_v2_resource_redescribe_for_reuse(
                 }
                 NM_V2_OK
             }
-            Err(_) => NM_V2_ERR_PLAN,
+            None => NM_V2_ERR_PLAN,
         }
     })
 }
@@ -15258,6 +15256,63 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_ubwc_excludes_views_and_leases_and_keeps_capacity() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::adreno840();
+        let info = mock.device_info_override.as_mut().unwrap();
+        info.chip_id = native_metal_schema::ADRENO829_CHIP_ID;
+        info.gmem_bytes = native_metal_schema::ADRENO829_GMEM_BYTES;
+        let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
+        let kind = ResourceKind::Texture2D as u16;
+        let fmt = PixelFormat::Bgra8Unorm as u16;
+        let layout = ImageLayout::Ubwc4 as u16;
+        let old = metal_plan::compute_ubwc_layout_for_chip(native_metal_schema::ADRENO829_CHIP_ID, 1024, 512, fmt, 1, 1, 1).unwrap();
+        let new = metal_plan::compute_ubwc_layout_for_chip(native_metal_schema::ADRENO829_CHIP_ID, 896, 512, fmt, 1, 1, 1).unwrap();
+        let mut res = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_alloc_with_layout(dev, kind, old.total_bo_bytes, 4096,
+            fmt, layout, 1024, 512, old.pixel_pitch, 0, &mut res), NM_V2_OK);
+        let (id, gen_id, k, f) = (res.token_id, res.token_generation, res.token_kind, res.token_flags);
+        let tok = token_from_raw(id, gen_id, k, f);
+        let resize = |width, pitch| nm_v2_resource_redescribe_for_reuse(
+            dev, id, gen_id, k, f, new.total_bo_bytes, layout, fmt, width, 512, pitch, 1);
+        let device = unsafe { &*dev };
+        let read = || {
+            let g = device.inner.lock().unwrap();
+            let desc = g.registry.get_live(tok).unwrap().descriptor;
+            assert_eq!(Some(&desc), g.backend.bo_descriptor(tok));
+            (desc, g.registry.accounting().resident_bytes)
+        };
+        let (original, resident) = read();
+        let mut view = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_create_view_with_layout(dev, id, gen_id, k, f, kind, layout,
+            0, res.size_bytes, fmt, 1024, 512, old.pixel_pitch, &mut view), NM_V2_OK);
+        assert_ne!(resize(896, new.pixel_pitch), NM_V2_OK);
+        assert_eq!(nm_v2_resource_destroy(dev, view.token_id, view.token_generation,
+            view.token_kind, view.token_flags), NM_V2_OK);
+        let mut uses = metal_plan::ResourceLeaseSet::default();
+        uses.add(tok, ACCESS_WRITE);
+        let fence = native_metal_schema::NmFenceToken {
+            backend_kind: native_metal_schema::BackendKind::XnuAdreno as u32,
+            ctx_id: 1, generation: 1, value: 1,
+        };
+        let active = device.inner.lock().unwrap().registry.acquire_leases(&uses, fence).unwrap();
+        assert_ne!(resize(896, new.pixel_pitch), NM_V2_OK);
+        device.inner.lock().unwrap().registry.release_leases_on_completion(&active, fence);
+        assert_ne!(resize(896, new.pixel_pitch + 1), NM_V2_OK);
+        assert_ne!(resize(1024, old.pixel_pitch + 1), NM_V2_OK);
+        assert_eq!(read(), (original, resident));
+        assert_eq!(resize(896, new.pixel_pitch), NM_V2_OK);
+        let (updated, now) = read();
+        assert_eq!((updated.width, updated.height, updated.stride_bytes), (896, 512, new.pixel_pitch));
+        assert_eq!(updated.gpu_addr, original.gpu_addr);
+        assert_eq!(now, resident);
+        assert_eq!(nm_v2_resource_redescribe_for_reuse(
+            dev, id, gen_id, k, f, old.total_bo_bytes, layout, fmt, 1024, 512, old.pixel_pitch, 1), NM_V2_OK);
+        assert_eq!(read(), (original, resident));
+        assert_eq!(nm_v2_resource_destroy(dev, id, gen_id, k, f), NM_V2_OK);
+        nm_v2_device_destroy(dev);
+    }
 
     #[test]
     fn ffi_batch_write_timestamp_validates_args_and_records_a_write() {
