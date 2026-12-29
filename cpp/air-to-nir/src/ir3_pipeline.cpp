@@ -1442,7 +1442,11 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
         nir_opt_dce(nir);
     }
 
-    auto extract_u32_ext = [](nir_def *d) -> nir_def * {
+    // The native address operand is unsigned. A positive induction step or
+    // stride alone does not prove an i32 expression cannot wrap past INT_MAX.
+    // For fragment indices use the range of the *result*, after scaling.
+    struct hash_table *ranges = nullptr;
+    auto extract_u32_ext = [&](nir_def *d) -> nir_def * {
         if (!d || d->bit_size != 64 || d->num_components != 1) return nullptr;
         nir_instr *ins = nir_def_instr(d);
         if (!ins || ins->type != nir_instr_type_alu) return nullptr;
@@ -1452,7 +1456,11 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
             if (src && src->bit_size == 32 && src->num_components == 1) return src;
         } else if (alu->op == nir_op_i2i64) {
             nir_def *src = alu->src[0].src.ssa;
-            if (src && src->bit_size == 32 && src->num_components == 1 && is_known_nonneg_i32(src)) {
+            if (!src || src->bit_size != 32 || src->num_components != 1) return nullptr;
+            if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+                if (!ranges) ranges = _mesa_pointer_hash_table_create(nullptr);
+                if (nir_unsigned_upper_bound(nir, ranges, nir_get_scalar(src, 0)) <= INT32_MAX) return src;
+            } else if (is_known_nonneg_i32(src)) {
                 return src;
             }
         }
@@ -1467,19 +1475,25 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
                                 int64_t &out_imm64) {
         std::vector<nir_def *> terms;
         std::vector<nir_def *> work = {addr};
-        int64_t imm_sum = 0;
+        uint64_t imm_sum = 0;
         int steps = 0;
         while (!work.empty() && steps < 12) {
             ++steps;
             nir_def *cur = work.back();
             work.pop_back();
             if (nir_src_is_const(nir_src_for_ssa(cur))) {
-                imm_sum += static_cast<int64_t>(nir_src_as_uint(nir_src_for_ssa(cur)));
+                imm_sum += nir_src_as_uint(nir_src_for_ssa(cur));
                 continue;
             }
             nir_instr *ci = nir_def_instr(cur);
             if (ci && ci->type == nir_instr_type_alu && nir_instr_as_alu(ci)->op == nir_op_iadd) {
                 nir_alu_instr *alu = nir_instr_as_alu(ci);
+                // An add may select a component of a vector; decomposing it
+                // into bare SSA definitions would discard those swizzles.
+                if (alu->src[0].src.ssa->num_components != 1 || alu->src[1].src.ssa->num_components != 1) {
+                    terms.push_back(cur);
+                    continue;
+                }
                 work.push_back(alu->src[0].src.ssa);
                 work.push_back(alu->src[1].src.ssa);
             } else {
@@ -1540,7 +1554,7 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
             base = nir_iadd(b, base, base_terms[i]);
         }
         out_base64 = base;
-        out_imm64 = imm_sum;
+        out_imm64 = static_cast<int64_t>(imm_sum);
     };
 
     nir_divergence_analysis(nir);
@@ -1645,6 +1659,7 @@ void lower_global_to_ir3_base_offset(nir_shader *nir) {
             any_progress = true;
         }
     }
+    if (ranges) _mesa_hash_table_destroy(ranges, nullptr);
     if (any_progress) {
         nir_opt_copy_prop(nir);
         nir_opt_constant_folding(nir);
