@@ -77,7 +77,7 @@ def run_a8xx_tests(root: Path) -> None:
             subprocess.run([*cxx, "-c", str(src), "-o", str(obj)], check=True)
             return obj
 
-        tests = [a8 / f"tests/a8xx_{t}_test.cpp" for t in ("desc_route", "pipe_limits", "gl_raster", "context_bunch", "perf_rules")]
+        tests = [a8 / ("tests/path_schedule_test.cpp" if t == "path_schedule" else f"tests/a8xx_{t}_test.cpp") for t in ("desc_route", "pipe_limits", "gl_raster", "context_bunch", "path_schedule", "perf_rules")]
         objects = [str(o) for o in pool.map(compile_one, sources)]
         for src, obj in zip(tests, pool.map(compile_one, tests)):
             subprocess.run([*cxx, *objects, str(obj), "-o", str(out / src.stem)], check=True)
@@ -94,6 +94,7 @@ def run_a8xx_tests(root: Path) -> None:
         start("a8xx_pipe_limits_test")
         start("a8xx_gl_raster_test")
         start("a8xx_context_bunch_test")
+        start("path_schedule_test")
         for mode, env in RULES:
             start("a8xx_perf_rules_test", mode, env=env)
         for src in fronts:

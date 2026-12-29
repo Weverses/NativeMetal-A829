@@ -41096,6 +41096,53 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
 
 #include "NMV2PassTrace.inc"
 
+static uint64_t nm_v2_path_rect(NMV2RenderSlotTable *slots, uint32_t w, uint32_t h, uint32_t count) {
+    const auto &vp = slots->viewports[0];
+    if (!w || !h || w > INT16_MAX || h > INT16_MAX || count == 0 || count > UINT16_MAX ||
+        vp.originX != 0 || vp.originY != 0 || vp.width != w || vp.height != h) return 0;
+    const auto data = [&](uint32_t i, uint64_t bytes) -> const uint8_t * {
+        // Only setVertexBytes has frozen the data at encoding time. A shared
+        // MTLBuffer can still be edited on the CPU or by an earlier dispatch.
+        if (slots->vertexBuffers[i]) return nullptr;
+        __unsafe_unretained NMV2TransientBO *t = slots->vertexTransientBuffers[i];
+        const auto *res = t ? &t->_res : nullptr;
+        const uint64_t off = slots->vertexOffsets[i];
+        if (!res || !res->cpu_ptr || bytes > slots->vertexSizes[i] ||
+            off > res->size_bytes || bytes > res->size_bytes - off) return nullptr;
+        return static_cast<const uint8_t *>(res->cpu_ptr) + off;
+    };
+    const auto *matrix = data(2, 64);
+    const auto *rects = data(1, 24ull * count);
+    if (!matrix || !rects) return 0;
+    float m[16];
+    memcpy(m, matrix, sizeof(m));
+    if (m[0] != 2.0f / w || m[5] != 2.0f / h || m[1] != 0 || m[4] != 0 ||
+        m[12] != -1 || m[13] != -1) return 0;
+    float x0 = w, y0 = h, x1 = 0, y1 = 0;
+    bool overlap = count > 8;
+    for (uint32_t i = 1; i < count && !overlap; ++i) {
+        for (uint32_t k = 0; k < i && !overlap; ++k) {
+            float a[4], b[4];
+            memcpy(a, rects + i * 24u, sizeof(a));
+            memcpy(b, rects + k * 24u, sizeof(b));
+            overlap = a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        float r[4];
+        memcpy(r, rects + i * 24u, sizeof(r));
+        if (!(0 <= r[0] && r[0] <= r[2] && r[2] <= w &&
+              0 <= r[1] && r[1] <= r[3] && r[3] <= h)) return 0;
+        x0 = std::min(x0, r[0]);
+        y0 = std::min(y0, r[1]);
+        x1 = std::max(x1, r[2]);
+        y1 = std::max(y1, r[3]);
+    }
+    // The Metal viewport inverts Y. Round out to whole pixels.
+    return uint64_t(x0) | (uint64_t(h - ceilf(y1)) << 16) |
+           (uint64_t(ceilf(x1)) << 32) | (uint64_t(h - floorf(y0)) << 48) | (overlap ? NM_PATH_RECT_OVERLAPS : 0);
+}
+
 @implementation NMV2RenderCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -43513,6 +43560,12 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
         bnd.draw_count = drawTail->draw_count;
         bnd.draw_instance_count = drawTail->draw_instance_count;
         bnd.draw_base_instance = drawTail->draw_base_instance;
+        if ((drawTail->flags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) &&
+            (_pipeline->_descTemplate.fs_flags & NM_FS_PATH_RECT) && bnd.draw_base_instance == 0 &&
+            _viewportCount == 1 && _scissorCount == 1 && _viewportTransformEnabled &&
+            !_passOpenGLModeEnabled && !_pipeline->_openGLModeEnabled) {
+            bnd.draw_path_rect = nm_v2_path_rect(_slots, _renderWidth, _renderHeight, bnd.draw_instance_count);
+        }
         bnd.draw_vertex_offset = drawTail->draw_vertex_offset;
         bnd.draw_index_type = drawTail->draw_index_type;
         bnd.draw_idx_id = drawTail->draw_idx_id;
@@ -45800,7 +45853,25 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 // isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
 // from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
 // Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
-- (BOOL)supportsMemorylessRenderTargets { return NO; }
+- (BOOL)supportsMemorylessRenderTargets {
+    // SkyLight answers YES with 50 MiB of extra targets for each composite, so WindowServer always gets NO.
+    // QuartzCore's 2D drawing (CA::CG) asks this before it fills paths on the GPU: with YES it adds their coverage
+    // into a memoryless target and reads it back in the shader; with NO it rasterises every path on the CPU, which is
+    // most of the time a page with many shapes takes. On the A829 the emitter orders just the reading draws of such a
+    // pass, so WebKit's GPU process, where that drawing happens, gets YES. NM_A830_MEMORYLESS_RT=1 / 0 decides for
+    // any other gen8 process; explicit MTLStorageModeMemoryless textures work either way.
+    if (nm_v2_device_is_gen8(self) && !nm_v2_is_window_server_proc()) {
+        static const BOOL sEnabled = [](id device) -> BOOL {
+            const char *e = getenv("NM_A830_MEMORYLESS_RT");
+            if (e && e[0] != '\0') return e[0] != '0';
+            const char *prog = getprogname();
+            return nm_v2_device_chip_id(device) == NM_ADRENO829_CHIP_ID && prog &&
+                   strncmp(prog, "com.apple.WebKit.GPU", 20) == 0;
+        }(self);
+        return sEnabled;
+    }
+    return NO;
+}
 - (BOOL)supportsPlacementHeaps { return YES; }
 - (BOOL)isPlacementHeapSupported { return YES; }
 - (BOOL)supportsResourceHeaps { return YES; }
@@ -53639,6 +53710,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_fsHasReflectedSlotMask = fsFn->_hasReflectedSlotMask;
     pso->_hasReflectedSlotMask = (vsFn->_hasReflectedSlotMask && fsFn->_hasReflectedSlotMask);
     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
+    // A pass that fills paths may be drawn in another order (path_schedule.hpp). What a pipeline does to the targets stands
+    // in its state; here is said that it does nothing else, and that a path blit's rectangles can be read from its vertex data.
+    if (st->_devInfo.chip_id == NM_ADRENO829_CHIP_ID && [self supportsMemorylessRenderTargets] &&
+        pso->_hasBindingReflection && !pso->_openGLModeEnabled && !pso->_rwBufSlotMask && !pso->_rwTexSlotMaskLo && !pso->_rwTexSlotMaskHi && !pso->_usesArgbufSlots) {
+        pso->_descTemplate.fs_flags |= NM_FS_PATH_DRAW;
+        NSString *vs = vsFn.name;       // QuartzCore's, for half and for float colours
+        if ([vs isEqualToString:@"path_blit_vert_lph"] || [vs isEqualToString:@"path_blit_vert_lpf"]) {
+            pso->_descTemplate.fs_flags |= NM_FS_PATH_RECT;
+        }
+    }
     pso->_vsHasBindingReflection = vsFn->_hasBindingReflection;
     pso->_fsHasBindingReflection = fsFn->_hasBindingReflection;
     pso->_inlineSamplerCount = 0;

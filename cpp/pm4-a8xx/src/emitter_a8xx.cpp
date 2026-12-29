@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a8xx/fail_site.hpp"
+#include "pm4_a8xx/path_schedule.hpp"
 #include "pm4_a8xx/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a8xx/ubwc_a8xx.h"
@@ -1404,6 +1405,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool fbd_sysmem = false;
         bool fbd_pass_any = false;
         bool pipe_reads_fb = false;
+        bool scope_fetch = false, fetch_ordered = false, pipe_feeds_back = false;
+        bool path_scheduled = false, path_drain = false, path_unordered = false;
         uint64_t oq_vis_buf_va = 0ULL;
         uint64_t oq_vis_buf_size = 0ULL;
         uint64_t oq_scratch_va = 0ULL;
@@ -1460,16 +1463,34 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // such pipeline or the raster-order feedback flag; mode 0, never.
     auto fbd_wanted = [&](const PassInnerState &ps, bool record_only) -> bool {
         if (record_only || !ps.fbd_sysmem || fbd_mode == 0u) return false;
+        if (ps.path_scheduled) return ps.path_drain;
         return fbd_mode == 2u ? ps.fbd_pass_any : ps.pipe_reads_fb;
     };
+    constexpr uint32_t order_transition_dw = 2u;   // GRAS_SC_CNTL
+    const auto takes_turns = [](const PassInnerState &ps) { return ps.pipe_feeds_back && !ps.path_unordered; };
     auto fbd_draw_dwords = [&](const PassInnerState &ps, bool record_only) -> uint32_t {
-        return fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u;
+        const bool toggle = !record_only && ps.scope_fetch && ps.fetch_ordered != takes_turns(ps);
+        return (fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u) +
+               (toggle ? order_transition_dw : 0u);
     };
-    auto fbd_before_draw = [&](IbWriter &w, const PassInnerState &ps, bool record_only) -> NmEmitStatus {
-        if (!record_only && ps.fbd_sysmem && ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
-        if (!fbd_wanted(ps, record_only)) return NM_EMIT_OK;
-        batch_a840_fbd_draws += 1ULL;
-        return w.emit_a840_sysmem_fb_feedback_drain();
+    auto fbd_before_draw = [&](IbWriter &w, PassInnerState &ps, bool record_only) -> NmEmitStatus {
+        if (record_only || !ps.fbd_sysmem) return NM_EMIT_OK;
+        if (ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
+        if (fbd_wanted(ps, false)) {
+            batch_a840_fbd_draws += 1ULL;
+            const auto rc = w.emit_a840_sysmem_fb_feedback_drain();
+            if (rc != NM_EMIT_OK) return rc;
+        }
+        // As in Turnip's dynamic prim mode, order the draws that need it, not every primitive of a pass that contains
+        // one. The latest drain has finished all writes that this draw fetches, so only a draw that writes what it reads
+        // needs the mode, for its own overlaps. Leaving the mode takes no wait: a later draw may write what this one
+        // reads, but the RB takes the fragments of a pixel in primitive order, after the earlier one's shader is done.
+        if (ps.scope_fetch && ps.fetch_ordered != takes_turns(ps)) {
+            const auto rc = w.emit_reg32(sysmem_raster_control(w.is_a840(), takes_turns(ps)));
+            if (rc != NM_EMIT_OK) return rc;
+            ps.fetch_ordered = takes_turns(ps);
+        }
+        return NM_EMIT_OK;
     };
     auto invalidate_lrz_va = [&](uint64_t va) {
         if (!limits.lrz_tracker || va == 0ULL) return;
@@ -1506,6 +1527,64 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         if (es != NM_EMIT_OK) return es;
         gmem_ccu_active = false;
         return NM_EMIT_OK;
+    };
+    // What a pipeline's payload says, unpacked, and the dynamic registers it sets. Both depend on nothing else, and the
+    // planner writes the payload of a pipeline once a batch, so its offset names it.
+    struct BoundPipeline {
+        uint32_t payload_offset = 0u;
+        uint32_t payload_bytes = 0u;
+        bool has_mrt = false, has_link = false, has_ext2 = false;
+        NmRenderPipelinePayload pl{};
+        NmRenderPipelineMrtExtPayload mrt{};
+        NmRenderPipelineLinkageExtPayload link{};
+        NmRenderPipelineExt2Payload ext2{};
+
+        // The colour attachments its fragment shader writes: through a register, or as a constant (ext2.reserved0).
+        uint32_t output_mask() const {
+            if (!has_mrt) return pl.mrt0_format != NM_FMT_NONE && pl.color_write_mask != 0u ? 1u : 0u;
+            uint32_t mask = 0u;
+            for (uint32_t i = 0u; i < mrt.mrt_count && i < 8u; ++i) {
+                const auto &m = mrt.mrts[i];
+                const bool output = m.ps_output_regid != 0xFCu || (has_ext2 && ((ext2.reserved0 >> (i * 4u)) & 0xFu) != 0u);
+                if (output && m.pixel_format != NM_FMT_NONE && m.color_write_mask != 0u) mask |= 1u << i;
+            }
+            return mask;
+        }
+    };
+    static thread_local std::vector<BoundPipeline> tls_pipelines;
+    size_t pipelines_used = 0u;
+    size_t last_pipeline = 0u;
+    auto bound_pipeline = [&](const NmCommandRecord &c) -> BoundPipeline & {
+        const auto same = [&](const BoundPipeline &b) {
+            return b.payload_offset == c.payload_offset && b.payload_bytes == c.payload_bytes;
+        };
+        if (last_pipeline < pipelines_used && same(tls_pipelines[last_pipeline])) return tls_pipelines[last_pipeline];
+        for (size_t i = 0u; i < pipelines_used; ++i) {
+            if (same(tls_pipelines[i])) {
+                last_pipeline = i;
+                return tls_pipelines[i];
+            }
+        }
+        constexpr size_t kKept = 32u;   // beyond that the last entry is used again
+        if (pipelines_used < kKept) ++pipelines_used;
+        if (tls_pipelines.size() < pipelines_used) tls_pipelines.resize(pipelines_used);
+        last_pipeline = pipelines_used - 1u;
+        BoundPipeline &b = tls_pipelines[last_pipeline];
+        const uint8_t *at = batch_bytes + hdr.payload_offset + c.payload_offset;
+        b.payload_offset = c.payload_offset;
+        b.payload_bytes = c.payload_bytes;
+        uint32_t off = 0u;
+        const auto take = [&](auto &dst) -> bool {
+            const bool here = c.payload_bytes >= off + sizeof(dst);
+            if (here) std::memcpy(&dst, at + off, sizeof(dst));
+            off += static_cast<uint32_t>(sizeof(dst));
+            return here;
+        };
+        (void)take(b.pl);
+        b.has_mrt = take(b.mrt);
+        b.has_link = take(b.link);
+        b.has_ext2 = take(b.ext2);
+        return b;
     };
     auto bind_fb_fetch_mask = [&](const NmCommandRecord &c) -> uint32_t {
         if (c.opcode != NM_CMD_BIND_RENDER_PIPELINE || c.payload_bytes < sizeof(NmRenderPipelinePayload)) {
@@ -1908,6 +1987,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 pstate.pipe_bound = true;
                 pstate.pipe_reads_fb = reads_fb;
+                if (pstate.scope_fetch) {
+                    const uint32_t reads = (rp_pl.fs_flags >> 8) & 0xff;
+                    pstate.pipe_feeds_back = (reads & bound_pipeline(c).output_mask()) != 0;
+                }
                 pstate.cull_mode = rp_pl.cull_mode;
                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
@@ -5276,6 +5359,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     std::vector<uint32_t> sys_fb_desc_words;
                     uint32_t sys_fb_tex_count = 0u;
                     bool sys_fb_raster_order = raster_order_feedback;
+                    bool scope_fetch = false;
+                    uint32_t scheduled_end = 0;
+                    static thread_local PathSchedule paths;
                     bool sys_has_any_barrier = false;
                     {
                         uint32_t sys_end = hdr.command_count;
@@ -5298,6 +5384,38 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
+                            if (!t_prof.armed && cur_pass_oq.slots.empty() && limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_mask != 0u &&
+                                fbd_mode == 1u && !raster_order_feedback &&
+                                rp.sample_count <= 1u && rp.reserved <= 1u &&
+                                !rp.has_depth_stencil && !sep_stencil_ptr && !resolve_mask &&
+                                sysmem_feedback_single_prim_mode(true) == FLUSH_PER_OVERLAP_AND_OVERWRITE) {
+                                bool reading = false, plain_draw = false, fetch_draw = false, fetch_barrier = false;
+                                for (uint32_t j = ci + 1u; j < sys_end; ++j) {
+                                    const auto &op = commands[j];
+                                    if (op.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+                                        reading = bind_fb_fetch_mask(op) != 0;
+                                    } else if (op.opcode == NM_CMD_BARRIER && op.inline_args[0] == 1ULL &&
+                                               op.inline_args[1] == 0ULL) {
+                                        fetch_barrier = true;
+                                    } else if ((op.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                                op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) &&
+                                               (reading || !fetch_barrier)) {
+                                        plain_draw |= !reading;
+                                        fetch_draw |= reading;
+                                        fetch_barrier = false;
+                                    } else if (op.opcode == NM_CMD_BARRIER || op.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                               op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                                               op.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                                               op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                        plain_draw = false;
+                                        break;
+                                    }
+                                }
+                                scope_fetch = plain_draw && fetch_draw;
+                                if (scope_fetch && limits.skip_reloc_tables && (sys_fb_mask & 4u) &&
+                                    paths.build(commands, batch_bytes + hdr.payload_offset, ci, sys_end, rp, 1, bound_pipeline))
+                                    scheduled_end = sys_end;
+                            }
                             if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
                                 g_pm4_last_tag = "sys_fb_layered";
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -5364,6 +5482,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         est_dw += IbWriter::kA840FbFeedbackDrainDwords;
                                     }
                                 }
+                            }
+                            if (scope_fetch) est_dw += uint64_t(sys_end - ci) * order_transition_dw;
+                            if (scheduled_end) {
+                                for (const auto &step : paths.steps)
+                                    est_dw += estimate_inner_cmd_dwords(step.ci) + (step.reset ? 48u : 0u);
                             }
                             const uint32_t est_dw32 =
                                 (est_dw > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(est_dw);
@@ -5478,7 +5601,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const bool sys_clear_render_area =
                         nm_chip_is_a8xx_gen2(limits.chip_id) && a840_sysmem_clear_area_enabled();
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask,
-                                                           sys_fb_raster_order, sep_stencil_ptr,
+                                                           sys_fb_raster_order && !scope_fetch, sep_stencil_ptr,
                                                            sys_clear_render_area);
                     if (st != NM_EMIT_OK) return st;
                     if (has_sample_positions) {
@@ -5675,6 +5798,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         cur_pass_state.fbd_sysmem = true;
                         cur_pass_state.fbd_pass_any = sys_fb_raster_order;
                         if (sys_fb_raster_order) batch_a840_fbd_passes += 1ULL;
+                    }
+                    cur_pass_state.scope_fetch = scope_fetch;
+                    if (scheduled_end) {
+                        auto &ps = cur_pass_state;
+                        ps.path_scheduled = true;
+                        for (const auto &step : paths.steps) {
+                            if (step.reset != 0u) {
+                                st = writer.ensure_budget(48u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                                if (st != NM_EMIT_OK) return st;
+                                const uint32_t what =
+                                    ((step.reset & PathSchedule::ResetViewport) != 0u ? NM_DYN_RESET_VIEWPORT : 0u) |
+                                    ((step.reset & PathSchedule::ResetBlendColor) != 0u ? NM_DYN_RESET_BLEND_COLOR : 0u);
+                                if (what != 0u) {
+                                    st = emit_metal_default_dynamic_state(writer, ps.rt_w, ps.rt_h, what);
+                                    if (st != NM_EMIT_OK) return st;
+                                    if ((what & NM_DYN_RESET_VIEWPORT) != 0u) ps.last_vp_valid = false;
+                                    if ((what & NM_DYN_RESET_BLEND_COLOR) != 0u) ps.last_blend_valid = false;
+                                }
+                                if ((step.reset & PathSchedule::BindAgain) != 0u) {
+                                    ps.last_pipe_valid = false;
+                                    ps.last_sds_va = 0ULL;
+                                    ps.last_sds_dwords = 0u;
+                                }
+                            }
+                            ps.path_drain = step.drain;
+                            ps.path_unordered = step.unordered;
+                            st = emit_render_pass_inner_cmd(writer, step.ci, false, ps);
+                            if (st != NM_EMIT_OK) return st;
+                        }
+                        ci = scheduled_end - 1; // the outer loop still emits END_PASS
                     }
                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                     active_sysmem_layers = pass_layer_count(rp);

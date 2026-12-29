@@ -795,6 +795,7 @@ bool a840_fast_sync_enabled();
 bool a840_fastsync_enabled();
 // The single-prim mode of a sysmem pass whose draws read its attachments (sysmem_3d.cpp;
 // NATIVE_METAL_FB_FETCH_SPM=1 on the Adreno 840 picks FLUSH_PER_OVERLAP).
+struct fd_reg_pair sysmem_raster_control(bool gen2, bool ordered);
 enum a6xx_single_prim_mode sysmem_feedback_single_prim_mode(bool a840);
 
 NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,

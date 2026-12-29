@@ -1115,6 +1115,7 @@ typedef struct NmV2DrawBundle {
     const NmV2CachedRenderPipeline *cached_pso;
     uint32_t cached_cull_mode;
     uint32_t cached_front_facing_cw;
+    uint64_t draw_path_rect;
 } NmV2DrawBundle;
 
 NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);

@@ -10385,6 +10385,7 @@ pub struct NmV2DrawBundle {
     pub cached_pso: *const NmV2CachedRenderPipeline,
     pub cached_cull_mode: u32,
     pub cached_front_facing_cw: u32,
+    pub draw_path_rect: u64,
 }
 
 #[unsafe(no_mangle)]
@@ -11005,12 +11006,13 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
-            return match p.draw_primitives(
+            return match p.draw_primitives_in_rect(
                 pt,
                 bnd.draw_vertex_start,
                 bnd.draw_count,
                 bnd.draw_instance_count,
                 bnd.draw_base_instance,
+                bnd.draw_path_rect,
             ) {
                 Ok(()) => NM_V2_OK,
                 Err(_) => NM_V2_ERR_PLAN,
@@ -11501,12 +11503,13 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 p.explicit_barrier_ex(true, true, true);
             }
             if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 {
-                if p.draw_primitives(
+                if p.draw_primitives_in_rect(
                     draw_pt.unwrap(),
                     bnd.draw_vertex_start,
                     bnd.draw_count,
                     bnd.draw_instance_count,
                     bnd.draw_base_instance,
+                    bnd.draw_path_rect,
                 )
                 .is_err()
                 {
@@ -20871,6 +20874,7 @@ mod tests {
             cached_pso: core::ptr::null(),
             cached_cull_mode: 0,
             cached_front_facing_cw: 0,
+            draw_path_rect: 0,
             extra_ubos: core::ptr::null(),
             extra_ubo_count: 0,
             _pad_extra_ubos: 0,
