@@ -1527,6 +1527,12 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         const bool guard_enabled = !guarded || std::strcmp(guarded, "0") != 0;
         expected_rev.insert(suffix, guard_enabled ? "-constwin-guardwin" : "-constwin");
     }
+    const char *loop_sample = std::getenv("NM_AIR_LOOP_SAMPLE");
+    if (loop_sample && !std::strcmp(loop_sample, "1")) {
+        const auto suffix = expected_rev.find("-a750r3-");
+        if (suffix == std::string::npos) return false;
+        expected_rev.insert(suffix, "-loopsample");
+    }
     const char *comp_rev = nm_air_compiler_revision();
     char *rev_end = nullptr;
     const unsigned long rev_num = (comp_rev && std::strncmp(comp_rev, "air-to-nir-v", 12) == 0)

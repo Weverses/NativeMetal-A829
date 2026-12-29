@@ -83,6 +83,14 @@ inline bool guarded_windows_on() {
     return on;
 }
 
+inline bool loop_sample_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_AIR_LOOP_SAMPLE");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
 inline bool half_select_on() {
     static const bool on = [] {
         const char *e = std::getenv("NM_AIR_HALF_SELECT");

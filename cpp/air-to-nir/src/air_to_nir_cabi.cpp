@@ -585,6 +585,7 @@ const char *nm_air_compiler_revision(void) {
         if (nm::air::half_select_on()) tag += "-halfsel";
         if (nm::air::constant_windows_on()) tag += "-constwin";
         if (nm::air::constant_windows_on() && nm::air::guarded_windows_on()) tag += "-guardwin";
+        if (nm::air::loop_sample_on()) tag += "-loopsample";
         if (env_off("NM_AIR_SHUFFLE_GROUP")) tag += "-noshflgrp";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
         if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";

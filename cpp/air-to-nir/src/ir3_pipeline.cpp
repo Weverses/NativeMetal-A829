@@ -8693,6 +8693,128 @@ void mark_constant_interiors(nir_shader *s, const AirEntryPointMeta &entry) {
     nir_progress(moved != 0, impl, nir_metadata_control_flow);
 }
 
+// One lowering of round(x) adds a signed predecessor of 0.5 and
+// truncates before converting the array layer back to a float. For a
+// widened u8/u16 x, x is exact, the sign bit is clear, and the largest
+// FP32 spacing in this interval is 1/256: truncation always yields x.
+bool fold_small_uint_round(nir_builder *, nir_alu_instr *out, void *) {
+    if (out->op != nir_op_u2f32 || out->def.num_components != 1) return false;
+    auto scalar = [](const nir_alu_src &src, nir_op op) -> nir_alu_instr * {
+        auto *alu = nir_def_as_alu_or_null(src.src.ssa);
+        return alu && alu->op == op && alu->def.num_components == 1 &&
+               alu->def.bit_size == 32 ? alu : nullptr;
+    };
+    auto immediate = [](const nir_alu_src &src, uint32_t bits) {
+        return src.src.ssa->num_components == 1 && nir_src_is_const(src.src) &&
+               nir_src_as_uint(src.src) == bits;
+    };
+    auto *to_uint = scalar(out->src[0], nir_op_f2u32);
+    if (!to_uint) return false;
+    auto *trunc = scalar(to_uint->src[0], nir_op_ftrunc);
+    if (!trunc) return false;
+    auto *add = scalar(trunc->src[0], nir_op_fadd);
+    if (!add) return false;
+    auto *x = scalar(add->src[0], nir_op_u2f32);
+    auto *bias = scalar(add->src[1], nir_op_iadd);
+    if (!x || x->src[0].src.ssa->bit_size > 16 || !bias ||
+        !immediate(bias->src[1], 0x3effffff)) return false;
+    auto *sign = scalar(bias->src[0], nir_op_iand);
+    if (!sign || sign->src[0].src.ssa != &x->def || !immediate(sign->src[1], 0x80000000))
+        return false;
+    nir_def_replace(&out->def, &x->def);
+    return true;
+}
+
+// The scheduler cannot overlap ALU across basic blocks. In a sampling
+// loop with a conditional cache update, put an independent exponential
+// and its shared scale before the update. Leave the per-channel work
+// after the join to cover the sample latency. Move the original operations
+// in order, never a resource access, a phi or a new arithmetic expression.
+bool overlap_loop_sample(nir_function_impl *impl, nir_block *head) {
+    auto *branch = nir_block_get_following_if(head);
+    if (!branch || !(branch->control & nir_selection_control_dont_flatten) ||
+        !block_is_inside_any_loop(head)) return false;
+    auto *t = nir_if_first_then_block(branch), *f = nir_if_first_else_block(branch);
+    if (t != nir_if_last_then_block(branch) || f != nir_if_last_else_block(branch) ||
+        (!exec_list_is_empty(&t->instr_list) && !exec_list_is_empty(&f->instr_list))) return false;
+    auto *join = nir_cf_node_as_block(nir_cf_node_next(&branch->cf_node));
+    for (auto *arm : {t, f}) {
+        if (arm->successors[0] != join || arm->successors[1]) return false;
+        nir_foreach_instr (ins, arm)
+            if (ins->type != nir_instr_type_alu) return false;
+    }
+
+    // Stop at the first sample. Pick the shared value, not one of the
+    // individual channel products; keeping those live over the branch
+    // can increase register pressure enough to lose a resident wave.
+    auto has_exp = [](nir_alu_instr *mul) {
+        for (int i = 0; i < 2; ++i) {
+            auto *a = nir_def_as_alu_or_null(mul->src[i].src.ssa);
+            if (!a || a->op != nir_op_fmul) continue;
+            for (int k = 0; k < 2; ++k) {
+                auto *b = nir_def_as_alu_or_null(a->src[k].src.ssa);
+                if (b && b->op == nir_op_fexp2) return true;
+            }
+        }
+        return false;
+    };
+    nir_alu_instr *scale = nullptr;
+    bool sample = false;
+    nir_foreach_instr (ins, join) {
+        if (ins->type == nir_instr_type_tex) {
+            sample = true;
+            break;
+        }
+        if (ins->type != nir_instr_type_alu) continue;
+        auto *mul = nir_instr_as_alu(ins);
+        if (mul->op == nir_op_fmul && !list_is_singular(&mul->def.uses) && has_exp(mul))
+            scale = mul;
+    }
+    if (!sample || !scale) return false;
+
+    nir_metadata_require(impl, nir_metadata_dominance);
+    std::vector<nir_instr *> chain;
+    unsigned exps = 0;
+    auto visit = [&](auto &self, nir_instr *ins) -> bool {
+        if (ins->block != join) return nir_block_dominates(ins->block, head);
+        if (std::find(chain.begin(), chain.end(), ins) != chain.end()) return true;
+        if (chain.size() >= 12 || ins->type != nir_instr_type_alu) return false;
+        auto *alu = nir_instr_as_alu(ins);
+        if (alu->def.num_components != 1) return false;
+        switch (alu->op) {
+        case nir_op_fexp2:
+            if (++exps > 1) return false;
+            break;
+        case nir_op_fneg: case nir_op_fmul: case nir_op_fadd:
+        case nir_op_f2f16: case nir_op_f2f16_rtne: case nir_op_f2f32:
+        case nir_op_fmin: case nir_op_fmax:
+            break;
+        default:
+            return false;
+        }
+        chain.push_back(ins);
+        for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+            if (!self(self, nir_def_instr(alu->src[i].src.ssa))) return false;
+        return true;
+    };
+    if (!visit(visit, &scale->instr) || exps != 1) return false;
+    nir_foreach_instr_safe (ins, join) {
+        if (std::find(chain.begin(), chain.end(), ins) != chain.end())
+            nir_instr_move(nir_before_cf_node(&branch->cf_node), ins);
+    }
+    return true;
+}
+
+void optimize_loop_samples(nir_shader *s) {
+    if (nir_shader_alu_pass(s, fold_small_uint_round, nir_metadata_control_flow, nullptr))
+        nir_opt_dce(s);
+    auto *impl = nir_shader_get_entrypoint(s);
+    bool changed = false;
+    nir_foreach_block (head, impl)
+        changed |= overlap_loop_sample(impl, head);
+    nir_progress(changed, impl, nir_metadata_control_flow);
+}
+
 // Select the original half bit patterns, then widen the chosen lane once.
 // The loads and the select remain in place. The converted value is still
 // FP32, with exactly the conversion controls of either original arm.
@@ -13162,7 +13284,9 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
     const bool constant_windows = opts.tune_compute && opts.tier2_argbuf && opts.bindless &&
         opts.alias_mode != NM_AIR_FLAG_ALIAS_SAFE && !legacy_v34_mode() && !nm_air::bindless_safe_on() &&
         constant_windows_on();
-    auto finish_nir_for_ir3 = [fold_half, constant_windows, &entry](nir_shader *s) {
+    const bool loop_samples = opts.tune_compute && !legacy_v34_mode() && loop_sample_on();
+    auto finish_nir_for_ir3 = [fold_half, constant_windows, loop_samples, &entry](nir_shader *s) {
+        if (loop_samples && shader_has_loop(s)) optimize_loop_samples(s);
         if (constant_windows && shader_has_loop(s)) mark_constant_interiors(s, entry);
         if (fold_half && (s->info.bit_sizes_float & 16u) &&
             nir_shader_alu_pass(s, select_before_widening, nir_metadata_control_flow, nullptr)) {
