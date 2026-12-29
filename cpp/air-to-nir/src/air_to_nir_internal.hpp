@@ -51,6 +51,21 @@ inline bool gen8_passes_on() {
     return on;
 }
 
+// The compiler revision is process-wide; freeze its scheduling policy too.
+// Explicit Mesa experiments must not be replaced by an automatic trial.
+inline bool fetch_window_on() {
+#ifdef IR3_HAS_NM_FETCH_LIMIT
+    static const bool on = [] {
+        const char *mode = std::getenv("NM_AIR_FETCH_WINDOW");
+        const char *tune = std::getenv("NM_IR3_TUNE");
+        return mode && mode[0] == '1' && !mode[1] && !(tune && tune[0]);
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 #ifdef NM_AIR_HAS_MESA
 inline bool tuned_passes_on(const struct ir3_compiler *compiler) { return compiler->gen < 8 || gen8_passes_on(); }
 

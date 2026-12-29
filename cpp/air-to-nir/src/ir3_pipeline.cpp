@@ -13313,8 +13313,17 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         entry.stage == AirStage::Compute &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE &&
         !(res.meta.uses_subgroups && cs_wg_size > 64u);
+    // On the pinned A829 backend the legacy SY cap hook is a no-op.
+    // There is no W128 shader to try either. Keep the pre-LICM input,
+    // but clone the scheduled input only for a real fetch-window trial.
+#ifdef IR3_HAS_NM_FETCH_LIMIT
+    const bool fixed_w64 = opts.tune_compute && !compiler->info->props.supports_double_threadsize;
+#else
+    constexpr bool fixed_w64 = false;
+#endif
+    const bool try_fetch = fixed_w64 && eligible_cs_w8_occ_retry && !s_no_tight_sy_w128 && fetch_window_on();
     const bool eligible_occ_clone =
-        eligible_w128_retry || eligible_cs_w8_occ_retry || eligible_cs_single_low_occ;
+        eligible_w128_retry || (eligible_cs_w8_occ_retry && !fixed_w64) || eligible_cs_single_low_occ || try_fetch;
     nir_shader *spill_retry_nir =
         eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *w128_retry_nir =
@@ -14231,7 +14240,7 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
                                     : (static_cast<int>(vc->info.max_waves) >= static_cast<int>(v->info.max_waves) + 2);
             };
 
-            if (occ_tight_nir && !s_no_tight_sy_w128) {
+            if (!fixed_w64 && occ_tight_nir && !s_no_tight_sy_w128) {
                 const int caps[3] = {8, 6, 4};
                 for (int ci = 0; ci < 3 && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
                     nir_shader *attempt_nir =
@@ -14286,7 +14295,7 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
                     finish_nir_for_ir3(base_nir);
 
                     const int caps[3] = {0, 6, 4};
-                    const int num_caps = s_no_tight_sy_w128 ? 1 : 3;
+                    const int num_caps = (fixed_w64 || s_no_tight_sy_w128) ? 1 : 3;
                     for (int ci = 0; ci < num_caps && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
                         nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, base_nir) : nullptr;
                         nir_shader *attempt_nir = (ci + 1 < num_caps) ? nir_shader_clone(nullptr, base_nir) : base_nir;
@@ -14315,6 +14324,12 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
                             shader = s_fb;
                             v = v_fb;
                             final_sh_opts = occ_opts;
+                            // This schedule used a different NIR input. Don't
+                            // compete with it using the earlier LICM form.
+                            if (try_fetch && occ_tight_nir) {
+                                ralloc_free(occ_tight_nir);
+                                occ_tight_nir = nullptr;
+                            }
                             if (safe_delay_nir) ralloc_free(safe_delay_nir);
                             safe_delay_nir = fb_safe;
                             fb_safe = nullptr;
@@ -14346,6 +14361,52 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
             }
         }
     }
+
+#ifdef IR3_HAS_NM_FETCH_LIMIT
+    // A829 launches W64 waves in pairs from a file of 128 vec4 registers.
+    // Below half residency, try releasing vector results sooner. Use the
+    // exact same NIR, wave size and key, changing only the scheduling priority.
+    // Keep this bounded to one extra compile on fetch-heavy shaders.
+    const unsigned target = compiler->info->max_waves / 2u;
+    const unsigned fetch_limit = 4;
+    auto needs_safe_delay = [&](const ir3_shader_variant *variant) {
+        return safe_delay_nir && ir3_bin_uses_relgpr_a0(variant->bin, variant->info.sizedwords);
+    };
+    if (try_fetch && occ_tight_nir && !v->pvtmem_size && nm_waves(v) < target &&
+        v->info.instrs_per_cat[5] > fetch_limit && v->info.instrs_count <= kLargeOptimizedInstrs &&
+        unsigned(v->info.max_reg + 1) > compiler->reg_size_vec4 / (target / wave_step) &&
+        !needs_safe_delay(v)) {
+        auto trial_opts = final_sh_opts;
+        trial_opts.nm_fetch_limit = fetch_limit;
+        auto *alt = ir3_shader_from_nir(compiler, occ_tight_nir, &trial_opts);
+        occ_tight_nir = nullptr;
+        auto *trial = alt ? ir3_shader_get_variant(alt, &key, false, opts.capture_disasm, nullptr, nullptr) : nullptr;
+        // Do not trade occupancy for serialized fetches. Allow one extra
+        // synchronization, but only if the estimated issue + wait cost
+        // per resident wave falls. Count repeats and inserted nops.
+        auto cost = [](const ir3_info &info) {
+            return uint64_t(info.instrs_count) + info.sstall + info.systall;
+        };
+        if (trial && trial->bin && trial->info.size && trial->info.sizedwords &&
+            !trial->pvtmem_size && !trial->info.double_threadsize && !needs_safe_delay(trial) &&
+            nm_waves(trial) >= nm_waves(v) + wave_step &&
+            trial->info.instrs_count <= v->info.instrs_count + v->info.instrs_count / 32 &&
+            trial->info.sy <= v->info.sy + 1 &&
+            cost(trial->info) * nm_waves(v) < cost(v->info) * nm_waves(trial)) {
+            if (s_log_w128)
+                std::fprintf(stderr, "[NM-AIR] FETCH-WINDOW fn=%s fr=%d->%d waves=%d->%d instr=%u->%u sy=%u->%u\n",
+                             entry.func_name.c_str(), v->info.max_reg + 1, trial->info.max_reg + 1,
+                             v->info.max_waves, trial->info.max_waves, v->info.instrs_count,
+                             trial->info.instrs_count, v->info.sy, trial->info.sy);
+            ir3_shader_destroy(shader);
+            shader = alt;
+            v = trial;
+            final_sh_opts = trial_opts;
+        } else if (alt) {
+            ir3_shader_destroy(alt);
+        }
+    }
+#endif
 
     // Low-occupancy W128 -> W64 fallback for Compute shaders (runs AFTER W8-OCC-RETRY so W128
     // has first chance to hit high occupancy). Skip when uses_subgroups && cs_wg_size > 64.
