@@ -8408,6 +8408,188 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
     }
 }
 
+// Recover just a Tier-2 constant pointer, not an arbitrary 64-bit value.
+// lower_global_to_ir3_base_offset leaves multiples of 256 on the pointer.
+// Keep those windows separate; the byte-size declaration alone is never
+// evidence that a pointer is non-null or that a dynamic offset is in range.
+unsigned constant_field_extent(nir_def *base, const AirEntryPointMeta &entry) {
+    auto *pack = nir_def_as_alu_or_null(base);
+    uint64_t displacement = 0;
+    if (pack && pack->op == nir_op_iadd) {
+        unsigned k = nir_src_is_const(pack->src[1].src) ? 1 : 0;
+        if (!nir_src_is_const(pack->src[k].src)) return 0;
+        displacement = nir_src_as_uint(pack->src[k].src);
+        if (displacement > UINT32_MAX || displacement % 256) return 0;
+        pack = nir_def_as_alu_or_null(pack->src[1 - k].src.ssa);
+    }
+    if (!pack || pack->op != nir_op_pack_64_2x32_split ||
+        pack->src[0].src.ssa != pack->src[1].src.ssa ||
+        pack->src[1].swizzle[0] != pack->src[0].swizzle[0] + 1) return 0;
+    auto *ubo = nir_def_as_intrinsic_or_null(pack->src[0].src.ssa);
+    uint32_t slot, set;
+    if (!ubo || ubo->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(ubo->src[1]) ||
+        !extract_const_ssbo_slot_and_set(ubo->src[0], slot, set) || set != 0 ||
+        (nir_intrinsic_access(ubo) & (ACCESS_VOLATILE | ACCESS_COHERENT))) return 0;
+    uint64_t byte = nir_src_as_uint(ubo->src[1]) + 4ull * pack->src[0].swizzle[0];
+    for (const auto &arg : entry.inputs) {
+        if (arg.kind != AirArgKind::ArgumentBuffer || arg.location_index != slot ||
+            arg.access != NM_AIR_ACCESS_READ || arg.address_space != 2 ||
+            arg.location_index_global_val_id != UINT32_MAX || byte + 8 > arg.buffer_size) continue;
+        for (const auto &field : arg.argbuf_fields) {
+            if (field.byte_offset == byte && field.kind == AirArgKind::Buffer &&
+                field.address_space == 2 && field.access == NM_AIR_ACCESS_READ &&
+                field.array_length == 1 && displacement < field.type_size)
+                return field.type_size - displacement;
+        }
+    }
+    return 0;
+}
+
+// Follow a store through straight-line joins up to the first branch.
+// A return lowered to "if (active) { ... }" can have a syntactic edge
+// from an early store to the loop even though that path sets active=false.
+// Track only scalar constants, the enclosing condition and exact phi edges;
+// any unknown predicate leaves both successors reachable.
+void after_image_store(nir_block *store, std::unordered_set<nir_block *> &written,
+                       std::vector<nir_block *> &work) {
+    auto *parent = store->cf_node.parent;
+    if (block_is_inside_any_loop(store) || parent->type != nir_cf_node_if) {
+        work.push_back(store);
+        return;
+    }
+    auto *guard = nir_cf_node_as_if(parent);
+    std::unordered_map<nir_def *, uint32_t> values;
+    if (nir_if_first_then_block(guard) == store) values[guard->condition.ssa] = 1;
+    if (nir_if_first_else_block(guard) == store) values[guard->condition.ssa] = 0;
+    auto get = [&](const nir_src &src, uint32_t &v) {
+        if (src.ssa->num_components != 1 || src.ssa->bit_size > 32) return false;
+        if (nir_src_is_const(src)) {
+            v = src.ssa->bit_size == 1 ? nir_src_as_bool(src) : nir_src_as_uint(src);
+            return true;
+        }
+        auto it = values.find(src.ssa);
+        if (it == values.end()) return false;
+        v = it->second;
+        return true;
+    };
+    auto *prev = store;
+    while (prev->successors[0] && !prev->successors[1]) {
+        auto *block = prev->successors[0];
+        if (block_is_inside_any_loop(block)) break;
+        written.insert(block);
+        nir_foreach_instr (ins, block) {
+            uint32_t a, b;
+            if (ins->type == nir_instr_type_phi) {
+                auto *phi = nir_instr_as_phi(ins);
+                if (get(nir_phi_get_src_from_block(phi, prev)->src, a)) values[&phi->def] = a;
+            } else if (ins->type == nir_instr_type_alu) {
+                auto *alu = nir_instr_as_alu(ins);
+                if (alu->def.num_components != 1) continue;
+                if (alu->op == nir_op_bcsel && get(alu->src[0].src, a) &&
+                    get(alu->src[a ? 1 : 2].src, b)) values[&alu->def] = b;
+                if (alu->op == nir_op_ieq && get(alu->src[0].src, a) &&
+                    get(alu->src[1].src, b)) values[&alu->def] = a == b;
+            }
+        }
+        prev = block;
+    }
+    if (!prev->successors[0]) return;
+    uint32_t test;
+    auto *branch = nir_block_get_following_if(prev);
+    if (branch && get(branch->condition, test)) {
+        work.push_back(test ? nir_if_first_then_block(branch) : nir_if_first_else_block(branch));
+    } else {
+        work.push_back(prev);
+    }
+}
+
+// A valid read at each end of a contiguous constant object proves that
+// its interior exists, for this exact pointer and this exact dynamic offset.
+// Mark only complete dword ranges bracketed by unconditionally executed
+// entry loads. Mesa's preamble pass decides which ones are worth moving.
+void mark_constant_interiors(nir_shader *s, const AirEntryPointMeta &entry) {
+    auto *impl = nir_shader_get_entrypoint(s);
+    auto *start = nir_start_block(impl);
+    struct Span { unsigned begin, end, extent; };
+    std::unordered_map<nir_def *, std::unordered_map<nir_def *, Span>> bounds;
+    std::vector<nir_intrinsic_instr *> candidates;
+    std::unordered_set<nir_block *> written;
+    std::vector<nir_block *> writes;
+    nir_foreach_block (block, impl) {
+        if (block != start && bounds.empty()) return;
+        nir_foreach_instr (ins, block) {
+            if (ins->type != nir_instr_type_intrinsic) continue;
+            auto *i = nir_instr_as_intrinsic(ins);
+            switch (i->intrinsic) {
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_store_global_offset:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+            case nir_intrinsic_barrier:
+                return;
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_bindless_image_store:
+                if (written.insert(block).second) writes.push_back(block);
+                continue;
+            case nir_intrinsic_load_global_offset:
+                break;
+            default:
+                continue;
+            }
+            auto access = nir_intrinsic_access(i);
+            if (i->def.bit_size != 32 || nir_intrinsic_offset_shift(i) || nir_intrinsic_align(i) < 4 ||
+                !(access & ACCESS_NON_WRITEABLE) || !(access & ACCESS_CAN_REORDER) ||
+                (access & (ACCESS_VOLATILE | ACCESS_COHERENT))) continue;
+            auto *base = i->src[0].ssa, *offset = i->src[1].ssa;
+            if (base->bit_size != 64 || offset->bit_size != 32) continue;
+            const unsigned begin = nir_intrinsic_base(i);
+            if (begin >= 256 || begin % 4) continue;
+            const unsigned end = begin + 4 * i->def.num_components;
+            if (block == start && (access & ACCESS_CAN_SPECULATE)) {
+                const auto extent = constant_field_extent(base, entry);
+                if (end > extent) continue;
+                auto *param = nir_def_as_intrinsic_or_null(offset);
+                if (!param || param->intrinsic != nir_intrinsic_load_ubo ||
+                    !nir_src_is_const(param->src[1]) || param->instr.block != start ||
+                    (nir_intrinsic_access(param) & (ACCESS_VOLATILE | ACCESS_COHERENT))) continue;
+                auto &span = bounds[base][offset];
+                if (!span.extent) span = {begin, end, extent};
+                span.begin = std::min(begin, span.begin);
+                span.end = std::max(end, span.end);
+            } else if (block != start && !(access & ACCESS_CAN_SPECULATE)) {
+                auto b = bounds.find(base);
+                if (b == bounds.end()) continue;
+                auto p = b->second.find(offset);
+                if (p != b->second.end() && begin >= p->second.begin && end <= p->second.end)
+                    candidates.push_back(i);
+            }
+        }
+    }
+    // Don't move a load across a possible image write, including backedges.
+    if (candidates.empty()) return;
+    std::vector<nir_block *> work;
+    for (auto *w : writes) after_image_store(w, written, work);
+    std::unordered_set<nir_block *> visited;
+    while (!work.empty()) {
+        auto *block = work.back();
+        work.pop_back();
+        if (!visited.insert(block).second) continue;
+        written.insert(block);
+        for (auto *next : block->successors) if (next) work.push_back(next);
+    }
+    for (auto *i : candidates) {
+        if (written.count(i->instr.block)) continue;
+        nir_intrinsic_set_access(i, static_cast<gl_access_qualifier>(nir_intrinsic_access(i) | ACCESS_CAN_SPECULATE));
+    }
+}
+
 // Select the original half bit patterns, then widen the chosen lane once.
 // The loads and the select remain in place. The converted value is still
 // FP32, with exactly the conversion controls of either original arm.
@@ -12847,7 +13029,11 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
     // Run on the final NIR of each retry, after LICM: don't sink a
     // conversion back into a loop, or change a live-in phi's precision.
     const bool fold_half = opts.tune_compute && !legacy_v34_mode() && half_select_on();
-    auto finish_nir_for_ir3 = [fold_half](nir_shader *s) {
+    const bool constant_windows = opts.tune_compute && opts.tier2_argbuf && opts.bindless &&
+        opts.alias_mode != NM_AIR_FLAG_ALIAS_SAFE && !legacy_v34_mode() && !nm_air::bindless_safe_on() &&
+        constant_windows_on();
+    auto finish_nir_for_ir3 = [fold_half, constant_windows, &entry](nir_shader *s) {
+        if (constant_windows && shader_has_loop(s)) mark_constant_interiors(s, entry);
         if (fold_half && (s->info.bit_sizes_float & 16u) &&
             nir_shader_alu_pass(s, select_before_widening, nir_metadata_control_flow, nullptr)) {
             nir_opt_copy_prop(s);
