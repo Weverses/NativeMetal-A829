@@ -690,7 +690,7 @@ bool test_b1_p0_8_irreducible_scc(struct ir3_compiler *ir3) {
 }
 
 // 8. B2-P0.2: Compute shader with driver params (workgroup_size) but NO workgroup_id keeps cs_wgid_constid == 0xFC!
-bool test_b2_p0_2_cs_dp_no_wgid(struct ir3_compiler *ir3) {
+bool test_b2_p0_2_cs_dp_no_wgid(struct ir3_compiler *ir3, struct ir3_compiler *ir3_829) {
     ModBuilder mb;
     const uint32_t tv = mb.t_void();
     const uint32_t ti32 = mb.t_int(32);
@@ -735,6 +735,26 @@ bool test_b2_p0_2_cs_dp_no_wgid(struct ir3_compiler *ir3) {
         return false;
     }
     std::printf("[PASS] B2-P0.2 CS with driver params (wgsize) & no workgroup_id kept cs_wgid_constid=0xfc\n");
+    // Same store but with per-group extent and linear index. Edge handling
+    // must not veto packing when the dispatcher proves all groups are full.
+    ep.inputs[1] = make_sys_arg(1, AirArgKind::ThreadsPerThreadgroup);
+    ep.inputs[2] = make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup);
+    opts.tune_compute = true;
+    auto matches = [&](uint32_t mode) {
+        auto r = compile_air_entry_to_ir3(ir3_829, NM_AIR_CHIP_ADRENO_829, mb.mod, ep, opts);
+        if (r.status == NM_AIR_OK && r.reflection.cs_pairing == mode) return true;
+        std::fprintf(stderr, "[FAIL] A829 group extent: wanted %u, got %u (%s)\n",
+                     mode, r.reflection.cs_pairing, r.error_detail.c_str());
+        return false;
+    };
+    if (!matches(NM_AIR_PAIR_ELIGIBLE)) return false;
+    opts.pair_mode = NM_AIR_PAIR_Z;
+    opts.local_size_override[0] = opts.logical_size[0] = 1;
+    opts.local_size_override[1] = opts.logical_size[1] = 8;
+    opts.local_size_override[2] = 8;
+    opts.logical_size[2] = 4;
+    if (!matches(NM_AIR_PAIR_Z)) return false;
+    std::printf("[PASS] A829 group extent and linear index permit packing\n");
     return true;
 }
 
@@ -8171,7 +8191,7 @@ int main() {
     if (!test_b1_p0_6_nested_struct_array_phi(ir3)) ++failures;
     if (!test_b1_p0_7_narrow_fb_fetch(ir3)) ++failures;
     if (!test_b1_p0_8_irreducible_scc(ir3)) ++failures;
-    if (!test_b2_p0_2_cs_dp_no_wgid(ir3)) ++failures;
+    if (!test_b2_p0_2_cs_dp_no_wgid(ir3, ir3_829)) ++failures;
     if (!test_p2_unknown_atomic_reject(ir3)) ++failures;
     if (!test_v8_half_vs_io_and_flat_fs(ir3)) ++failures;
     if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;

@@ -801,6 +801,7 @@ private:
     bool func_uses_sgm_ = false; // simdgroup_matrix: the wave is split into virtual SIMD-groups of 32 lanes
     const bool cs_simd32_ = entry_.stage == AirStage::Compute && cs_simd32_enabled();
     std::unordered_set<const nir_instr *> pair_quad_ops_;
+    std::unordered_set<const nir_instr *> group_extent_reads_;
     // Trial switch: the loop form of quad shuffles with a constant distance.
     static bool quad_shuffle_loops() {
         static const bool v = [] {
@@ -2985,9 +2986,14 @@ private:
     // threadgroups. The size of the grid in threads is set by a dispatch of threads. It is 0 for one of threadgroups; then the
     // difference below is a huge number, and the threadgroup is as large as the dispatch says.
     nir_def *threads_here(unsigned c) {
+        // The dispatcher packs only complete logical groups. Even a short
+        // final physical pack contains whole groups of this logical size.
+        if (opts_.pair_mode) return nir_imm_int(&b_, opts_.logical_size[c]);
         nir_def *size = nir_channel(&b_, nir_load_workgroup_size(&b_), c);
         nir_def *before = nir_channel(&b_, scale_workgroups(nir_load_workgroup_id(&b_)), c);
-        nir_def *others = nir_iadd(&b_, nir_channel(&b_, nir_load_base_workgroup_id(&b_, 32), c), nir_inot(&b_, before)); // grid - before - 1
+        nir_def *extent = nir_load_base_workgroup_id(&b_, 32);
+        group_extent_reads_.insert(nir_def_instr(extent));
+        nir_def *others = nir_iadd(&b_, nir_channel(&b_, extent, c), nir_inot(&b_, before)); // grid - before - 1
         return nir_iadd_imm(&b_, nir_umin(&b_, nir_iadd_imm(&b_, size, -1), others), 1);
     }
 
@@ -3588,8 +3594,12 @@ private:
                             changed = true;
                         }
                         break;
-                    case nir_intrinsic_load_workgroup_index:
                     case nir_intrinsic_load_base_workgroup_id:
+                        // Only threads_here's extent read disappears on the
+                        // packed path. An arbitrary base ID is not packable.
+                        if (!group_extent_reads_.count(instr)) safe = false;
+                        break;
+                    case nir_intrinsic_load_workgroup_index:
                     case nir_intrinsic_load_subgroup_id:
                     case nir_intrinsic_load_subgroup_invocation:
                     case nir_intrinsic_load_subgroup_size:
