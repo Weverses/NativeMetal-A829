@@ -169,30 +169,6 @@ int main(int argc, char **argv) {
         r1.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
         r1.func_constants = fc_ab; r1.func_constant_count = 2;
 
-        // The A829 dispatch contract must not overlap other stages or each other.
-        const uint32_t variants[] = {
-            0, NM_AIR_FLAG_TEXTURE_LEVELS, NM_AIR_FLAG_TESSELLATION,
-            NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK, NM_AIR_FLAG_INDIRECT_COMMANDS,
-            NM_AIR_FLAG_RAY_TRACING, NM_AIR_FLAG_ALIAS_SAFE, NM_AIR_FLAG_ALIAS_VARIANT,
-            NM_AIR_FLAG_PAIR_X, NM_AIR_FLAG_PAIR_Y, NM_AIR_FLAG_PAIR_Z,
-            NM_AIR_FLAG_PAIR_X | NM_AIR_FLAG_PACK_FOUR, NM_AIR_FLAG_UNIFORM_Z,
-            NM_AIR_FLAG_ALIAS_VARIANT | NM_AIR_FLAG_NO_VIEWS,
-        };
-        std::vector<NmAirCacheKey> keys;
-        for (uint32_t variant : variants) {
-            NmAirCompileRequest trial = r1;
-            trial.flags |= variant;
-            NmAirCacheKey key{};
-            if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_829, &trial, &key) != NM_AIR_OK) return 1;
-            for (const auto &prior : keys) {
-                if (std::memcmp(&prior, &key, sizeof(key)) == 0) {
-                    std::fprintf(stderr, "FAIL: cache key collision for flags %#x\n", variant);
-                    return 1;
-                }
-            }
-            keys.push_back(key);
-        }
-
         NmAirCompileRequest r2 = r1;
         r2.flags |= NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR; // non-semantic flags
         r2.func_constants = fc_ba; // reversed FC order
