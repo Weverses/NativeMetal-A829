@@ -1,0 +1,5 @@
+@fail-regex panic\(cpu|CORE SMMU FAULT|smmu_err=[1-9]
+@summary-regex \[gpu\] up=|\[sys\] (snap|health)
+exec:gpu status::\[gpu\] up=1 .*lost=0::7
+exec:sys snap::\[sys\] snap:.*smmu_err=0::8
+exec:sys health::\[sys\] health:.*fault_mask=0x0 smmu_err=0::9
