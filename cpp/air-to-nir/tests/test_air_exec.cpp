@@ -581,7 +581,7 @@ std::vector<MathFn> math_functions() {
         one("cosh", {-89, 89, false}, 4, coshl), one("sinh", {-89, 89, false}, 4, sinhl), one("sinh", {-1e-30, 89, true}, 4, sinhl), one("tanh", {-10, 10, false}, 5, tanhl), one("tanh", {-1e-30, 100, true}, 5, tanhl),
         one("cospi", {-9, 9, false}, 4, [](R x) { return pi_times(x, cosl); }), one("sinpi", {-9, 9, false}, 4, [](R x) { return pi_times(x, sinl); }), one("tanpi", {-9, 9, false}, 6, [](R x) { return pi_times(x, tanl); }),
         one("cospi", {-1e-20, 1e9, true}, 4, [](R x) { return pi_times(x, cosl); }), one("sinpi", {-1e-20, 1e9, true}, 4, [](R x) { return pi_times(x, sinl); }),
-        one("exp", {-87, 88.7, false}, 4, expl), one("exp", {-1e-20, 100, true}, 4, expl), one("exp10", {-37.9, 38.5, false}, 4, exp10l), one("rsqrt", {1e-37, 3e38, true}, 1, [](R x) { return 1 / sqrtl(x); }),
+        one("exp", {-87, 88.7, false}, 4, expl), one("exp", {-1e-20, 100, true}, 4, expl), one("exp10", {-37.9, 38.5, false}, 4, [](R x) { return powl(10.0L, x); }), one("rsqrt", {1e-37, 3e38, true}, 1, [](R x) { return 1 / sqrtl(x); }),
         {"atan2", 2, {-50, 50, false}, {-50, 50, false}, 6, [](R y, R x) { return atan2l(y, x); }}, {"atan2", 2, {-1e-30, 1e30, true}, {-1e-30, 1e30, true}, 6, [](R y, R x) { return atan2l(y, x); }},
         {"pow", 2, {0.01, 100, false}, {-8, 8, false}, 16, [](R x, R y) { return powl(x, y); }}, {"pow", 2, {1e-37, 3e38, true}, {-1e-3, 90, true}, 16, [](R x, R y) { return powl(x, y); }},
         {"powr", 2, {0.01, 100, false}, {-8, 8, false}, 16, [](R x, R y) { return powl(x, y); }}, {"powr", 2, {0.999, 1.001, false}, {-80000, 80000, false}, 16, [](R x, R y) { return powl(x, y); }},
@@ -716,7 +716,7 @@ void test_half_math() {
     const std::vector<Half> all = {
         {"/", 2, 0.5L, [](R a, R b) { return a / b; }}, {"fma", 2, 0.5L, [](R a, R b) { return a * b + a; }}, one("sqrt", 0.5L, sqrtl), one("round", 0, roundl), {"fmod", 2, 0, [](R a, R b) { return fmodl(a, b); }},
         one("acos", 1, acosl), one("acosh", 1, acoshl), one("asin", 1, asinl), one("asinh", 1, asinhl), one("atan", 1, atanl), one("atanh", 1, atanhl), one("cos", 1, cosl), one("cosh", 1, coshl),
-        one("exp", 1, expl), one("exp10", 1, exp10l), one("rsqrt", 1, [](R a) { return 1 / sqrtl(a); }), one("sin", 1, sinl), one("sinh", 1, sinhl), one("tan", 1, tanl), one("tanh", 1, tanhl),
+        one("exp", 1, expl), one("exp10", 1, [](R x) { return powl(10.0L, x); }), one("rsqrt", 1, [](R a) { return 1 / sqrtl(a); }), one("sin", 1, sinl), one("sinh", 1, sinhl), one("tan", 1, tanl), one("tanh", 1, tanhl),
         one("sinpi", 1, [](R a) { return pi_times(a, sinl); }), one("cospi", 1, [](R a) { return pi_times(a, cosl); }), one("tanpi", 1, [](R a) { return pi_times(a, tanl); }),
         {"atan2", 2, 1, [](R a, R b) { return atan2l(a, b); }}, {"pow", 2, 1, [](R a, R b) { return powl(a, b); }},
     };
@@ -751,6 +751,17 @@ float nearest_bfloat(Real x) {
 }
 float from_bfloat(uint16_t v) { return std::bit_cast<float>(uint32_t(v) << 16); }
 uint16_t to_bfloat(float v) { return static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16); }
+
+// On arm64 Darwin long double has only 53 significand bits. Rounding a
+// uint64_t through it first can turn midpoint +/- 1 into an exact tie.
+Real integer_bfloat(uint64_t value) {
+    if (value < 256) return Real(value);
+    const unsigned shift = std::bit_width(value) - 8;
+    const uint64_t leading = value >> shift, remainder = value - (leading << shift);
+    const uint64_t half = uint64_t{1} << (shift - 1);
+    const bool up = remainder > half || (remainder == half && (leading & 1));
+    return std::ldexp(Real(leading + up), shift);
+}
 
 void test_bfloat() {
     constexpr uint32_t kCount = 65536;
@@ -798,7 +809,7 @@ void test_bfloat() {
         convert("air.convert.f.f32.f.bf16", F32, BF16, 0, x), convert("air.convert.f.bf16.f.f32", BF16, F32, 2, [&](uint32_t i) { return Real(f[i]); }),
         convert("air.convert.f.bf16.f.f16", BF16, F16, 5, [&](uint32_t i) { return Real(from_half(h[i])); }), convert("air.convert.f.f16.f.bf16", F16, BF16, 0, x),
         convert("air.convert.f.bf16.s.i32", BF16, I32, 3, [&](uint32_t i) { return Real(n[i]); }), convert("air.convert.f.bf16.u.i32", BF16, I32, 3, [&](uint32_t i) { return Real(static_cast<uint32_t>(n[i])); }),
-        convert("air.convert.f.bf16.s.i64", BF16, I64, 4, [&](uint32_t i) { return Real(w[i]); }), convert("air.convert.f.bf16.u.i64", BF16, I64, 4, [&](uint32_t i) { return Real(static_cast<uint64_t>(w[i])); }),
+        convert("air.convert.f.bf16.s.i64", BF16, I64, 4, [&](uint32_t i) { return w[i] < 0 ? -integer_bfloat(0u - uint64_t(w[i])) : integer_bfloat(w[i]); }), convert("air.convert.f.bf16.u.i64", BF16, I64, 4, [&](uint32_t i) { return integer_bfloat(static_cast<uint64_t>(w[i])); }),
         {"air.convert.f.bf16.s.i8", BF16, [](Kernel &q, const Kernel::Values &v) { return q.call("air.convert.f.bf16.s.i8", BF16, {q.cast(0, I8, v[3])}, {I8}); }, [&](uint32_t i) { return Real(static_cast<int8_t>(n[i])); }},
         convert("air.convert.s.i32.f.bf16", I32, BF16, 0, clipped),
     };

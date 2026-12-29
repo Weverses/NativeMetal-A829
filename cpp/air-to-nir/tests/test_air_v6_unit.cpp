@@ -7000,7 +7000,7 @@ static bool test_v26_strict_24bit_imul_guard(struct ir3_compiler *ir3) {
                      res.status, res.error_detail.c_str());
         return false;
     }
-    if (res.nir_text.find("umul24") == std::string::npos) {
+    if (res.nir_text.find("= umul24 ") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] test_v26_strict_24bit_imul expected provable 24-bit mul to lower to umul24:\n%s\n",
                      res.nir_text.c_str());
         return false;
@@ -7036,9 +7036,10 @@ static bool test_v26_strict_24bit_imul_guard(struct ir3_compiler *ir3) {
         ep2.func_name = "v26_strict_imul24_nonpow2_cs";
         ep2.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
         LoweringResult r_wide = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb2.mod, ep2, opts);
-        if (r_wide.status != NM_AIR_OK ||
-            r_wide.nir_text.find("umul24") != std::string::npos ||
-            r_wide.nir_text.find("imul24") != std::string::npos) {
+        // Match opcodes, not the shader name v26_strict_imul24_nonpow2_cs.
+        if (r_wide.status != NM_AIR_OK || r_wide.nir_text.find("= imul ") == std::string::npos ||
+            r_wide.nir_text.find("= umul24 ") != std::string::npos ||
+            r_wide.nir_text.find("= imul24 ") != std::string::npos) {
             std::fprintf(stderr, "[FAIL] test_v26_strict_24bit_imul unsafely narrowed unconstrained 32-bit operand:\n%s\n",
                          r_wide.nir_text.c_str());
             return false;
@@ -7232,7 +7233,7 @@ static bool test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(struct ir3_compi
 }
 
 
-static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
+static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3, ir3_compiler *ir3_829) {
     // Part A: parse_air_metadata + Vertex lowering for air.amplification_id (ushort) and
     // air.amplification_count (uint), verifying single-view constants 0 and 1.
     {
@@ -7461,7 +7462,7 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
     // Contract-7 guard rejecting VS ConstantBuffer (UBO) null comparison.
     {
         auto run_null_buf_cmp = [&](AirStage stage, uint32_t addr_space, uint32_t buf_sz,
-                                    uint32_t loc, bool fs_set1, uint32_t cmp_op) -> LoweringResult {
+                                    uint32_t loc, bool fs_set1, uint32_t cmp_op, bool gen8 = true) -> LoweringResult {
             ModBuilder mb;
             const uint32_t ti1 = mb.t_int(1);
             const uint32_t ti32 = mb.t_int(32);
@@ -7521,9 +7522,21 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
             opts.fs_desc_set_1 = fs_set1;
             opts.capture_nir = true;
             opts.capture_disasm = true;
-            return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            return compile_air_entry_to_ir3(gen8 ? ir3_829 : ir3,
+                gen8 ? NM_AIR_CHIP_ADRENO_829 : NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
         };
 
+        // Gen7 loads both halves of the address from the VA table. Gen8 queries
+        // the descriptor instead (the drawing stages have no address table).
+        for (const auto stage : {AirStage::Vertex, AirStage::Fragment}) {
+            const bool fs = stage == AirStage::Fragment;
+            auto va = run_null_buf_cmp(stage, 1u, 0u, fs ? 0u : 5u, fs, fs ? 33u : 32u, false);
+            if (va.status != NM_AIR_OK || va.disasm_text.find("ldc.") == std::string::npos ||
+                va.disasm_text.find("or.b") == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] v35 Gen7 null VA check: %s\n", va.disasm_text.c_str());
+                return false;
+            }
+        }
         auto vs_dev = run_null_buf_cmp(AirStage::Vertex, 1u, 0u, 5u, false, 32u);
         if (vs_dev.status != NM_AIR_OK || vs_dev.ir3_bytes.empty() ||
             vs_dev.disasm_text.find("resinfo.b") == std::string::npos ||
@@ -7991,8 +8004,10 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
     // inner - outer = -4e-6h into +0.0h and rcp(+0.0h) into +inf (saturating t to 1.0 across
     // the entire grid cell). Verify widen_fp16_div_for_ftz promotes the division and its
     // producer arithmetic chain to FP32 (0 `rcp hr`, >= 1 `rcp r`), while NM_AIR_NO_WIDEN_F16_DIV=1
-    // restores the legacy `rcp hr` path and changes the cache revision tag.
-    {
+    // restores the legacy `rcp hr` path for fast arithmetic.
+    // A separate pass also promotes every chain fed by a tiny constant. Check
+    // the actual underflow case and isolate the division switch with a normal scale.
+    for (bool tiny : {true, false}) {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
         const uint32_t ti1 = mb.t_int(1);
@@ -8010,7 +8025,7 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
         const uint32_t h_zero   = mb.add_const_float_bits(tf16, 0x0000u); // 0.0h
         const uint32_t h_one    = mb.add_const_float_bits(tf16, 0x3c00u); // 1.0h
         const uint32_t h_0p1    = mb.add_const_float_bits(tf16, 0x2e66u); // 0.1h
-        const uint32_t h_0p0001 = mb.add_const_float_bits(tf16, 0x068eu); // 0.0001h
+        const uint32_t h_scale  = mb.add_const_float_bits(tf16, tiny ? 0x068eu : 0x3400u); // 0.0001h or 0.25h
         const uint32_t h_0p7    = mb.add_const_float_bits(tf16, 0x399au); // 0.7h
         const uint32_t h_0p08   = mb.add_const_float_bits(tf16, 0x2d1fu); // 0.08h
         const uint32_t h_0p04   = mb.add_const_float_bits(tf16, 0x291fu); // 0.04h
@@ -8032,7 +8047,7 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
 
         AirInst lt{}; lt.kind = InstKind::Cmp; lt.type_id = ti1; lt.opcode = 4; lt.operands = {age, h_0p1};
         const uint32_t is_small = mb.emit(fidx, 0, lt);
-        AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tf16; sel.operands = {is_small, h_0p0001, h_0p7};
+        AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tf16; sel.operands = {is_small, h_scale, h_0p7};
         const uint32_t scale = mb.emit(fidx, 0, sel);
 
         AirInst a_out{}; a_out.kind = InstKind::BinOp; a_out.type_id = tf16; a_out.opcode = 0; a_out.operands = {rad, h_0p08};
@@ -8092,8 +8107,8 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
         LoweringResult res_off = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
         unsetenv("NM_AIR_NO_WIDEN_F16_DIV");
         if (res_off.status != NM_AIR_OK ||
-            res_off.disasm_text.find("rcp hr") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] v118 part1 opt-out expected rcp hr:\n%s\n",
+            res_off.disasm_text.find(tiny ? "rcp r" : "rcp hr") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v118 part1 incorrect reciprocal after division opt-out:\n%s\n",
                          res_off.disasm_text.c_str());
             return false;
         }
@@ -8511,7 +8526,7 @@ int main() {
     if (!test_v26_ubo_div_spec_and_wgs_div_spec(ir3)) ++failures;
     if (!test_v26_strict_24bit_imul_guard(ir3)) ++failures;
     if (!test_v26_multi_exit_phi_unroll4_and_scalar_sink_sfu(ir3)) ++failures;
-    if (!test_v35_amplification_and_vfx_weather_fixes(ir3)) ++failures;
+    if (!test_v35_amplification_and_vfx_weather_fixes(ir3, ir3_829)) ++failures;
     if (!test_v119_metallib_list_functions_long_names()) ++failures;
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;

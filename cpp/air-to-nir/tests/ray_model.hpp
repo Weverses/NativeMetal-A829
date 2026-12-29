@@ -129,7 +129,10 @@ inline std::array<uint32_t, 5> ray_intersection(const RayNode &n, const float ra
 // way to the same answer. Negative: not at all.
 inline double hits_triangle(const Vec &a, const Vec &b, const Vec &c, const Vec &origin, const Vec &direction) {
     const Vec pa = a - origin, pb = b - origin, pc = c - origin;
-    const double u = dot(direction, cross(pc, pb)), v = dot(direction, cross(pa, pc)), w = dot(direction, cross(pb, pa));
+    // Use the local edge before subtracting a distant origin. For a tiny
+    // triangle, pa, pb and pc can all round to the same vector; a contracted
+    // cross product can then invent a nonzero volume even for parallel inputs.
+    const double u = dot(direction, cross(c - b, pb)), v = dot(direction, cross(a - c, pc)), w = dot(direction, cross(b - a, pa));
     if ((u < 0 || v < 0 || w < 0) && (u > 0 || v > 0 || w > 0)) return -1;
     const double sum = u + v + w;
     return sum == 0 ? -1 : (u * dot(pa, direction) + v * dot(pb, direction) + w * dot(pc, direction)) / (sum * dot(direction, direction));
