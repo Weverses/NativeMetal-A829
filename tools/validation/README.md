@@ -170,9 +170,21 @@ resolve or stencil, and supported formats. An explicit `1` continues to
 request generic clears more broadly. In `nmv2-w5-clear`, `on` reports the
 forced setting; compare the **hw** counter delta to check actual selection.
 
-For owned sampled-only RGBA8Unorm textures, `NATIVE_METAL_DISABLE_TILED_MIPS=0`
-opts into all-tiled 2D mip chains and `NATIVE_METAL_DISABLE_3D_TILED=0`
-tests single-level volumes. Both are off by default. Check
-`NATIVE_METAL_LOG_TEX_LAYOUT=1` for T63 versus LIN, including an
-`allowGPUOptimizedContents=NO` linear control. Check every mip and depth
-slice, and measure uploads and readback separately from repeated sampling.
+Owned, sampled-only RGBA8Unorm mip chains use TILE6_3 by default for
+single-sample, single-layer Shared 2D images at least 1024 pixels on each
+axis, with GPU optimizations allowed. Set `NM_A829_DIRECT_TILED=0` to
+disable automatic RGBA8 tiling and use the original staging path for
+explicitly tiled RGBA8 images. `NATIVE_METAL_DISABLE_TILED_MIPS=0` still
+forces eligible RGBA8 mip chains, including smaller or private images.
+Single-level volumes remain opt-in with `NATIVE_METAL_DISABLE_3D_TILED=0`.
+
+For the same large Shared 2D shapes, `NM_A829_TILED_BC=1` enables direct
+block transfers and tiled sampling of BC4_RUnorm, BC5_RGUnorm and
+BC7_RGBAUnorm_sRGB. `NATIVE_METAL_DISABLE_TILED_MIPS=1` disables both
+2D paths. With `NATIVE_METAL_LOG_TEX_LAYOUT=1`, check `[NM-TEX-LAY]`
+(T63 vs LIN), `[NM-TEX-CPU]` (direct transfers), and an
+`allowGPUOptimizedContents=NO` linear control. Build `tiled_mips.mm` and
+`tiled_bc.mm` from `tools/nm-gpubench/tests` with the isolated driver
+header. The former uses a 2048 × 273 image: force both tiled mips and
+`NM_A829_DIRECT_TILED=1` to exercise both bank bits and the narrow tail.
+Measure uploads and readback separately from repeated sampling.

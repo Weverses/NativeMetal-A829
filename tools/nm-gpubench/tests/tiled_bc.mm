@@ -186,18 +186,27 @@ int main() {
             run(q, materials, out, linear, width, mode, 1);
             auto ptr = (const uint32_t *)out.contents;
             std::vector<uint32_t> ref(ptr, ptr + width*width);
-            std::vector<double> times;
-            for (unsigned i = 0; i < 8; ++i) {
+            // Thirty-two short dispatches can finish before GPU/DDR boost.
+            // Accumulate command-buffer time for this mode, not host wall time.
+            constexpr unsigned batch = 8, samples = 63;
+            double warm = 0;
+            while (warm < 120000.) {
+                double us = run(q, materials, out, target, width, mode, batch);
+                if (!(us > 0)) return 4;
+                warm += us * batch;
+            }
+            std::array<double, samples> times{};
+            for (auto &us : times) {
                 std::memset(out.contents, 0x5a, width*width*4);
-                double us = run(q, materials, out, target, width, mode, 4);
+                us = run(q, materials, out, target, width, mode, batch);
                 if (!(us > 0) || std::memcmp(out.contents, ref.data(), width*width*4)) {
                     fprintf(stderr, "FAIL trilinear mode=%u\n", mode);
                     return 4;
                 }
-                if (i) times.push_back(us);
             }
             std::sort(times.begin(), times.end());
-            printf("PASS trilinear_%s median_us=%.3f\n", mode ? "oblique" : "straight", times[3]);
+            printf("PASS trilinear_%s median_us=%.3f p10_us=%.3f p90_us=%.3f warmup_ms=%.3f samples=%u batch=%u\n",
+                   mode ? "oblique" : "straight", times[samples/2], times[6], times[56], warm / 1000., samples, batch);
         }
     }
 }
