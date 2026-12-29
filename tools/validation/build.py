@@ -68,7 +68,7 @@ def compile_probes(out, tablet, sources):
         frameworks = ["Foundation", "Metal", "IOSurface"]
         if tablet:
             frameworks.append("IOKit")
-        if name in ("fbd_reuse", "attachment_traffic"):
+        if name in ("fbd_reuse", "attachment_traffic", "tail_fetch"):
             flags.extend(["-Ischema/include", "-Icpp/pm4-a740/include", "-Icpp/pm4-a8xx/include"])
         if name in ("alias", "pairs"):
             frameworks.extend(["MetalPerformanceShaders", "MetalPerformanceShadersGraph"])
