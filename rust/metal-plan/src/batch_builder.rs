@@ -11015,7 +11015,9 @@ fn can_omit_depth_store(
                 pipeline = true;
             }
             PlannedOp::SetDepthStencilState { ds } => {
-                if ds.depth_write_enable || ds.stencil_enable { return false; }
+                // The D16/D32-only pass has no stencil plane. As in the A8xx
+                // emitter, ignore the descriptor's otherwise enabled stencil state.
+                if ds.depth_write_enable { return false; }
                 depth_state = true;
             }
             PlannedOp::SetGraphicsBindless { referenced_resources, .. } => {
@@ -13699,7 +13701,7 @@ mod plan_arena_tests {
         descriptor.gpu_addr.va += 0x100_0000;
         descriptor.visibility.capability_flags |= visibility_flags::EXTERNAL_SHARED;
         let external = reg.register_resource(descriptor, None, None).unwrap();
-        for case in ["read", "write_first", "write_last", "clear", "external", "partial", "shader_z",
+        for case in ["read", "unused_stencil", "write_first", "write_last", "clear", "external", "partial", "shader_z",
                      "unknown", "uav", "alias", "barrier", "other_chip", "fused"] {
             let mut plan = new_plan();
             plan.set_chip_id(if case == "other_chip" { ADRENO840_CHIP_ID } else { ADRENO829_CHIP_ID });
@@ -13728,6 +13730,8 @@ mod plan_arena_tests {
                 for i in 0..24 {
                     plan.set_depth_stencil_state(DepthStencilState {
                         depth_test_enable: true,
+                        stencil_enable: case == "unused_stencil",
+                        stencil_front_word: (1 << 16) | (2 << 8), // replace on pass, if a stencil plane exists
                         depth_write_enable: (case == "write_first" && i == 0) || (case == "write_last" && i == 23)
                             || (case == "fused" && pass == 1),
                         ..Default::default()
@@ -13743,8 +13747,9 @@ mod plan_arena_tests {
             };
             if case == "fused" { assert_eq!(prepared.telemetry.gmem_fused_pass_count, 1); }
             assert_eq!(payload.colors[0].store_action, StoreAction::Store as u16);
-            let omit = case == "read" && !env_switch_on(std::env::var("NATIVE_METAL_DISABLE_A829_RO_DEPTH_STORE").ok().as_deref());
-            if case == "read" {
+            let read_only = matches!(case, "read" | "unused_stencil");
+            let omit = read_only && !env_switch_on(std::env::var("NATIVE_METAL_DISABLE_A829_RO_DEPTH_STORE").ok().as_deref());
+            if read_only {
                 assert_eq!(payload.render_mode, RenderMode::Gmem as u32);
                 assert_eq!(payload.depth_stencil.load_action, LoadAction::Load as u16);
             }
