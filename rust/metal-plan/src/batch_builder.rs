@@ -4864,6 +4864,9 @@ impl CommandPlan {
         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
+        // Fused descriptors are appended; their first pass's read-only proof does not
+        // describe the entire merged body.
+        let original_desc_count = self.arenas.pass_descs.len();
         if allow_gmem_batch {
             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
                 &mut self.ops,
@@ -6886,6 +6889,23 @@ impl CommandPlan {
                         }
                         if pl.render_mode == RenderMode::Gmem as u32 {
                             telemetry.gmem_pass_count += 1;
+                            // Depth is already in memory. Suppress only the tile-end copy of
+                            // unchanged bytes, after all validation, hazards and leases. A
+                            // sysmem fallback still tests the original surface in place.
+                            if a829 && pl.has_depth_stencil != 0 && samples == 1 && array_len <= 1
+                                && pass_depth_read_only.get(pass_id as usize).copied().unwrap_or(false)
+                                && !has_pass_flag(pass_flags, pass_id, PASS_FLAG_UAV_WRITES
+                                    | PASS_FLAG_SELF_FEEDBACK | PASS_FLAG_FB_FETCH_BARRIER
+                                    | PASS_FLAG_MIDPASS_BARRIER | PASS_FLAG_SAMPLE_POSITIONS)
+                                && sep_stencil_entry.is_none() && vis_entry.is_none()
+                                && desc.is_some_and(|i| (i as usize) < original_desc_count)
+                                // Never let C++ fuse this as the tail of an earlier writing pass.
+                                && !commands.last().is_some_and(|c| c.opcode == CommandOpcode::EndPass as u16)
+                                && can_omit_depth_store(rp, gmem_checks, registry, arenas,
+                                    &self.ops[op_idx + 1..], self.pass_use_resources.get(&pass_id).map(Vec::as_slice))
+                            {
+                                pl.depth_stencil.store_action = StoreAction::DontCare as u16;
+                            }
                         } else {
                             telemetry.sysmem_pass_count += 1;
                         }
@@ -10911,6 +10931,111 @@ fn is_draw_op(op: &PlannedOp) -> bool {
     )
 }
 
+// NM_FS_NO_BINDING_WRITES: complete vertex + fragment reflection, no writable
+// external bindings and no argument buffers. Only meaningful on A829 render PSOs.
+const FS_NO_BINDING_WRITES: u32 = 1 << 19;
+
+fn can_omit_depth_store(
+    rp: &RenderPassDescriptor,
+    attachments: &[PassGmemAttachment],
+    registry: RegistryView<'_>,
+    arenas: &PlanArenas,
+    following: &[PlannedOp],
+    used: Option<&[(NmResourceToken, u32)]>,
+) -> bool {
+    use native_metal_schema::{linkage_flags, visibility_flags, CoherencyMode};
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    if *DISABLED.get_or_init(|| env_switch_on(std::env::var("NATIVE_METAL_DISABLE_A829_RO_DEPTH_STORE").ok().as_deref())) {
+        return false;
+    }
+    let Some(ds) = rp.depth_stencil_attachment else { return false };
+    if ds.load_action != LoadAction::Load || ds.store_action != StoreAction::Store
+        || ds.resolve_texture.is_some() || rp.stencil_flags != 0
+        || rp.color_attachments.iter().any(|c| c.resolve_texture.is_some())
+    {
+        return false;
+    }
+    let Some(depth) = attachments.iter().find(|a| a.desc.token == ds.texture && !a.is_color) else {
+        return false;
+    };
+    let d = &depth.desc;
+    if d.pixel_format != PixelFormat::Depth16Unorm as u16 && d.pixel_format != PixelFormat::Depth32Float as u16 {
+        return false;
+    }
+    // No texture view, import, heap suballocation, partial render area or aliased MRT.
+    for (i, att) in attachments.iter().enumerate() {
+        let a = &att.desc;
+        if a.token.kind != ResourceKind::Texture2D as u16 || a.gpu_addr.va == 0 || a.gpu_addr.size_bytes == 0
+            || a.width != rp.render_width || a.height != rp.render_height
+            || a.visibility.capability_flags & (visibility_flags::EXTERNAL_SHARED | visibility_flags::ALIASED_IN_HEAP) != 0
+            || (a.visibility.coherency_mode != CoherencyMode::OwnedCoherent as u32
+                && a.visibility.coherency_mode != CoherencyMode::NonCoherent as u32)
+            || registry.alias_domain_if_registered(a.token) != Some(crate::resource::AliasDomain::WholeRoot(a.token))
+        {
+            return false;
+        }
+        let Some(end) = a.gpu_addr.va.checked_add(a.gpu_addr.size_bytes) else { return false };
+        if attachments[..i].iter().any(|other| {
+            let b = other.desc.gpu_addr;
+            b.va < end && a.gpu_addr.va < b.va + b.size_bytes
+        }) {
+            return false;
+        }
+    }
+    let unsafe_ref = |&(tok, acc): &(NmResourceToken, u32)| {
+        tok.kind == ResourceKind::Heap as u16 || acc & ACCESS_READ == 0
+            || acc & (ACCESS_WRITE | crate::sync::ACCESS_MAY_WRITE) != 0
+            || registry.resources_alias(tok, ds.texture)
+    };
+    if used.is_some_and(|v| v.iter().any(unsafe_ref)) {
+        return false;
+    }
+    let mut pipeline = false;
+    let mut depth_state = false;
+    let mut drew = false;
+    for op in following {
+        match *op {
+            PlannedOp::EndPass { .. } => return drew,
+            PlannedOp::BindRenderPipeline { pipeline: index } => {
+                let (pso, mrt, link) = match &arenas.render_pipelines[index as usize] {
+                    PlannedRenderPipelineEntry::Inline(i) => {
+                        let p = &arenas.inline_render_pipelines[*i as usize];
+                        (&p.pso, p.mrt_ext.as_ref(), p.linkage_ext.as_ref())
+                    }
+                    PlannedRenderPipelineEntry::Cached { prebuilt: p, .. } =>
+                        (&p.pso, p.mrt_ext.as_ref(), p.linkage_ext.as_ref()),
+                };
+                if pso.fs_flags & FS_NO_BINDING_WRITES == 0
+                    || !mrt.is_some_and(|m| m.fs_depth_regid == 0xfc)
+                    || !link.is_some_and(|l| l.flags & linkage_flags::FS_NO_SIDE_EFFECTS != 0
+                        && l.fs_stencilref_regid == 0xfc)
+                {
+                    return false;
+                }
+                pipeline = true;
+            }
+            PlannedOp::SetDepthStencilState { ds } => {
+                if ds.depth_write_enable || ds.stencil_enable { return false; }
+                depth_state = true;
+            }
+            PlannedOp::SetGraphicsBindless { referenced_resources, .. } => {
+                if referenced_resources.of(&arenas.resource_refs).iter().any(unsafe_ref) { return false; }
+            }
+            PlannedOp::DrawPrimitives { .. } | PlannedOp::DrawIndexedPrimitives { .. } => {
+                if !pipeline || !depth_state { return false; }
+                drew = true;
+            }
+            PlannedOp::SetViewportScissor { .. } | PlannedOp::SetViewportsScissors { .. }
+            | PlannedOp::SetVertexBuffers { .. } | PlannedOp::SetDepthBias { .. }
+            | PlannedOp::SetBlendColor { .. } | PlannedOp::SetGraphicsConstants { .. }
+            | PlannedOp::SetGraphicsConstantsIndirect { .. } | PlannedOp::SetShaderUbo { .. }
+            | PlannedOp::SetFsPrefetch { .. } => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// A render-pass attachment as seen by the GMEM decision.
 #[derive(Debug)]
 struct PassGmemAttachment {
@@ -13555,6 +13680,77 @@ mod plan_arena_tests {
             0,
             batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
         )
+    }
+
+    #[test]
+    fn a829_gmem_store_needs_a_depth_writer() {
+        use native_metal_schema::{linkage_flags, ADRENO829_CHIP_ID, ADRENO840_CHIP_ID};
+        let (mut reg, t) = setup();
+        let mut descriptor = reg.get_live(t.rt).unwrap().descriptor;
+        let layout = crate::layout::compute_tiled63_layout(256, 256, PixelFormat::Depth32Float as u16, 1, 1).unwrap();
+        descriptor.token.id = 12;
+        descriptor.gpu_addr.va += 0x100_0000;
+        descriptor.gpu_addr.size_bytes = layout.total_bo_bytes;
+        descriptor.layout = ImageLayout::Tiled6_3 as u16;
+        descriptor.stride_bytes = layout.pixel_pitch;
+        descriptor.pixel_format = PixelFormat::Depth32Float as u16;
+        let depth = reg.register_resource(descriptor, None, None).unwrap();
+        descriptor.token.id = 13;
+        descriptor.gpu_addr.va += 0x100_0000;
+        descriptor.visibility.capability_flags |= visibility_flags::EXTERNAL_SHARED;
+        let external = reg.register_resource(descriptor, None, None).unwrap();
+        for case in ["read", "write_first", "write_last", "clear", "external", "partial", "shader_z",
+                     "unknown", "uav", "alias", "barrier", "other_chip", "fused"] {
+            let mut plan = new_plan();
+            plan.set_chip_id(if case == "other_chip" { ADRENO840_CHIP_ID } else { ADRENO829_CHIP_ID });
+            let mut p = pso(&t);
+            if case != "unknown" { p.fs_flags |= FS_NO_BINDING_WRITES; }
+            let mut mrt = RenderPipelineMrtExt { mrt_count: 1, ..Default::default() };
+            mrt.mrts[0].pixel_format = p.mrt0_format;
+            mrt.mrts[0].ps_output_regid = 0;
+            if case == "shader_z" { mrt.fs_depth_regid = 4; }
+            let link = NmRenderPipelineLinkageExtPayload { flags: linkage_flags::FS_NO_SIDE_EFFECTS, ..Default::default() };
+            for pass in 0..if case == "fused" { 2 } else { 1 } {
+                let mut rp = RenderPassDescriptor::sysmem_single_color(t.rt, 256, 256, LoadAction::Load, [0; 4]);
+                rp.render_mode = RenderMode::Gmem;
+                if case == "partial" { rp.render_width = 128; }
+                rp.depth_stencil_attachment = Some(RenderPassAttachment {
+                    texture: if case == "external" { external } else { depth },
+                    resolve_texture: None, clear_value: [0; 4],
+                    load_action: if case == "clear" { LoadAction::Clear } else { LoadAction::Load },
+                    store_action: StoreAction::Store,
+                });
+                plan.begin_render_pass_with_desc(rp, true).unwrap();
+                plan.bind_render_pipeline_full(p, Some(mrt), Some(link)).unwrap();
+                if case == "uav" { plan.use_resource(t.ubo, ACCESS_WRITE); }
+                if case == "alias" { plan.use_resource(depth, ACCESS_READ); }
+                if case == "barrier" { plan.explicit_barrier(true, true); }
+                for i in 0..24 {
+                    plan.set_depth_stencil_state(DepthStencilState {
+                        depth_test_enable: true,
+                        depth_write_enable: (case == "write_first" && i == 0) || (case == "write_last" && i == 23)
+                            || (case == "fused" && pass == 1),
+                        ..Default::default()
+                    }).unwrap();
+                    plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                }
+                plan.end_render_pass().unwrap();
+            }
+            let prepared = plan.prepare_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+            let begin = prepared.commands.iter().find(|c| c.opcode == CommandOpcode::BeginPass as u16).unwrap();
+            let payload: NmRenderPassBeginPayload = unsafe {
+                core::ptr::read_unaligned(prepared.payload.as_ptr().add(begin.payload_offset as usize).cast())
+            };
+            if case == "fused" { assert_eq!(prepared.telemetry.gmem_fused_pass_count, 1); }
+            assert_eq!(payload.colors[0].store_action, StoreAction::Store as u16);
+            let omit = case == "read" && !env_switch_on(std::env::var("NATIVE_METAL_DISABLE_A829_RO_DEPTH_STORE").ok().as_deref());
+            if case == "read" {
+                assert_eq!(payload.render_mode, RenderMode::Gmem as u32);
+                assert_eq!(payload.depth_stencil.load_action, LoadAction::Load as u16);
+            }
+            let expected = if omit { StoreAction::DontCare } else { StoreAction::Store };
+            assert_eq!(payload.depth_stencil.store_action, expected as u16, "{case}");
+        }
     }
 
     #[test]
