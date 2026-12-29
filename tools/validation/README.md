@@ -194,3 +194,24 @@ arguments, the BC probe checks unmodified block bytes and shader colours,
 then measures straight and oblique trilinear reads after at least 120 ms
 of command-buffer warm-up per mode. Compare uploads and readback
 separately from repeated sampling.
+
+### A829: check fragment and compute decisions separately
+
+Build the probes in `tools/nm-gpubench/tests` with the isolated driver
+header. Use separate processes with `NM_GPU_TIMESTAMPS=1`, disk and seed
+caches disabled, and alternate off/on/on/off. Test one switch at a time.
+
+| Probe | Optimization | Control |
+|---|---|---|
+| `fragment_bits` | Fold exact bit exchanges | `NM_AIR_NO_BITREV_FOLD=1` disables |
+| `fragment_bits --gather` | Select compact native offsets for read-only fields | `NM_AIR_FS_GLOBAL_ADDR=0` disables |
+| `fragment_demote` | Move a legal transparent-fragment discard before independent work | `NM_AIR_NO_EARLY_DISCARD=1` disables |
+| `guarded_window` | Reuse constant fields in a loop after a dominating access | `NM_AIR_GUARDED_WINDOWS=0` disables |
+| `fragment_bits --loop` and `--loop-hot` | Restrict motion of loop-invariant expressions to reduce register pressure | `NM_AIR_FS_LOOP_PRESSURE=1` opts in |
+| `loop_sample` | Overlap arithmetic with conditional sampling and simplify narrow layer conversions | `NM_AIR_LOOP_SAMPLE=1` opts in |
+
+The discard probe checks three attachments both with and without discarded
+pixels. The compute probes check zero and one trip before timing longer
+loops in groups of eight after 1.2 seconds of warm-up. Use the reported
+per-dispatch distribution alongside the output checks. A shorter program
+can still be slower when a branch is frequently taken.

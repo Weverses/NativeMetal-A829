@@ -111,20 +111,28 @@ int main() {
         for (unsigned n : {0u, 1u, 48u}) {
             p.n = n;
             std::vector<double> times;
-            for (int j = 0; j < (n > 1 ? 162 : 1); ++j) @autoreleasepool {
-                auto cb = [queue commandBuffer];
-                auto e = [cb computeCommandEncoder];
-                [e setComputePipelineState:pipe];
-                [e setBytes:&p length:sizeof(p) atIndex:0];
-                [e setTexture:src atIndex:0];
-                [e setTexture:dst atIndex:1];
-                [e dispatchThreadgroups:MTLSizeMake(W / 8, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                [e endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"Dispatch: %@", cb.error); return 4; }
-                if (j >= 81) times.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
-            }
+            // A single dispatch can finish before the GPU has left its idle frequency.
+            constexpr unsigned samples = 81;
+            const unsigned repeats = n > 1 ? 8 : 1;
+            const auto start = [NSProcessInfo processInfo].systemUptime;
+            do {
+                @autoreleasepool {
+                    auto cb = [queue commandBuffer];
+                    auto e = [cb computeCommandEncoder];
+                    [e setComputePipelineState:pipe];
+                    [e setBytes:&p length:sizeof(p) atIndex:0];
+                    [e setTexture:src atIndex:0];
+                    [e setTexture:dst atIndex:1];
+                    for (unsigned r = 0; r < repeats; ++r)
+                        [e dispatchThreadgroups:MTLSizeMake(W / 8, H / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [e endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"Dispatch: %@", cb.error); return 4; }
+                    if (n > 1 && [NSProcessInfo processInfo].systemUptime - start > 1.2)
+                        times.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6 / repeats);
+                }
+            } while (n > 1 && times.size() < samples);
             [dst getBytes:got.data() bytesPerRow:W * sizeof(simd_float4) fromRegion:region mipmapLevel:0];
             simd_float4 refs[8];
             for (unsigned i = 0; i < 8; ++i) refs[i] = expected(p, i);
@@ -144,7 +152,8 @@ int main() {
             if (!times.empty()) {
                 std::sort(times.begin(), times.end());
                 if (times.front() <= 0) return 6;
-                printf(" median_us=%.2f\n", times[times.size() / 2]);
+                printf(" median_us=%.2f p10_us=%.2f p90_us=%.2f\n",
+                       times[samples / 2], times[samples / 10], times[samples * 9 / 10]);
                 for (int i = 0; i < 8; ++i)
                     printf(" (%a,%a,%a)", got[i].x, got[i].y, got[i].z);
             }
