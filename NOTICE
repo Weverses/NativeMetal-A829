@@ -34,6 +34,11 @@ published under MIT; its notice, at the end of this file, has to stay with them.
    patches/0009 is written from two sources: snwct, UniXNU/NativeMetal pull request 102, and darbean,
    onepluspad-2pro-macos e83fd191b5 (MIT).
 
+   TurnipMetal (https://github.com/yzddmr6/TurnipMetal), 20f51840c8c2849e208c6e60def9065c5ec51d14:
+   patches/0022 adapts mesa/0056 by yzddmr6 to the indexed uses and sparse spill distances above.
+   patches/0023 and 0024 are mesa/0058 and 0059 by wuyi-levard. All three are MIT.
+   Copyright (c) 2026 yzddmr6, wuyi-levard and the Mesa contributors.
+
 5. Pull requests and branches of UniXNU/NativeMetal and its forks, named in comments where they are used: 64, 69, 71,
    73, 74, 75, 81, 83, 89, 92, 95 and 118; 34db8dfff8 (kaedehoshimi); Allenwdk/NativeMetal 7f6c569 (allenwdk);
    zus12873/NativeMetal ddfac71 (huanmeng). MIT before 63cde7a, BSD-2-Clause-Patent since.

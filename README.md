@@ -17,6 +17,8 @@ tools/build-bundle build/out              # build/out/NMAdrenoMetal.bundle, and 
 tools/compare-bundles build/out/NMAdrenoMetal.bundle <another one>
 ```
 
+The [Mesa memory probes](tools/mesa-memory/) use the same build to check peak memory and correctness of NIR copy propagation and IR3 liveness.
+
 On Adreno 829, use direct compute encoders for pipelines that bind textures. Compute indirect command buffers (ICBs)
 are opt-in: the replay path binds buffers by index and cannot restore a missing texture binding. To test a buffer-only
 ICB client, launch it with `NATIVE_METAL_ENABLE_ICB=1`. Draw ICBs and dispatches with indirect grid dimensions are
