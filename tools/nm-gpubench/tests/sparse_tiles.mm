@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build like mrt_feedback.mm. On A829 use NM_A830_MEMORYLESS_RT=1 for both runs
-// (marks side-effect-free pipelines), then compare NATIVE_METAL_A829_GMEM_COST=0/1.
+// Build like mrt_feedback.mm. Compare NATIVE_METAL_A829_GMEM_COST=0/1.
 // The first HW-VSC diagnostic reports the measured pass's tile count.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>

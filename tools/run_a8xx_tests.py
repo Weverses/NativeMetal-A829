@@ -30,7 +30,7 @@ RULES = [
     ("fbd-ref", "NATIVE_METAL_A829_FBD_REUSE=0"),
     ("fbd-reuse", ""),
     ("cost-off", "NATIVE_METAL_A829_GMEM_COST=0"),
-    ("cost-on", "NATIVE_METAL_A829_GMEM_COST=1"),
+    ("cost-on", ""),
     ("fbd-spm", "NATIVE_METAL_FB_FETCH_SPM=1"),
     ("first-2", "NATIVE_METAL_A840_SYSMEM_FIRST=2"),
     ("present-on", ""),

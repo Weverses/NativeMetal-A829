@@ -380,7 +380,10 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
         p.pl.blend_enable = 0;
         p.mrt.mrts[0].blend_enable = 0;
     }
-    if (k.reflected) p.pl.fs_flags |= NM_FS_PATH_DRAW;
+    if (k.reflected) {
+        p.pl.fs_flags |= NM_FS_NO_BINDING_WRITES;
+        p.link.flags |= NM_LINK_FLAG_FS_NO_SIDE_EFFECTS;
+    }
     if (k.fb_fetch) p.pl.fs_flags |= (1u << 8); // fb-fetch mask: pipeline reads attachment 0
     if (k.samples > 1u) p.pl.sample_count = k.samples;
     p.ext2.masked_samples = k.masked_samples;

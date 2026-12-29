@@ -212,7 +212,7 @@ std::atomic<uint64_t> g_pm4_a840_small_sysmem{0};
 bool a829_gmem_cost_enabled() {
     static const bool enabled = [] {
         const char *v = std::getenv("NATIVE_METAL_A829_GMEM_COST");
-        return v && std::strcmp(v, "1") == 0;
+        return !v || std::strcmp(v, "0") != 0;
     }();
     return enabled;
 }
@@ -4600,10 +4600,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         }
                                         case NM_CMD_BIND_RENDER_PIPELINE: {
                                             if (sparse) {
-                                                // The front end sets PATH_DRAW only with complete VS/FS
-                                                // reflection and no writable bindings or argument buffers.
+                                                // The reflection proof is independent of memoryless
+                                                // texture support. Never skip an observable shader write.
                                                 const auto &b = bound_pipeline(c);
-                                                pipeline_safe = b.has_link && (b.pl.fs_flags & NM_FS_PATH_DRAW) &&
+                                                pipeline_safe = b.has_link && (b.pl.fs_flags & NM_FS_NO_BINDING_WRITES) &&
+                                                    (b.link.flags & NM_LINK_FLAG_FS_NO_SIDE_EFFECTS) &&
                                                     !(b.pl.fs_flags & 0xff00u);
                                                 sparse = pipeline_safe;
                                             }
