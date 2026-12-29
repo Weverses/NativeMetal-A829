@@ -105,7 +105,7 @@ use crate::render_pass::{
     RenderPipelineState, ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
 };
 use crate::resource::{
-    ExplicitUbwcMeta, RegistryView, ResolvedBatchMeta, ResourceError, ResourceLeaseSet, ResourceRegistry,
+    ExplicitUbwcMeta, HeapSubRange, RegistryView, ResolvedBatchMeta, ResourceError, ResourceLeaseSet, ResourceRegistry,
 };
 use crate::sync::{
     validate_fence_dependency, CacheAction, CacheOwnershipTracker, HazardTracker, ACCESS_EXEC,
@@ -4244,14 +4244,41 @@ impl CommandPlan {
             Ok(idx)
         };
 
-        let emit_barrier_if_needed = |hazards: &mut HazardTracker,
-                                      commands: &mut Vec<NmCommandRecord>,
-                                      pass_id: u32,
-                                      unsplittable: bool,
-                                      tok: NmResourceToken,
-                                      stg: u32,
-                                      acc: u32| {
-            if let Some(req) = hazards.record_access_view(registry, tok, stg, acc) {
+        // A829: track proven accesses within an owned linear backing in the same coordinates
+        // as its registered views. Round out to whole 4 KiB pages (also covers UBO vec4
+        // rounding and adjacent cache lines). Unknown, imported, heap and view accesses
+        // keep their original alias domain. Do not subdivide tiled or compressed surfaces.
+        let a829 = self.chip_id == native_metal_schema::ADRENO829_CHIP_ID;
+        let span_for = |tok: NmResourceToken, offset: u64, size: u64| -> Option<HeapSubRange> {
+            use native_metal_schema::{visibility_flags, CoherencyMode};
+            if !a829 || size == 0
+                || (tok.kind != ResourceKind::Buffer as u16 && tok.kind != ResourceKind::Texture2D as u16)
+            {
+                return None;
+            }
+            let d = registry.get_descriptor(tok).ok()?;
+            let start = offset & !4095;
+            let end = offset.checked_add(size)?.checked_add(4095)? & !4095;
+            if d.token != tok || d.layout != ImageLayout::Linear as u16 || d.gpu_addr.va & 4095 != 0
+                || end > d.gpu_addr.size_bytes || (start == 0 && end == d.gpu_addr.size_bytes)
+                || (d.visibility.coherency_mode != CoherencyMode::OwnedCoherent as u32
+                    && d.visibility.coherency_mode != CoherencyMode::NonCoherent as u32)
+                || d.visibility.capability_flags & (visibility_flags::EXTERNAL_SHARED | visibility_flags::ALIASED_IN_HEAP) != 0
+                || registry.alias_domain_if_registered(tok) != Some(crate::resource::AliasDomain::WholeRoot(tok))
+            {
+                return None;
+            }
+            Some(HeapSubRange { heap_token: tok, offset: start, size: end - start })
+        };
+        let emit_access = |hazards: &mut HazardTracker,
+                           commands: &mut Vec<NmCommandRecord>,
+                           pass_id: u32,
+                           unsplittable: bool,
+                           tok: NmResourceToken,
+                           stg: u32,
+                           acc: u32,
+                           span: Option<HeapSubRange>| {
+            if let Some(req) = hazards.record_span(registry, tok, stg, acc, span) {
                 let mut flg = if unsplittable {
                     command_flags::IN_UNSPLITTABLE_PASS
                 } else {
@@ -4298,6 +4325,11 @@ impl CommandPlan {
                     inline_args: [new_src, new_dst, res_hints, 0, 0],
                 });
             }
+        };
+
+        let emit_barrier_if_needed = |hazards: &mut HazardTracker, commands: &mut Vec<NmCommandRecord>,
+                                      pass_id, unsplittable, tok, stg, acc| {
+            emit_access(hazards, commands, pass_id, unsplittable, tok, stg, acc, None);
         };
 
         // Pre-scan passes for read-only depth / separate-stencil attachments (never cleared,
@@ -5568,8 +5600,17 @@ impl CommandPlan {
                                             add_hoist(tok, bl_stage, acc);
                                         }
                                     }
-                                    PlannedOp::SetShaderUbo { stage, buffer, .. } => {
-                                        add_hoist(*buffer, const_block_stages(*stage), ACCESS_READ);
+                                    PlannedOp::SetShaderUbo { stage, buffer, offset, size_bytes, .. } => {
+                                        let stg = const_block_stages(*stage);
+                                        // A disjoint slice is not a consumer. A hit still joins the
+                                        // existing two-pass hoist with all other uses and stages.
+                                        if a829 && hazards.has_ranged_writes(*buffer)
+                                            && span_for(*buffer, *offset, *size_bytes)
+                                                .is_some_and(|r| hazards.peek_span_read(registry, stg, r).is_none())
+                                        {
+                                            continue;
+                                        }
+                                        add_hoist(*buffer, stg, ACCESS_READ);
                                     }
                                     PlannedOp::SetGraphicsConstantsIndirect { stage, buffer, .. } => {
                                         // CP_LOAD_STATE6 SS6_INDIRECT reads constants via CP/HLSQ
@@ -5749,7 +5790,7 @@ impl CommandPlan {
                             let ridx = ensure_res(att.texture, &mut resources, res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
                             validate_ubwc_usage(&rdesc, samples)?;
-                            emit_barrier_if_needed(
+                            emit_access(
                                 hazards,
                                 &mut commands,
                                 0,
@@ -5757,6 +5798,9 @@ impl CommandPlan {
                                 att.texture,
                                 stage_mask::COLOR_OUTPUT,
                                 ACCESS_READ | ACCESS_WRITE,
+                                if samples == 1 && array_len <= 1 {
+                                    span_for(att.texture, 0, u64::from(rdesc.stride_bytes) * u64::from(rdesc.height))
+                                } else { None },
                             );
                             let mut att_eff = *att;
                             let is_small_aliased_t63 = rdesc.layout
@@ -7815,7 +7859,7 @@ impl CommandPlan {
                         }
                         // C1-P1.1: register UBO read hazard for compute->draw/dispatch visibility.
                         let ubo_stage = const_block_stages(stage);
-                        emit_barrier_if_needed(
+                        emit_access(
                             hazards,
                             &mut commands,
                             cur_pass_id,
@@ -7823,6 +7867,9 @@ impl CommandPlan {
                             buffer,
                             ubo_stage,
                             ACCESS_READ,
+                            if a829 && hazards.has_ranged_writes(buffer) {
+                                span_for(buffer, offset, size_bytes)
+                            } else { None },
                         );
                         let va = rdesc.gpu_addr.va.checked_add(offset).ok_or(EmitStatus::BoundsOverflow)?;
                         let cmd_idx = commands.len() as u32;
@@ -8626,7 +8673,7 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
-                    emit_barrier_if_needed(
+                    emit_access(
                         hazards,
                         &mut commands,
                         cur_pass_id,
@@ -8634,6 +8681,7 @@ impl CommandPlan {
                         dst,
                         stage_mask::BLIT,
                         ACCESS_WRITE,
+                        span_for(dst, dst_offset, size_bytes),
                     );
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -8689,7 +8737,7 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
-                    emit_barrier_if_needed(
+                    emit_access(
                         hazards,
                         &mut commands,
                         cur_pass_id,
@@ -8697,8 +8745,9 @@ impl CommandPlan {
                         src,
                         stage_mask::BLIT,
                         ACCESS_READ,
+                        span_for(src, src_offset, size_bytes),
                     );
-                    emit_barrier_if_needed(
+                    emit_access(
                         hazards,
                         &mut commands,
                         cur_pass_id,
@@ -8706,6 +8755,7 @@ impl CommandPlan {
                         dst,
                         stage_mask::BLIT,
                         ACCESS_WRITE,
+                        span_for(dst, dst_offset, size_bytes),
                     );
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -9077,7 +9127,7 @@ impl CommandPlan {
                             &mut ubwc_flags_initialized,
                         )?;
                     }
-                    emit_barrier_if_needed(
+                    emit_access(
                         hazards,
                         &mut commands,
                         cur_pass_id,
@@ -9085,8 +9135,9 @@ impl CommandPlan {
                         src_buf,
                         stage_mask::BLIT,
                         ACCESS_READ,
+                        span_for(src_buf, src_offset, buf_span),
                     );
-                    emit_barrier_if_needed(
+                    emit_access(
                         hazards,
                         &mut commands,
                         cur_pass_id,
@@ -9094,6 +9145,9 @@ impl CommandPlan {
                         dst_tex,
                         stage_mask::BLIT,
                         ACCESS_WRITE,
+                        if flags == 0 {
+                            span_for(dst_tex, dst_tex_byte_offset, u64::from(eff_stride) * u64::from(eff_h))
+                        } else { None },
                     );
                     let dst_explicit_ubwc = if dst_desc.layout == ImageLayout::Ubwc4 as u16 {
                         explicit_ubwc_planes(registry, self.chip_id, dst_desc.token.id)
@@ -9293,7 +9347,7 @@ impl CommandPlan {
                             &mut ubwc_flags_initialized,
                         )?;
                     }
-                    emit_barrier_if_needed(
+                    emit_access(
                         hazards,
                         &mut commands,
                         cur_pass_id,
@@ -9301,8 +9355,11 @@ impl CommandPlan {
                         src_tex,
                         stage_mask::BLIT,
                         ACCESS_READ,
+                        if flags == 0 {
+                            span_for(src_tex, src_tex_byte_offset, u64::from(eff_stride) * u64::from(eff_h))
+                        } else { None },
                     );
-                    emit_barrier_if_needed(
+                    emit_access(
                         hazards,
                         &mut commands,
                         cur_pass_id,
@@ -9310,6 +9367,7 @@ impl CommandPlan {
                         dst_buf,
                         stage_mask::BLIT,
                         ACCESS_WRITE,
+                        span_for(dst_buf, dst_offset, buf_span),
                     );
                     let src_explicit_ubwc = if src_desc.layout == ImageLayout::Ubwc4 as u16 {
                         explicit_ubwc_planes(registry, self.chip_id, src_desc.token.id)
@@ -14406,6 +14464,107 @@ mod occlusion_query_tests {
             .iter()
             .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
         assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
+    }
+
+    #[test]
+    fn a829_disjoint_uploads_preserve_raw_war_waw_and_whole_reads() {
+        use native_metal_schema::{ADRENO829_CHIP_ID, ADRENO840_CHIP_ID};
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let src = reg_buf(&mut reg, 1, 32768);
+        let dst = reg_buf(&mut reg, 2, 32768);
+        let out = reg_buf(&mut reg, 3, 32768);
+        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(ADRENO829_CHIP_ID);
+        for page in 0..4 {
+            plan.blit_copy_buffer(src, page * 4096, dst, page * 4096, 4096);
+        }
+        plan.blit_copy_buffer(dst, 4 * 4096, out, 0, 64); // disjoint, not token-wide RO
+        plan.blit_copy_buffer(dst, 4096, out, 4096, 64); // RAW
+        plan.blit_fill_buffer(src, 0, 4, 0); // WAR
+        plan.blit_fill_buffer(dst, 3 * 4096, 4, 0); // WAW
+        plan.use_resource(dst, ACCESS_READ); // all remaining writes
+        plan.explicit_barrier(true, true);
+        let mut scratch = PrepareScratch::default();
+        let mut vecs = PreparedVecs::default();
+        plan.pin_and_snapshot_with_scratch(&mut reg, &mut scratch, &mut vecs, &mut Vec::new()).unwrap();
+        let prepared = plan.prepare_inprocess_unlocked_with_scratch(1, &mut scratch, vecs).unwrap();
+        let bars: Vec<_> = prepared.commands.iter().enumerate()
+            .filter(|(_, c)| c.opcode == CommandOpcode::Barrier as u16)
+            .map(|(i, c)| (i, c.flags & command_flags::REQUIRES_CACHE_FLUSH != 0))
+            .collect();
+        assert_eq!(bars, [(5, true), (7, false), (9, true), (11, true), (12, true)]);
+
+        for (chip, offset, expected) in [(ADRENO829_CHIP_ID, 128, 1), (ADRENO829_CHIP_ID, 4096, 0),
+                                         (ADRENO840_CHIP_ID, 4096, 1)] {
+            let mut p = CommandPlan::new(2, BackendKind::XnuAdreno, 0, 0);
+            p.set_chip_id(chip);
+            p.blit_fill_buffer(dst, 0, 64, 0);
+            p.blit_fill_buffer(dst, offset, 64, 0);
+            let frozen = p.freeze_to_batch_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+            assert_eq!(frozen.command_count, 2 + expected);
+        }
+    }
+
+    #[test]
+    fn a829_only_hoists_the_pass_reading_written_pages() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 1, 32768);
+        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(native_metal_schema::ADRENO829_CHIP_ID);
+        plan.blit_fill_buffer(buf, 8192, 256, 0);
+        for (id, offset) in [(2, 0), (3, 8192)] {
+            let rt = reg_rt(&mut reg, id);
+            let rp = RenderPassDescriptor::sysmem_single_color(rt, 256, 256, LoadAction::Clear, [0; 4]);
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.set_shader_ubo(4, 0, buf, offset, 256).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+        }
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let mut passes = 0;
+        let mut barriers = Vec::new();
+        for c in cmds {
+            if c.opcode == CommandOpcode::BeginPass as u16 { passes += 1; }
+            if c.opcode == CommandOpcode::Barrier as u16 {
+                barriers.push((passes, c.pass_id, c.inline_args[0] as u32, c.inline_args[1] as u32));
+            }
+        }
+        assert_eq!(passes, 2);
+        assert_eq!(barriers, [(1, 0, stage_mask::BLIT, stage_mask::FRAGMENT)]);
+    }
+
+    #[test]
+    fn a829_linear_slice_upload_and_base_render_do_not_alias() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let source = reg_buf(&mut reg, 1, 16384);
+        let mut d = reg.get_live(source).unwrap().descriptor;
+        d.token.id = 2;
+        d.token.kind = ResourceKind::Texture2D as u16;
+        d.gpu_addr.va += 0x10_0000;
+        d.gpu_addr.size_bytes = 32768;
+        d.pixel_format = PixelFormat::Bgra8Unorm as u16;
+        d.width = 64;
+        d.height = 64;
+        d.stride_bytes = 256;
+        let rt = reg.register_resource(d, None, None).unwrap();
+        let mut view = d;
+        view.token.id = 3;
+        view.gpu_addr.va += 16384;
+        view.gpu_addr.size_bytes = 16384;
+        let slice = reg.register_resource(view, Some(rt),
+            Some(HeapSubRange { heap_token: rt, offset: 16384, size: 16384 })).unwrap();
+        for (target, expect) in [(rt, 0), (slice, 1)] {
+            let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+            plan.set_chip_id(native_metal_schema::ADRENO829_CHIP_ID);
+            plan.blit_copy_buffer_to_texture(source, 0, 256, rt, 16384, 64, 64, 256, 0, 0, 64, 64).unwrap();
+            let rp = RenderPassDescriptor::sysmem_single_color(target, 64, 64, LoadAction::Load, [0; 4]);
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan.freeze_to_batch_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+            let (cmds, _) = decode_batch(&frozen.batch_bytes);
+            assert_eq!(cmds.iter().filter(|c| c.opcode == CommandOpcode::Barrier as u16).count(), expect);
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use native_metal_schema::{
     NmResourceToken,
 };
 
-use crate::resource::{AliasDomain, RegistryView, ResourceRegistry};
+use crate::resource::{AliasDomain, HeapSubRange, RegistryView, ResourceRegistry};
 
 pub const ACCESS_READ: u32 = 1 << 0;
 pub const ACCESS_WRITE: u32 = 1 << 1;
@@ -717,7 +717,7 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
-        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, true)
+        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, None, true, true)
     }
 
     #[inline]
@@ -728,7 +728,7 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
-        self.record_access_inner(registry, token, stage_mask, access_mask, true, true)
+        self.record_access_inner(registry, token, stage_mask, access_mask, None, true, true)
     }
 
     /// Inspect prior conflicting accesses (RAW/WAR/WAW) without clearing or mutating history.
@@ -742,7 +742,7 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
-        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, false)
+        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, None, false, false)
     }
 
     #[inline]
@@ -753,7 +753,7 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
-        self.record_access_inner(registry, token, stage_mask, access_mask, false, false)
+        self.record_access_inner(registry, token, stage_mask, access_mask, None, false, false)
     }
 
     /// Synchronize against prior conflicting accesses (RAW/WAR/WAW) without recording the new access
@@ -766,7 +766,7 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
-        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, false)
+        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, None, true, false)
     }
 
     #[inline]
@@ -777,7 +777,7 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
-        self.record_access_inner(registry, token, stage_mask, access_mask, true, false)
+        self.record_access_inner(registry, token, stage_mask, access_mask, None, true, false)
     }
 
     /// Record an access into hazard history without emitting or clearing any barrier — used when
@@ -790,7 +790,7 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) {
-        let _ = self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, true);
+        let _ = self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, None, false, true);
     }
 
     #[inline]
@@ -801,7 +801,27 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) {
-        let _ = self.record_access_inner(registry, token, stage_mask, access_mask, false, true);
+        let _ = self.record_access_inner(registry, token, stage_mask, access_mask, None, false, true);
+    }
+
+    /// The same physical range index serves registered mip/slice views and validated
+    /// accesses within their backing allocation. Never cache an op's span as its token's domain.
+    pub(crate) fn record_span(
+        &mut self, registry: RegistryView<'_>, token: NmResourceToken, stage: u32,
+        access: u32, span: Option<HeapSubRange>,
+    ) -> Option<BarrierRequirement> {
+        self.record_access_inner(registry, token, stage, access, span, true, true)
+    }
+
+    pub(crate) fn has_ranged_writes(&self, token: NmResourceToken) -> bool {
+        !self.heap_states.is_empty() && self.heap_states.get(&Self::heap_key(token))
+            .is_some_and(|s| s.any_range_write)
+    }
+
+    pub(crate) fn peek_span_read(
+        &mut self, registry: RegistryView<'_>, stage: u32, span: HeapSubRange,
+    ) -> Option<BarrierRequirement> {
+        self.record_access_inner(registry, span.heap_token, stage, ACCESS_READ, Some(span), false, false)
     }
 
     fn record_access_inner(
@@ -810,6 +830,7 @@ impl HazardTracker {
         token: NmResourceToken,
         stage_mask: u32,
         access_mask: u32,
+        span: Option<HeapSubRange>,
         clear_history: bool,
         push_access: bool,
     ) -> Option<BarrierRequirement> {
@@ -845,7 +866,8 @@ impl HazardTracker {
 
         // R5 direct-mapped 32-slot RO dedup fast-path (split whole_gen vs heap_gen): O(1) single-slot
         // check instead of linear scan.
-        if !cur_writes && (push_access || !clear_history) {
+        // RO slots are token-wide: neither consume nor publish one for a partial read.
+        if span.is_none() && !cur_writes && (push_access || !clear_history) {
             let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id, stage_mask)];
             let expected_gen = if dom == 0 { self.whole_gen } else { self.heap_gen };
             if id == token.id
@@ -863,7 +885,11 @@ impl HazardTracker {
         let mut domain_is_heap = false;
         let mut touches_cross_domain = false;
 
-        match self.lookup_alias_domain(registry, token) {
+        let domain = match span {
+            Some(r) => AliasDomain::HeapRange(r),
+            None => self.lookup_alias_domain(registry, token),
+        };
+        match domain {
             AliasDomain::WholeRoot(root) => {
                 let rkey = Self::root_key(root);
                 if !push_access && !clear_history {
@@ -1368,7 +1394,7 @@ impl HazardTracker {
                     }
                 }
             }
-        } else if push_access && src_stages == 0 {
+        } else if span.is_none() && push_access && src_stages == 0 {
             let dom: u8 = if domain_is_heap || touches_cross_domain { 1 } else { 0 };
             let mgen = if dom == 0 { self.whole_gen } else { self.heap_gen };
             let idx = Self::ro_slot(token.id, stage_mask);
