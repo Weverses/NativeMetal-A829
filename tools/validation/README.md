@@ -50,6 +50,34 @@ The allowlist binds the library, function and status. A newly refused function f
 starts working. Ratchet the list down after verifying an improvement. The historical 558-function
 memory study included three other libraries; do not compare its peak directly to this corpus.
 
+## Isolate a rendering or scheduling change
+
+After the tablet gate, run the focused A829 checks with the same board and build:
+
+```sh
+tools/validate tuning build/out --out build/runs/tuning
+```
+
+Each workload runs in separate processes, in ABBA then BAAB order. A disables the
+change and B enables it on the **same signed driver**. The other two changes stay
+off. This is not a comparison of two releases. The runner forces system memory,
+disables the shader caches and NPU offload, verifies the loaded bundle and checks
+the output before recording times. Each metric compares the median of four run
+medians per mode. A negative change means less time. Keep the individual samples
+in `report.json` when judging clock changes or outliers.
+
+| Workload | Default policy and reference switch | What must happen |
+|---|---|---|
+| Depth | Early LRZ in a qualifying single-sample D32 MRT pass; `NATIVE_METAL_A829_LRZ_PREFIX=0` disables the prefix. | Both depth directions match readback. LRZ covers two visible and 32 hidden draws, then stops before feedback. |
+| Feedback | Reuse the immediately preceding full FastSync; `NATIVE_METAL_A829_FBD_REUSE=0` disables reuse. | Keep the barrier and final ME wait. All 7,168 standalone drains disappear without changing the 11,010,048 checked pixels. |
+| Compute | [Fetch-window selection](../nm-gpubench/tests/fetch_window.md); `NM_AIR_FETCH_WINDOW=0` disables the extra trial. | Only the long buffer kernel selects the wider window in the three-kernel workload. The texture, short buffer and high-residency filter controls keep the original schedule. |
+
+Depth and feedback measure commit through completion; compute measures GPU time
+per dispatch. The ninth run of each workload records a [diagnostic trace](../pass_timeline.md)
+outside the timing samples. Inspect the resulting `.timeline` and `.csv` for setup,
+LRZ, barriers, draw counts and compute variants. A passing run validates paths and
+outputs, not a minimum speedup or a game score.
+
 ## Decide whether a change helped
 
 Use a quiet tablet with pass profiling off. Compare only complete runs with matching kernel,
