@@ -18466,7 +18466,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 @end
 
 // Creation and restoration must agree about layout, clearing, flag reset and CPU visibility.
-// Return the capacity for accounting, but initialise only the logical image of a resized BO.
+// The pool owns the entire BO, including any spare capacity of a resized donor.
 static BOOL nm_v2_reuse_ubwc(NMV2DeviceState *st, MTLTextureDescriptor *desc, uint16_t fmt,
                              uint32_t samples, uint64_t bytes, uint32_t pitch, BOOL requireCpuPtr,
                              NmV2ResourceInfo &info, uint64_t &epoch) {
@@ -18475,7 +18475,21 @@ static BOOL nm_v2_reuse_ubwc(NMV2DeviceState *st, MTLTextureDescriptor *desc, ui
                     pixelFormat:fmt width:w height:h strideBytes:pitch sampleCount:samples
                   requireCpuPtr:requireCpuPtr outInfo:&info outEpoch:&epoch]) return NO;
     const uint64_t len = info.size_bytes ? std::min(info.size_bytes, bytes) : bytes;
-    if (info.cpu_ptr) memset(info.cpu_ptr, 0, (size_t)len);
+    // The mapped reset below validates the pitch and BO capacity, then writes the
+    // entire single-level layout, including row, tile and page padding. Keep the
+    // cache clean after that write. A larger donor can be reused again at its
+    // original size; clear only its spare tail here, never the same pixels twice.
+    static const int singleClear = [] {
+        const char *e = getenv("NM_GEN8_UBWC_SINGLE_CLEAR");
+        return !e || !*e ? -1 : (strcmp(e, "1") == 0 ? 1 : 0);
+    }();
+    const uint32_t chip = nm_v2_state_chip_id(st);
+    const bool fullReset = nm_chip_is_gen8(chip) && requireCpuPtr && samples == 1u &&
+        info.size_bytes >= bytes && (singleClear < 0 ? chip == NM_ADRENO829_CHIP_ID : singleClear == 1);
+    const uint64_t initialized = fullReset ? info.size_bytes : len;
+    const uint64_t start = fullReset ? bytes : 0;
+    if (info.cpu_ptr && initialized > start)
+        memset(static_cast<uint8_t *>(info.cpu_ptr) + start, 0, (size_t)(initialized - start));
     if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation, info.token_kind,
                                        info.token_flags, w, h, fmt, samples, pitch) != NM_V2_OK) {
         nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation, info.token_kind, info.token_flags);
@@ -18484,8 +18498,8 @@ static BOOL nm_v2_reuse_ubwc(NMV2DeviceState *st, MTLTextureDescriptor *desc, ui
         return NO;
     }
     if (nm_v2_pool_reinit_enabled() && info.cpu_ptr) {
-        nm_v2_pool_reinit_clean_lines(info.cpu_ptr, len);
-        [st _notePoolTextureReuseBytes:len ubwc:YES reinitialised:YES];
+        nm_v2_pool_reinit_clean_lines(info.cpu_ptr, initialized);
+        [st _notePoolTextureReuseBytes:initialized ubwc:YES reinitialised:YES];
     }
     return YES;
 }

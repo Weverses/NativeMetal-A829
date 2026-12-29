@@ -4258,6 +4258,38 @@ static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
            (unsigned long long)(by3 - by0));
 }
 
+// Poison a complete BO, then reuse it with a smaller logical size and again at
+// its original size. Each layout has a 4 KiB flag plane, followed by 192 rows
+// (including tile padding). The gen8 mock uses the same reset as the A829.
+static void test_ubwc_pool_single_clear(id<MTLDevice> dev) {
+    const char *env = getenv("NM_GEN8_UBWC_SINGLE_CLEAR");
+    if (!nmv2_mock_is_a840() || !env || strcmp(env, "1") != 0) return;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                               width:383 height:187 mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    void *first = nullptr;
+    uint64_t capacity = 0;
+    for (NSUInteger width : {383u, 383u, 317u, 383u}) @autoreleasepool {
+        d.width = width;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
+        assert(tex && nm_v2_host_test_texture_layout(tex) == NM_LAYOUT_UBWC_4);
+        uint64_t len = 0;
+        auto *p = static_cast<uint8_t *>(nm_v2_host_test_texture_bo_bytes(tex, &len));
+        assert(p && len >= 4096 + 384 * 192 * 4);
+        if (first) {
+            assert(first == p && capacity == len);
+            for (uint64_t i = 0; i < len; ++i) assert(p[i] == (i < 4096 ? 0xff : 0));
+        } else {
+            first = p;
+            capacity = len;
+        }
+        memset(p, 0xa5, len);
+        tex = nil;
+    }
+    printf("PASS: test_ubwc_pool_single_clear (flags, pixels, padding and resized tail)\n");
+}
+
 // A texture BO recycled through the owned pool is handed out like a fresh BO, Private
 // render targets included (port of zus12873/NativeMetal ddfac71's method). Three owned layouts, each with sizes no
 // other test uses: linear (an 8-pixel-wide colour target is below the UBWC minimum width), TILE6_3 (an 8-pixel-wide
@@ -8047,6 +8079,7 @@ int main() {
         NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
         NMV2_RUN_TEST(test_command_queue_honours_max_command_buffer_count, dev);
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+        NMV2_RUN_TEST(test_ubwc_pool_single_clear, dev);
         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
