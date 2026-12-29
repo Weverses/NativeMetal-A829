@@ -654,7 +654,7 @@ enum PlannedOp {
         dst_offset: u64,
     } = 34038,
     // Gen8, 88 bytes: [0] CP_ALWAYS_ON_COUNTER, [1..] catalogue in emitter order.
-    // A829 reads the kernel-selected CP_ALWAYS_COUNT and marks slots [2..] unavailable.
+    // A829 reads only the timer and marks all ten event slots unavailable.
     SamplePerfCounters {
         dst: NmResourceToken,
         dst_offset: u64,

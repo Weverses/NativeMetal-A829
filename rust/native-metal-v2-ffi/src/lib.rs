@@ -9726,7 +9726,7 @@ pub extern "C" fn nm_v2_batch_write_timestamp(
 /// 10-counter fixed catalogue, see `PlanarCommandBatch::sample_perf_counters`) into `dst` at
 /// `dst_offset` (8-byte aligned) at this point of the batch. Gen8-only in the emitter
 /// (`NM_A840_PERFCTR`, default on); A7XX rejects the command. The private A829
-/// diagnostic reads only the timestamp and CP_ALWAYS_COUNT; the other nine slots are u64::MAX.
+/// diagnostic reads only the timestamp; all ten event slots are u64::MAX.
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_sample_perf_counters(
     batch: *mut NmV2CommandBatch,

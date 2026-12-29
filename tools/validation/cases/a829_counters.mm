@@ -22,7 +22,7 @@ static bool readSample(id<MTLBuffer> b, NMV2A829CounterSample &s) {
     std::memcpy(&s, b.contents, sizeof(s));
     for (auto value : s.unavailable)
         if (value != UINT64_MAX) return false;
-    return s.timestamp && s.timestamp != UINT64_MAX && s.cpAlwaysCount && s.cpAlwaysCount != UINT64_MAX;
+    return s.timestamp && s.timestamp != UINT64_MAX;
 }
 
 int main(int argc, char **argv) {
@@ -86,10 +86,9 @@ int main(int argc, char **argv) {
         }
         NMV2A829CounterSample a{}, b{};
         const bool first = readSample(before, a), last = readSample(after, b);
-        printf("timestamp=%llu..%llu cp_always_count=%llu..%llu\n",
-               a.timestamp, b.timestamp, a.cpAlwaysCount, b.cpAlwaysCount);
-        if (!first || !last || b.timestamp <= a.timestamp || b.cpAlwaysCount <= a.cpAlwaysCount) {
-            fprintf(stderr, "Missing, reset or non-advancing A829 counter sample\n");
+        printf("timestamp=%llu..%llu\n", a.timestamp, b.timestamp);
+        if (!first || !last || b.timestamp <= a.timestamp) {
+            fprintf(stderr, "Invalid timestamp pair or missing unavailable-event markers\n");
             return 9;
         }
         const uint64_t ticks = b.timestamp - a.timestamp;
@@ -98,8 +97,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "GPU interval %.6f s exceeds submission window %.6f s\n", elapsed, wall);
             return 10;
         }
-        printf("PASS A829 counters checked=%u ticks=%llu gpu_us=%.3f cp_always_delta=%llu unavailable=9\n",
-               count, ticks, elapsed * 1e6, b.cpAlwaysCount - a.cpAlwaysCount);
+        printf("PASS A829 timestamp checked=%u ticks=%llu gpu_us=%.3f unavailable=10\n",
+               count, ticks, elapsed * 1e6);
         return 0;
     }
 }

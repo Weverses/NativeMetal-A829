@@ -792,7 +792,7 @@ int32_t nm_v2_batch_set_times_va(NmV2CommandBatch *batch, uint64_t va);
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                     uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
 /* One gen8 sample (11 x u64, 8-byte aligned) into dst + dst_offset. On A829:
- * CP_ALWAYS_ON_COUNTER, CP_ALWAYS_COUNT, then nine unavailable slots (UINT64_MAX). */
+ * CP_ALWAYS_ON_COUNTER, then ten unavailable slots (UINT64_MAX). */
 int32_t nm_v2_batch_sample_perf_counters(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                          uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,

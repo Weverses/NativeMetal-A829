@@ -3,11 +3,10 @@
 #import <Metal/Metal.h>
 
 // Private OPD2515 diagnostic. The on-wire shape is the gen8 88-byte sample,
-// but only the timer and the first event are available on this board.
+// but only the timer is available on this board.
 struct NMV2A829CounterSample {
     uint64_t timestamp;
-    uint64_t cpAlwaysCount;
-    uint64_t unavailable[9];  // UINT64_MAX, not zero activity
+    uint64_t unavailable[10];  // UINT64_MAX, not zero activity
 };
 static_assert(sizeof(NMV2A829CounterSample) == 88);
 

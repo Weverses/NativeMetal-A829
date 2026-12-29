@@ -216,7 +216,7 @@ loops in groups of eight after 1.2 seconds of warm-up. Use the reported
 per-dispatch distribution alongside the output checks. A shorter program
 can still be slower when a branch is frequently taken.
 
-### Read the A829 clock and CP counter around an encoder
+### Measure an encoder with the A829 always-on clock
 
 Build the isolated probe from the repository root with the same signing helper
 as the other tablet checks:
@@ -240,10 +240,10 @@ unset NM_A829_PERF_COUNTERS NM_A840_PERFCTR
 NM_A829_PERF_COUNTERS=1 ./a829_counters
 ```
 
-Expect `PASS A829 counters checked=65536` with positive `ticks` and
-`cp_always_delta` and `unavailable=9`. The probe compares every output
-word against the CPU and bounds the GPU interval by commit through completion.
-A missing, frozen or reset counter fails the run.
+Expect `PASS A829 timestamp checked=65536` with positive `ticks` and
+`unavailable=10`. The probe compares every output word against the CPU, bounds
+the GPU interval by commit through completion and checks every unavailable slot.
+A missing, frozen or reset timestamp fails the run.
 
 For a different workload, call the private
 [`nm_sampleA829Counters`](../../objc/NativeAdrenoMetalV2/NMV2A829Counters.h)
@@ -254,10 +254,10 @@ timing; keep these runs separate from benchmarks. The method returns nil
 in WindowServer, with encoder tracking disabled, inside an encoder or with
 `NM_A840_PERFCTR=0`. It does not expose `MTLCounterSampleBuffer`.
 
-The board kernel's `Opd2515GpuProbe.cpp` selects `CP_ALWAYS_COUNT` in CP[0]
-at bring-up (`coreProgramRegs`). Its `kGen890Protect` table disallows all ten
-selector writes of the generic catalogue. The A829 path reads only the
-19.2 MHz timer and that preselected counter. The remaining nine 64-bit fields
-of each 88-byte record are `UINT64_MAX` (unavailable). The CP delta is a
-device-wide count across the sampled interval, **not** shader busy time,
-memory traffic or utilization. There is no programmable counter selection.
+Only the 19.2 MHz `CP_ALWAYS_ON_COUNTER` is verified on OPD2515. The kernel's
+`kGen890Protect` table in `Opd2515GpuProbe.cpp` forbids all ten generic selector
+writes. Although `coreProgramRegs` selects `CP_ALWAYS_COUNT` in CP[0], its value
+stayed at `0xf6db3f487afd165c` across a correct dispatch while the timer advanced
+1,537 ticks. The driver therefore skips that read and writes `UINT64_MAX` to
+all ten event slots in the 88-byte sample. Busy cycles, utilization and memory
+traffic cannot be inferred from the elapsed ticks.

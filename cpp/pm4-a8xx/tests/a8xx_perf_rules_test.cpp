@@ -2605,10 +2605,10 @@ void test_perfctr(bool perf_on) {
                     CHECK((words[i + 1u] >> 18u) == ((1u << 12u) | 2u), "perfctr: expected atomic 64-bit read");
                     reads.emplace_back(words[i + 1u] & 0x3FFFFu,
                                        words[i + 2u] | (static_cast<uint64_t>(words[i + 3u]) << 32));
-                } else if (a829 && opcode == CP_MEM_WRITE && count == 20u && i + count < words.size()) {
+                } else if (a829 && opcode == CP_MEM_WRITE && count == 22u && i + count < words.size()) {
                     ++tails;
                     const uint64_t dst = words[i + 1] | (uint64_t(words[i + 2]) << 32);
-                    CHECK(dst == kPerfVa + 16u, "perfctr A829: wrong unavailable offset");
+                    CHECK(dst == kPerfVa + 8u, "perfctr A829: wrong unavailable offset");
                     for (size_t j = i + 3; j <= i + count; ++j)
                         CHECK(words[j] == UINT32_MAX, "perfctr A829: unavailable value not marked");
                 }
@@ -2621,8 +2621,8 @@ void test_perfctr(bool perf_on) {
             }
         }
         if (a829) {
-            CHECK((reads == std::vector<std::pair<uint32_t, uint64_t>>{{0x8e7u, kPerfVa}, {0x1b0u, kPerfVa + 8u}}),
-                  "perfctr A829: expected only timestamp and CP[0]");
+            CHECK(reads.size() == 1u && reads[0].first == 0x8e7u && reads[0].second == kPerfVa,
+                  "perfctr A829: only the always-on timer is available");
             CHECK(tails == 1u, "perfctr A829: missing unavailable slots");
             continue;
         }
@@ -5957,7 +5957,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         std::printf("PASS: perf counters %s: %s\n", argv[1],
-                    perfctr_on ? "A829 reads timestamp + CP[0] without selectors; A840 reads the full catalogue; A740 rejects"
+                    perfctr_on ? "A829 reads only the timestamp; A840 reads the full catalogue; A740 rejects"
                                : "NM_A840_PERFCTR=0: A829, A840 and A740 reject the command");
         return 0;
     }

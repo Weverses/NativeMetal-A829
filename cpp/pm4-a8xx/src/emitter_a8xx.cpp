@@ -8708,8 +8708,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_SAMPLE_PERF_COUNTERS: {
-                // One 88-byte entry: timestamp, CP_ALWAYS_COUNT, then nine more
-                // catalogue values (UINT64_MAX where unavailable on OPD2515).
+                // One 88-byte entry: timestamp and ten catalogue values.
+                // Unavailable events are UINT64_MAX, never a fabricated zero.
                 const uint64_t dst_va = cmd.inline_args[0];
                 if (dst_va == 0 || (dst_va & 7u) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -8733,19 +8733,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 };
                 if (limits.chip_id == NM_ADRENO829_CHIP_ID) {
                     // OPD2515 Opd2515GpuProbe.cpp: kGen890Protect forbids ALL
-                    // catalogue selector writes. coreProgramRegs already selects
-                    // CP_ALWAYS_COUNT in CP[0]. Read only that slot and the timer.
+                    // catalogue selector writes. Even the kernel-selected CP[0]
+                    // did not advance on the board. Only the timer is verified.
                     // Match emit_prof_ts: finish the preceding work before sampling.
                     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
                     if (st != NM_EMIT_OK) return st;
                     st = emit_ctr_read(REG_A8XX_CP_ALWAYS_ON_COUNTER, dst_va);
                     if (st != NM_EMIT_OK) return st;
-                    st = emit_ctr_read(REG_A8XX_RBBM_PERFCTR_CP(0), dst_va + 8u);
-                    if (st != NM_EMIT_OK) return st;
 
                     // Fill the rest of the existing ABI even for a reused destination.
-                    const uint64_t tail = dst_va + 16u;
-                    uint32_t missing[2 + 2 * 9];
+                    const uint64_t tail = dst_va + 8u;
+                    uint32_t missing[2 + 2 * 10];
                     std::memset(missing, 0xff, sizeof(missing));
                     missing[0] = static_cast<uint32_t>(tail);
                     missing[1] = static_cast<uint32_t>(tail >> 32u);
