@@ -178,9 +178,10 @@ explicitly tiled RGBA8 images. `NATIVE_METAL_DISABLE_TILED_MIPS=0` still
 forces eligible RGBA8 mip chains, including smaller or private images.
 Single-level volumes remain opt-in with `NATIVE_METAL_DISABLE_3D_TILED=0`.
 
-For the same large Shared 2D shapes, `NM_A829_TILED_BC=1` enables direct
-block transfers and tiled sampling of BC4_RUnorm, BC5_RGUnorm and
-BC7_RGBAUnorm_sRGB. `NATIVE_METAL_DISABLE_TILED_MIPS=1` disables both
+For the same large Shared 2D shapes, BC4_RUnorm, BC5_RGUnorm and
+BC7_RGBAUnorm_sRGB use direct block transfers and tiled sampling. Use
+`NM_A829_TILED_BC=0` to compare with the original linear layout.
+`NATIVE_METAL_DISABLE_TILED_MIPS=1` disables both
 2D paths. With `NATIVE_METAL_LOG_TEX_LAYOUT=1`, check `[NM-TEX-LAY]`
 (T63 vs LIN), `[NM-TEX-CPU]` (direct transfers), and an
 `allowGPUOptimizedContents=NO` linear control. Build `tiled_mips.mm` and

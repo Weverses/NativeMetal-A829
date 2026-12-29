@@ -21643,9 +21643,9 @@ static BOOL nm_v2_a829_sample_tiled(MTLTextureDescriptor *desc, uint16_t fmt, bo
         static const bool bc = [] {
             const char *e = getenv("NM_A829_TILED_BC");
             const char *disable = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
-            return e && !strcmp(e, "1") && (!disable || !*disable || !strcmp(disable, "0"));
+            return (!e || !*e || !strcmp(e, "1")) && (!disable || !*disable || !strcmp(disable, "0"));
         }();
-        return bc && desc.storageMode == MTLStorageModeShared && desc.textureType == MTLTextureType2D &&
+        return autoShared && bc && desc.storageMode == MTLStorageModeShared && desc.textureType == MTLTextureType2D &&
                desc.width >= 1024 && desc.height >= 1024 && desc.mipmapLevelCount >= 2 &&
                desc.mipmapLevelCount <= 15 && (std::max(desc.width, desc.height) >> (desc.mipmapLevelCount - 1));
     }
