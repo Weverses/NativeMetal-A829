@@ -8,13 +8,23 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <vector>
-int main() {
+
+// --depth-prefix: two visible distances, then fully hidden geometry, then
+// equality-tested fetches at both distances. Test both conventions for Z.
+static int run(id<MTLDevice> dev, bool prefix, bool reverse) {
     @autoreleasepool {
         constexpr int w = 1024, h = 768, mrt = 4, draws = 256, layers = 3, steps = 128;
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev)
-            return 11;
+        constexpr int hidden = 32;
+        uint64_t (*lrzPasses)() = nullptr;
+#ifdef MTLCreateSystemDefaultDevice
+        // The tablet validation harness supplies the handle of the isolated driver.
+        if (prefix) {
+            lrzPasses = (uint64_t (*)())dlsym(bundleLib, "nm_pm4_a8xx_get_a840_lrz_passes");
+            if (!lrzPasses) return 22;
+        }
+#endif
         auto q = [dev newCommandQueue];
         NSString *src = @R"(
 #include <metal_stdlib>
@@ -25,6 +35,10 @@ vertex V vert(uint i [[vertex_id]],constant uint4& param [[buffer(0)]]) {
   uint tile=(i/6 + param.x*param.y);
   float2 a = (float2(tile%param.z,tile/param.z)+corner[i%6])/float2(param.z,param.w);
   return {float4(a*2.0-1.0,0.5,1.0),a};
+}
+vertex V depthVert(uint i [[vertex_id]],constant float2& param [[buffer(0)]]) {
+  float2 a = float2(i & 1, i >> 1);
+  return {float4(a*2.0-1.0,param.x,1.0),float2(param.y,a.y)};
 }
 struct O {half4 a [[color(0)]];half4 b [[color(1)]];half4 c [[color(2)]];half4 d [[color(3)]];};
 fragment O frag(V v [[stage_in]]) {
@@ -42,7 +56,7 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
             return 12;
         }
         auto pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@"vert"];
+        pd.vertexFunction = [lib newFunctionWithName:prefix ? @"depthVert" : @"vert"];
         pd.fragmentFunction = [lib newFunctionWithName:@"frag"];
         auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
         for (int i = 0; i <= mrt; i++) {
@@ -58,7 +72,7 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
                 auto a = rp.depthAttachment;
                 a.texture = tex;
                 a.loadAction = MTLLoadActionClear;
-                a.clearDepth = 1;
+                a.clearDepth = reverse ? 0 : 1;
                 a.storeAction = MTLStoreActionStore;
             } else {
                 pd.colorAttachments[i].pixelFormat = fmt;
@@ -86,13 +100,14 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
             return 19;
         }
         auto ds = [MTLDepthStencilDescriptor new];
-        ds.depthCompareFunction = MTLCompareFunctionLess;
+        ds.depthCompareFunction = reverse ? MTLCompareFunctionGreater : MTLCompareFunctionLess;
         ds.depthWriteEnabled = YES;
         auto depth = [dev newDepthStencilStateWithDescriptor:ds];
         ds.depthCompareFunction = MTLCompareFunctionEqual;
         ds.depthWriteEnabled = NO;
         auto equal = [dev newDepthStencilStateWithDescriptor:ds];
         if (!depth || !equal) return 21;
+        const uint64_t before = lrzPasses ? lrzPasses() : 0;
         std::vector<double> times;
         for (int rep = 0; rep < 9; rep++)
             @autoreleasepool {
@@ -101,19 +116,39 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
                 [enc setRenderPipelineState:pipeline];
                 [enc setDepthStencilState:depth];
                 [enc setViewport:{0, 0, (double)w, (double)h, 0, 1}];
-                for (int z = 0; z < layers; z++)
-                    for (int i = 0; i < draws; i++) {
-                        uint32_t a[] = {(uint32_t)i, (uint32_t)steps, (uint32_t)steps, (uint32_t)draws};
-                        [enc setVertexBytes:a length:sizeof(a) atIndex:0];
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 * steps];
-                    }
-                [enc setDepthStencilState:equal];
-                uint32_t full[] = {0, 1, 1, 1};
-                [enc setVertexBytes:full length:sizeof(full) atIndex:0];
-                [enc setRenderPipelineState:copy];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                [enc setRenderPipelineState:feedback];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                if (prefix) {
+                    auto draw = [&](float z, float red) {
+                        float param[] = {reverse ? 1.f - z : z, red};
+                        [enc setVertexBytes:param length:sizeof(param) atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    };
+                    [enc setScissorRect:{0, 0, w / 2, h}];
+                    draw(.25f, .25f);
+                    [enc setScissorRect:{0, 0, w, h}];
+                    draw(.75f, .75f);
+                    for (int i = 0; i < hidden; ++i) draw(.875f, 1.f);
+                    [enc setDepthStencilState:equal];
+                    [enc setRenderPipelineState:copy];
+                    draw(.25f, 0.f);
+                    draw(.75f, 0.f);
+                    [enc setRenderPipelineState:feedback];
+                    draw(.25f, 0.f);
+                    draw(.75f, 0.f);
+                } else {
+                    for (int z = 0; z < layers; z++)
+                        for (int i = 0; i < draws; i++) {
+                            uint32_t a[] = {(uint32_t)i, (uint32_t)steps, (uint32_t)steps, (uint32_t)draws};
+                            [enc setVertexBytes:a length:sizeof(a) atIndex:0];
+                            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 * steps];
+                        }
+                    [enc setDepthStencilState:equal];
+                    uint32_t full[] = {0, 1, 1, 1};
+                    [enc setVertexBytes:full length:sizeof(full) atIndex:0];
+                    [enc setRenderPipelineState:copy];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [enc setRenderPipelineState:feedback];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                }
                 [enc endEncoding];
                 auto t = std::chrono::steady_clock::now();
                 [cb commit];
@@ -126,6 +161,7 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
                     times.push_back(
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
             }
+        const uint64_t used = lrzPasses ? lrzPasses() - before : 0;
         auto buf = [dev newBufferWithLength:(size_t)w * h * 4 options:MTLResourceStorageModeShared];
         auto cb = [q commandBuffer];
         auto bl = [cb blitCommandEncoder];
@@ -148,13 +184,33 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
         if (!p)
             return 20;
         for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++, p += 4)
-                if (fabs(p[1] - 255.0 * (x + .5) / w) > 1.1 || fabs(p[0] - 255.0 * (1 - (y + .5) / h)) > 1.1 ||
+            for (int x = 0; x < w; x++, p += 4) {
+                const double red = prefix ? (x < w / 2 ? .25 : .75) : (x + .5) / w;
+                if (fabs(p[1] - 255.0 * red) > 1.1 || fabs(p[0] - 255.0 * (1 - (y + .5) / h)) > 1.1 ||
                     abs(p[2] - 128) > 1 || p[3] != 255)
                     wrong++;
+            }
         std::sort(times.begin(), times.end());
+        if (prefix) {
+            printf("depth-prefix %s %dx%d hidden=%d median=%.3f ms min=%.3f max=%.3f wrong=%d",
+                   reverse ? "greater" : "less", w, h, hidden, times[3], times.front(), times.back(), wrong);
+            if (lrzPasses) printf(" lrz=%llu/9", (unsigned long long)used);
+            puts("");
+            return wrong ? 1 : 0;
+        }
         printf("%dx%d mrt=%d draws=%d layers=%d steps=%d median=%.3f ms min=%.3f max=%.3f wrong=%d\n", w, h, mrt,
                draws, layers, steps, times[3], times.front(), times.back(), wrong);
         return wrong ? 1 : 0;
+    }
+}
+
+int main(int argc, const char **argv) {
+    @autoreleasepool {
+        const bool prefix = argc == 2 && !std::strcmp(argv[1], "--depth-prefix");
+        if (argc != 1 && !prefix) return 2;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return 11;
+        int rc = run(dev, prefix, false);
+        return prefix && !rc ? run(dev, true, true) : rc;
     }
 }

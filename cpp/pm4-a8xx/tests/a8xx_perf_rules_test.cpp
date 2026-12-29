@@ -1989,10 +1989,15 @@ struct TableDraw {
     uint32_t sfunc = NM_COMPARE_ALWAYS, sref = 0;
     uint32_t sfail = 0, zfail = 0, zpass = 0;   // 0 keep, 1 zero, 2 replace, 3 increment
 };
-std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear) {
+struct TablePass {
+    bool sysmem = false;
+    uint32_t barrier_before = UINT32_MAX;
+    bool raster_feedback = false, depth_load = false;
+};
+std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear, TablePass pass = {}) {
     constexpr uint32_t W = 3392, H = 2400;
     constexpr uint64_t kColor2Va = 0x0000000130000000ULL;
-    const uint16_t dfmt = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+    const uint16_t dfmt = pass.sysmem ? NM_FMT_DEPTH32_FLOAT : NM_FMT_DEPTH32_FLOAT_STENCIL8;
     NmA740Tiled63Layout dl{};
     CHECK(nm_a740_compute_tiled63_layout(W, H, dfmt, 1, 1, &dl) == NM_EMIT_OK, "depth-stencil layout");
     std::vector<NmResourceDescriptor> ress = {
@@ -2011,7 +2016,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
         return off;
     };
     NmRenderPassBeginPayload rp{};
-    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.render_mode = pass.sysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
     rp.color_count = 2;
     rp.sample_count = 1;
     rp.render_width = W;
@@ -2037,13 +2042,14 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     rp.depth_stencil.array_pitch_bytes = dl.layer_size;
     rp.depth_stencil.pixel_format = dfmt;
     rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
-    rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+    rp.depth_stencil.load_action = pass.depth_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
     rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
     std::memcpy(&rp.depth_stencil.clear_value[0], &clear, sizeof(clear));
     const uint32_t rp_off = push(&rp, sizeof(rp));
     uint32_t pipe_off[TableDraw::kPipes], pipe_bytes = 0;
     for (int k = 0; k < TableDraw::kPipes; ++k) {
         Pipe p = blend_pipe();
+        if (pass.sysmem && k != TableDraw::Blend) p.link.flags |= NM_LINK_FLAG_FS_NO_SIDE_EFFECTS;
         const uint32_t blend = k == TableDraw::Blend ? 1u : 0u;
         const uint32_t mask = k == TableDraw::PartMask ? 0x7u : k == TableDraw::NoColour ? 0u : 0xFu;
         p.pl.blend_enable = p.mrt.mrts[0].blend_enable = blend;
@@ -2086,6 +2092,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     {
         NmCommandRecord &c = cmd(NM_CMD_BEGIN_PASS, rp_off, sizeof(rp));
         c.resource_count = 3;
+        if (pass.raster_feedback) c.inline_args[2] |= NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK;
         c.inline_args[0] = 1;
         c.inline_args[1] = 1;
         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
@@ -2097,9 +2104,13 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
     idle.pipe = TableDraw::NoColour;
     idle.zwrite = false;
     idle.cmp = clear == 0.0f ? NM_COMPARE_GREATER : NM_COMPARE_LESS;
-    while (all.size() < 20u) all.push_back(idle);
+    while (!pass.sysmem && all.size() < 20u) all.push_back(idle);
     for (size_t i = 0; i < all.size(); ++i) {
         const TableDraw &d = all[i];
+        if (i == pass.barrier_before) {
+            auto &b = cmd(NM_CMD_BARRIER, 0, 0);
+            b.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        }
         const uint32_t ci = static_cast<uint32_t>(cmds.size());
         NmCommandRecord &b = cmd(NM_CMD_BIND_RENDER_PIPELINE, pipe_off[d.pipe], pipe_bytes);
         b.resource_start = 3;
@@ -3467,6 +3478,83 @@ bool is_fbf_drain_at(const std::vector<Op> &ops, size_t i) {
 bool is_draw_op(uint32_t opcode) {
     return opcode == CP_DRAW_INDX_OFFSET || opcode == CP_DRAW_INDIRECT || opcode == CP_DRAW_INDX_INDIRECT ||
            opcode == CP_DRAW_INDIRECT_MULTI || opcode == CP_DRAW_AUTO;
+}
+
+// Decode the controls *at* individual draws: an LRZ clear on its own is not a win,
+// and leaving either unit enabled for the fetch is a correctness bug.
+void test_lrz_prefix(bool enabled) {
+    TableDraw solid, fetch, kill, unknown, masked, reverse, readonly;
+    fetch.pipe = TableDraw::ReadsPicture;
+    kill.pipe = TableDraw::Discard;
+    unknown.pipe = TableDraw::Blend; // no FS_NO_SIDE_EFFECTS proof
+    masked.pipe = TableDraw::NoSample;
+    reverse.cmp = NM_COMPARE_GREATER;
+    readonly.zwrite = false;
+    constexpr uint32_t a829 = NM_ADRENO829_CHIP_ID;
+    const TablePass sys{true};
+    auto check = [&](const char *name, const std::vector<TableDraw> &draws, unsigned prefix,
+                     TablePass pass, float clear = 1.0f, uint32_t chip = a829, uint32_t bytes = 4u << 20) {
+        const auto batch = make_table_batch(draws, clear, pass);
+        std::vector<uint32_t> plain, words;
+        CHECK(emit(chip, true, batch, &plain) == NM_EMIT_OK, "%s: reference emit", name);
+        LrzScratch lrz(bytes);
+        auto &slot = lrz.tracker.slots[0];
+        slot.depth_va = kDepthVa;
+        slot.valid = 1;
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        CHECK(emit(chip, true, batch, &words, &lrz) == NM_EMIT_OK, "%s: %s", name, nm_pm4_a8xx_last_error_detail());
+        const unsigned want = enabled ? prefix : 0;
+        CHECK(!slot.valid, "%s: stale cross-pass slot", name);
+        CHECK(nm_pm4_a8xx_get_a840_lrz_passes() == (want != 0), "%s: wrong LRZ counter", name);
+        if (!want) {
+            CHECK(words == plain, "%s: fallback stream differs", name);
+            return;
+        }
+        const LrzStream stream(words);
+        CHECK(stream.clears == 1 && stream.flushes == 1, "%s: expected one clear and flush", name);
+        uint32_t ctrl = 0, ctrl2 = 0, rb = 0;
+        size_t draw = 0;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t w = words[i];
+            if ((w >> 28) == 4u) {
+                const uint32_t n = w & 0x7fu, reg = (w >> 8) & 0x3ffffu;
+                for (uint32_t j = 0; j < n; ++j) {
+                    if (reg + j == kRegLrzCntl) ctrl = words[i + 1 + j];
+                    if (reg + j == kRegLrzCntl2) ctrl2 = words[i + 1 + j];
+                    if (reg + j == REG_A6XX_RB_LRZ_CNTL) rb = words[i + 1 + j];
+                }
+                i += 1 + n;
+            } else if ((w >> 28) == 7u) {
+                const uint32_t op = (w >> 16) & 0x7fu;
+                if (draw >= want) CHECK(!(ctrl | ctrl2 | rb), "%s: LRZ active past draw %u", name, want);
+                if (is_draw_op(op)) {
+                    if (draw < want) {
+                        CHECK((ctrl & A8XX_GRAS_LRZ_CNTL_ENABLE) && ctrl2 && rb &&
+                              bool(ctrl & A8XX_GRAS_LRZ_CNTL_LRZ_WRITE) == draws[draw].zwrite &&
+                              bool(ctrl & A8XX_GRAS_LRZ_CNTL_GREATER) == (clear == 0),
+                              "%s: invalid controls on draw %zu", name, draw);
+                    }
+                    ++draw;
+                }
+                i += 1 + (w & 0x7fffu);
+            } else ++i;
+        }
+        CHECK(draw == draws.size(), "%s: lost a draw", name);
+        std::printf("%s: LRZ on %u/%zu draws; one clear, one flush, slot discarded\n", name, want, draw);
+    };
+    check("fetch", {solid, readonly, fetch, solid}, 2, sys);
+    check("reverse", {reverse, reverse, fetch}, 2, sys, 0);
+    check("barrier", {solid, solid, solid}, 2, {true, 2});
+    check("early barrier", {solid, solid, solid, fetch}, 0, {true, 1});
+    check("direction change", {solid, solid, reverse, fetch}, 2, sys);
+    check("no producer", {readonly, solid, fetch}, 0, sys);
+    check("discard", {solid, kill, fetch}, 0, sys);
+    check("unknown effects", {unknown, solid, fetch}, 0, sys);
+    check("sample mask", {solid, masked, fetch}, 0, sys);
+    check("raster feedback", {solid, solid, fetch}, 0, {true, UINT32_MAX, true});
+    check("load", {solid, solid, fetch}, 0, {true, UINT32_MAX, false, true});
+    check("short slot", {solid, solid, fetch}, 0, sys, 1, a829, 2u << 20);
+    check("A840", {solid, solid, fetch}, 0, sys, 1, NM_ADRENO840_CHIP_ID);
 }
 
 // want_mode: the drain mode this run's environment asks for (0 off, 1 reading draws, 2 every draw
@@ -5408,7 +5496,7 @@ int main(int argc, char **argv) {
     static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
-                                         "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                         "prefix-on", "prefix-off", "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
@@ -5423,7 +5511,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr,
                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
+                     "prefix-on|prefix-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips|copyfmt|layered|vstep|msaa|blinv|blinv-change|blinv-off|times [batch-dir]\n",
                      argv[0]);
         return 2;
     }
@@ -5588,6 +5676,12 @@ int main(int argc, char **argv) {
                     perfctr_on ? "A840 programs the fixed catalogue selects and reads timestamp + 10 "
                                  "counters to dst; A740 rejects"
                                : "NM_A840_PERFCTR=0: A840 and A740 both reject the command");
+        return 0;
+    }
+    if (!std::strcmp(argv[1], "prefix-on") || !std::strcmp(argv[1], "prefix-off")) {
+        test_lrz_prefix(!std::strcmp(argv[1], "prefix-on"));
+        if (g_fail) return 1;
+        std::printf("PASS: A829 sysmem LRZ %s\n", argv[1]);
         return 0;
     }
     // lrzdir-on/lrzdir-off run only the LRZ direction cases (the caller sets
