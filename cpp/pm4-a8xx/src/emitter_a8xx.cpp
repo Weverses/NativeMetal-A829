@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -4507,6 +4508,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             bool active = false;
                             NmA740GmemClipRect rect{};
                             uint32_t tiles = 0u;
+                            std::bitset<NM_A740_GMEM_MAX_TILES> touched;
+                            bool sparse = false;
+                            bool includes(const NmA740GmemTilePlan &p, uint32_t tx, uint32_t ty) const {
+                                return sparse ? touched[ty * p.tile_count_x + tx] : gmem_tile_hits_clip(p, rect, tx, ty);
+                            }
                         };
                         auto compute_gmem_scissor_clip = [&]() -> GmemScissorClip {
                             GmemScissorClip out{};
@@ -4557,6 +4563,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     if (!check_att(ds, s_load, s_store)) return out;
                                 }
                             }
+                            // A bounding box can span the whole surface for disjoint damage.
+                            // The planner caps the grid at 256 tiles. Mark each scissor only
+                            // when first drawn, and keep original (tx,ty) for VSC addressing.
+                            const auto &color = rp.colors[0];
+                            bool sparse = limits.chip_id == NM_ADRENO829_CHIP_ID && a829_gmem_cost_enabled() &&
+                                samples == 1u && rp.color_count == 1u && !rp.has_depth_stencil &&
+                                !raster_order_feedback && !oq_vis_va && fused_spans.size() == 1u &&
+                                plan.total_tiles > 3u && color.layout == NM_LAYOUT_UBWC_4 &&
+                                color.store_action == NM_STORE_ACTION_STORE && distinct_fb_targets(rp);
+                            bool pipeline_safe = false, pending_scissor = false;
                             uint32_t ux0 = rp.render_width, uy0 = rp.render_height, ux1 = 0u, uy1 = 0u;
                             uint32_t draws = 0u;
                             for (const auto &sp : fused_spans) {
@@ -4579,9 +4595,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                             sx1 = static_cast<uint32_t>(std::min<uint64_t>(ex, rp.render_width));
                                             sy1 = static_cast<uint32_t>(std::min<uint64_t>(ey, rp.render_height));
                                             sc_valid = true;
+                                            pending_scissor = true;
                                             break;
                                         }
                                         case NM_CMD_BIND_RENDER_PIPELINE: {
+                                            if (sparse) {
+                                                // The front end sets PATH_DRAW only with complete VS/FS
+                                                // reflection and no writable bindings or argument buffers.
+                                                const auto &b = bound_pipeline(c);
+                                                pipeline_safe = b.has_link && (b.pl.fs_flags & NM_FS_PATH_DRAW) &&
+                                                    !(b.pl.fs_flags & 0xff00u);
+                                                sparse = pipeline_safe;
+                                            }
                                             const uint32_t off_link = static_cast<uint32_t>(
                                                 sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload));
                                             if (c.payload_bytes >= off_link + sizeof(NmRenderPipelineLinkageExtPayload)) {
@@ -4599,7 +4624,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
                                             if (!sc_valid) return out;
                                             draws += 1u;
+                                            sparse &= pipeline_safe && (c.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                                                                        c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES);
                                             if (sx0 < sx1 && sy0 < sy1) {
+                                                if (sparse && pending_scissor) {
+                                                    pending_scissor = false;
+                                                    const uint32_t tx1 = (sx1 - 1u) / plan.bin_w;
+                                                    const uint32_t ty1 = (sy1 - 1u) / plan.bin_h;
+                                                    if (!sx0 && !sy0 && tx1 + 1u == plan.tile_count_x &&
+                                                        ty1 + 1u == plan.tile_count_y) {
+                                                        sparse = false;
+                                                    } else {
+                                                        for (uint32_t y = sy0 / plan.bin_h; y <= ty1; ++y)
+                                                            for (uint32_t x = sx0 / plan.bin_w; x <= tx1; ++x)
+                                                                out.touched[y * plan.tile_count_x + x] = true;
+                                                    }
+                                                }
                                                 ux0 = std::min(ux0, sx0);
                                                 uy0 = std::min(uy0, sy0);
                                                 ux1 = std::max(ux1, sx1);
@@ -4610,15 +4650,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         case NM_CMD_SET_VERTEX_BUFFERS:
                                         case NM_CMD_SET_DEPTH_STENCIL_STATE:
                                         case NM_CMD_SET_DEPTH_BIAS:
-                                        case NM_CMD_SET_VISIBILITY_RESULT:
                                         case NM_CMD_SET_BLEND_COLOR:
                                         case NM_CMD_SET_GRAPHICS_CONSTANTS:
                                         case NM_CMD_SET_GRAPHICS_BINDLESS:
                                         case NM_CMD_SET_SHADER_UBO:
                                         case NM_CMD_SET_FS_PREFETCH:
+                                            break;
+                                        case NM_CMD_SET_VISIBILITY_RESULT:
                                         case NM_CMD_WAIT_FENCE:
                                         case NM_CMD_SIGNAL_FENCE:
                                         case NM_CMD_BARRIER:
+                                            sparse = false;
                                             break;
                                         default:
                                             return out;
@@ -4631,9 +4673,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             out.rect.y0 = uy0 & ~(align_h - 1u);
                             out.rect.x1 = std::min((ux1 + align_w - 1u) & ~(align_w - 1u), plan.resolve_w_aligned);
                             out.rect.y1 = std::min((uy1 + align_h - 1u) & ~(align_h - 1u), plan.resolve_h_aligned);
+                            // Keep the original route below the three-tile VSC threshold.
+                            out.sparse = sparse && out.touched.count() >= 3u;
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t tx = 0; tx < plan.tile_count_x; ++tx) {
-                                    if (gmem_tile_hits_clip(plan, out.rect, tx, ty)) out.tiles += 1u;
+                                    if (out.includes(plan, tx, ty)) out.tiles += 1u;
                                 }
                             }
                             return out;
@@ -5423,7 +5467,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t ix = 0; ix < plan.tile_count_x; ++ix) {
                                     const uint32_t tx = (ty & 1u) ? (plan.tile_count_x - 1u - ix) : ix;
-                                    if (scissor_clip.active && !gmem_tile_hits_clip(plan, scissor_clip.rect, tx, ty)) {
+                                    if (scissor_clip.active && !scissor_clip.includes(plan, tx, ty)) {
                                         continue;
                                     }
                                     // After HW VSC binning pass ran body_batch, reset mutated dynamic

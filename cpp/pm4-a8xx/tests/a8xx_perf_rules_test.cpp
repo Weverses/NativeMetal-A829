@@ -361,6 +361,7 @@ struct Pass {
         uint64_t va;
     };
     std::vector<Table> tables{};
+    bool corners = false, reflected = false;
 };
 constexpr uint64_t kResolveVa = 0x0000000117000000ULL;
 
@@ -379,6 +380,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
         p.pl.blend_enable = 0;
         p.mrt.mrts[0].blend_enable = 0;
     }
+    if (k.reflected) p.pl.fs_flags |= NM_FS_PATH_DRAW;
     if (k.fb_fetch) p.pl.fs_flags |= (1u << 8); // fb-fetch mask: pipeline reads attachment 0
     if (k.samples > 1u) p.pl.sample_count = k.samples;
     p.ext2.masked_samples = k.masked_samples;
@@ -622,6 +624,18 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
         cmds.push_back(c);
     };
     for (uint32_t d = 0; d < k.draws; ++d) {
+        if (k.corners) {
+            vp.scissor_x = (d & 1u) ? k.w - 64u : 0u;
+            vp.scissor_y = (d & 2u) ? k.h - 64u : 0u;
+            vp.scissor_w = vp.scissor_h = 64u;
+            NmCommandRecord change{};
+            change.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+            change.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            change.pass_id = 1;
+            change.payload_offset = push(&vp, sizeof(vp));
+            change.payload_bytes = sizeof(vp);
+            cmds.push_back(change);
+        }
         if (d == 1u && dss2_off) {
             NmCommandRecord c{};
             c.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
@@ -3174,6 +3188,13 @@ void test_a829_gmem_cost(bool on) {
     run("other chip", p, UINT32_MAX, NM_ADRENO840_CHIP_ID);
     const ScissorRect corner{0, 0, 64, 64};
     run("corner", p, UINT32_MAX, NM_ADRENO829_CHIP_ID, &corner);
+    Pass damage{NM_RENDER_MODE_GMEM, 2560, 1440, 24, NM_LOAD_ACTION_LOAD, true};
+    damage.corners = true;
+    run("missing reflection", damage, 15);
+    damage.reflected = true;
+    run("four corners", damage, on ? 4 : 15);
+    damage.load = NM_LOAD_ACTION_CLEAR;
+    run("clear outside corners", damage, 15);
     auto dense = p;
     dense.draws = 24;
     run("many draws", dense, 45);
