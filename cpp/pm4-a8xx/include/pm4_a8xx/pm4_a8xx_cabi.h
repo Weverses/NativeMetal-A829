@@ -56,6 +56,13 @@ NmEmitStatus nm_pm4_a8xx_compile_pso_draw_state(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 void nm_pm4_a8xx_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
+/* Cumulative encoder decisions, not GPU completions; sys_fetch includes
+ * every SYSMEM input pass, even ones ineligible for terminal binning. */
+typedef struct NmA829TailStats {
+    uint64_t valid, selected, binned, sys_fetch;
+} NmA829TailStats;
+NmA829TailStats nm_pm4_a8xx_tail_stats(unsigned mrt);
+
 void nm_pm4_a8xx_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 uint64_t nm_pm4_a8xx_get_msaa_gmem_emitted(void);
 /* Passes the Adreno 840 small-pass rule sent to sysmem (they are also counted in sysmem_emitted). */

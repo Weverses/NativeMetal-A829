@@ -235,6 +235,38 @@ bool a829_large_restore(const NmRenderPassBeginPayload &rp, const NmA740GmemTile
            2ULL * draws * NM_ADRENO829_GMEM_USABLE_BYTES;
 }
 
+// Turnip tu_render_pass_bandwidth_config + tu_autotune (bandwidth).
+// We have no sample query here. Charge one layer of producers, not one
+// screen per draw, and one layer for the terminal input operation. Scale
+// each by the largest matching scissor. These are uncompressed logical
+// bytes, not a measurement of external traffic. A tie keeps SYSMEM.
+static bool a829_tail_gmem_wins(const NmRenderPassBeginPayload &rp, const NmA740GmemTilePlan &plan,
+                                uint32_t produced, uint32_t reads, uint32_t writes,
+                                uint64_t producer_area, uint64_t consumer_area) {
+    uint64_t restore_store = 0, clears = 0, producers = 0, consumer = 0;
+    const uint64_t area = uint64_t(rp.render_width) * rp.render_height;
+    auto add = [&](const NmRenderPassAttachmentDesc &a, uint32_t cpp) {
+        if (a.load_action == NM_LOAD_ACTION_LOAD) restore_store += cpp;
+        if (a.store_action == NM_STORE_ACTION_STORE) restore_store += cpp;
+        if (a.load_action == NM_LOAD_ACTION_CLEAR) clears += cpp;
+    };
+    for (unsigned i = 0; i < rp.color_count; ++i) {
+        const auto cpp = plan.color_cpp[i];
+        add(rp.colors[i], cpp);
+        if (produced & (1u << i)) producers += cpp;
+        if ((reads | writes) & (1u << i)) consumer += cpp;
+    }
+    add(rp.depth_stencil, plan.depth_cpp);
+    // At most one estimated depth access; don't assume that depth is written.
+    const uint64_t draws = producer_area * (producers + plan.depth_cpp) + consumer_area * consumer;
+    return consumer_area && producer_area && 10 * (clears * area + draws) > 11 * restore_store * area + draws;
+}
+
+struct TailCounts {
+    std::atomic<uint64_t> valid{0}, selected{0}, binned{0}, sys_fetch{0};
+};
+static TailCounts a829_tail[9]; // by colour attachment count
+
 // Largest render area, in pixels, of a pass the rule may take. NATIVE_METAL_A840_SMALL_PASS_PIXELS overrides the
 // built-in 512 x 512; 0 turns the rule off.
 uint64_t a840_small_pass_pixels() {
@@ -1705,17 +1737,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint32_t end = UINT32_MAX, fetch_bind = UINT32_MAX;
         uint32_t reads = 0, writes = 0, draws = 0, produced = 0;
         bool valid = false, admit = false;
+        uint64_t producer_area = 0, consumer_area = 0;
     };
     static const bool log_tail = std::getenv("NM_A829_LOG_TAIL") != nullptr;
-    static const bool try_tail = [] {
+    enum class TailMode { Disabled, Bandwidth, PreferGmem };
+    static const auto tail_mode = [] {
+        const char *sys = std::getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
         const char *mode = std::getenv("NM_A829_TAIL_FETCH");
-        return mode && !std::strcmp(mode, "1");
+        if ((sys && *sys && *sys != '0') || (mode && !std::strcmp(mode, "0"))) return TailMode::Disabled;
+        if (mode && !std::strcmp(mode, "1")) return TailMode::PreferGmem;
+        return TailMode::Bandwidth;
     }();
     auto scan_tail = [&](const NmRenderPassBeginPayload &rp, uint32_t begin, uint32_t end) {
         TailFetch t;
         t.end = end;
         uint32_t output = 0;
         bool barrier = false, consumed = false;
+        uint64_t area = uint64_t(rp.render_width) * rp.render_height;
         for (uint32_t j = begin + 1; j < end; ++j) {
             const auto &c = commands[j];
             switch (c.opcode) {
@@ -1742,11 +1780,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_DRAW_INDEXED_PRIMITIVES:
                 if (consumed || barrier != (t.reads != 0u)) return TailFetch{};
                 consumed = barrier;
-                if (!consumed) t.produced |= output;
+                if (!consumed) {
+                    t.produced |= output;
+                    t.producer_area = std::max(t.producer_area, area);
+                } else {
+                    t.consumer_area = area;
+                }
                 ++t.draws;
                 break;
+            case NM_CMD_SET_VIEWPORT_SCISSOR: {
+                NmViewportScissorPayload v{};
+                if (c.payload_bytes != sizeof(v)) return TailFetch{};
+                std::memcpy(&v, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(v));
+                if (v.viewport_index || v.viewport_count > 1) return TailFetch{};
+                const uint32_t w = rp.render_width, h = rp.render_height;
+                area = uint64_t(std::min<uint32_t>(v.scissor_w, w - std::min<uint32_t>(w, v.scissor_x))) *
+                       std::min<uint32_t>(v.scissor_h, h - std::min<uint32_t>(h, v.scissor_y));
+                break;
+            }
             case NM_CMD_SET_VERTEX_BUFFERS:
-            case NM_CMD_SET_VIEWPORT_SCISSOR:
             case NM_CMD_SET_DEPTH_STENCIL_STATE:
             case NM_CMD_SET_BLEND_COLOR:
             case NM_CMD_SET_GRAPHICS_CONSTANTS:
@@ -3403,10 +3455,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             !(cmd.inline_args[2] & ~NM_BEGIN_PASS_FLAG_DEPTH_UNCHANGED) &&
                             !has_sep_stencil && !pass_has_stencil(rp) && can_fallback_to_sysmem(rp)) {
                             tail = scan_tail(rp, ci, gmem_end_ci);
-                            tail.admit = tail.valid && try_tail && plan.total_tiles > 4 &&
+                            const bool select = tail.valid && (tail_mode == TailMode::PreferGmem ||
+                                (tail_mode == TailMode::Bandwidth &&
+                                 a829_tail_gmem_wins(rp, plan, tail.produced, tail.reads, tail.writes,
+                                                    tail.producer_area, tail.consumer_area)));
+                            tail.admit = select && plan.total_tiles > 4 &&
                                          limits.enable_gmem_ib2 && limits.vsc_bo_va &&
                                          limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
                                          !hw_vsc_disabled() && a840_vsc_enabled();
+                            auto &stats = a829_tail[rp.color_count];
+                            if (tail.valid) stats.valid.fetch_add(1, std::memory_order_relaxed);
+                            if (tail.admit) stats.selected.fetch_add(1, std::memory_order_relaxed);
                         }
                         if (log_tail && rp.color_count > 1)
                             std::fprintf(stderr, "[NM-TAIL] shape %ux%u m=%u flags=%llu valid=%d admit=%d draws=%u "
@@ -5682,6 +5741,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 t_prof.cur_barriers = 0u;
                                 t_prof.append(pe);
                             }
+                            if (tail.admit && run_hw_vsc)
+                                a829_tail[rp.color_count].binned.fetch_add(1, std::memory_order_relaxed);
                             batch_gmem_emitted += 1ULL;
                             // census: a GMEM pass without a draw (log only).
                             if (pass_draw_count == 0u && nm_chip_is_a8xx_gen2(limits.chip_id) &&
@@ -6054,6 +6115,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         cur_pass_state.oq_scratch_va = limits.oq_scratch_va;
                         cur_pass_state.oq_slots = &cur_pass_oq.slots;
                     }
+                    if (limits.chip_id == NM_ADRENO829_CHIP_ID && sys_fb_tex_count)
+                        a829_tail[rp.color_count].sys_fetch.fetch_add(1, std::memory_order_relaxed);
                     batch_sysmem_emitted += 1ULL;
                     // census: a SYSMEM pass without a draw (log only). The body runs from the pass's
                     // command to its END_PASS; one draw ends the scan.
@@ -9550,6 +9613,13 @@ void nm_pm4_a8xx_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
     out_stats->max_tiles_seen = nm::pm4_a8xx::g_fb_guard_max_tiles.load(std::memory_order_relaxed);
     out_stats->max_draws_seen = nm::pm4_a8xx::g_fb_guard_max_draws.load(std::memory_order_relaxed);
     out_stats->max_barriers_seen = nm::pm4_a8xx::g_fb_guard_max_barriers.load(std::memory_order_relaxed);
+}
+
+NmA829TailStats nm_pm4_a8xx_tail_stats(unsigned mrt) {
+    if (mrt > 8) return {};
+    const auto &s = nm::pm4_a8xx::a829_tail[mrt];
+    return {s.valid.load(std::memory_order_relaxed), s.selected.load(std::memory_order_relaxed),
+            s.binned.load(std::memory_order_relaxed), s.sys_fetch.load(std::memory_order_relaxed)};
 }
 
 void nm_pm4_a8xx_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
