@@ -59,7 +59,7 @@ def measure(out, report, directory, prefix, remote):
                 metrics, hits = values(test, text)
                 require(all(x > 0 for x in metrics.values()), "invalid timing")
                 if test in ("shader", "filters"):
-                    hits = [s for s in err.splitlines() if "FETCH-WINDOW fn=" in s]
+                    hits = [s for s in err.splitlines() if "FETCH-WINDOW cap=10 fn=" in s]
                 if diagnose:
                     trace = remote(prefix + 'cat nm-gpu-*.trace && rm nm-gpu-*.trace',
                                    log=out / (test + ".trace"))
