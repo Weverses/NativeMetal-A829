@@ -5635,6 +5635,17 @@ __attribute__((constructor)) static void nm_v2_fbf_gmem_bridge(void) {
 // diagnostics, default off (RAM boots only); boot word nm-prof-ext=1 -> NATIVE_METAL_PROFILE_PASSES_EXT=1. Has an
 // effect only while the pass profiler itself is armed (NATIVE_METAL_PROFILE_PASSES=1).
 __attribute__((constructor)) static void nm_v2_prof_ext_bridge(void) {
+    // A RAM boot can select workload executables even when their launcher does not
+    // forward its environment. Never instrument the desktop or an unrelated process.
+    const char *prog = getprogname();
+    char key[128];
+    if (prog && !nm_v2_is_compositor_name(prog) && strlen(prog) < sizeof(key) - 7) {
+        snprintf(key, sizeof(key), "nm-tl=%s", prog);
+        if (nm_v2_boot_word_present(key)) {
+            setenv("NATIVE_METAL_PROFILE_PASSES", "timeline", 0);
+            setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
+        }
+    }
     if (getenv("NATIVE_METAL_PROFILE_PASSES_EXT") == nullptr && nm_v2_boot_word_present("nm-prof-ext=1"))
         setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
 }

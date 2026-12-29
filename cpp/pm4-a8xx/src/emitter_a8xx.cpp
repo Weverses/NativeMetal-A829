@@ -5168,6 +5168,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 if (st != NM_EMIT_OK) return st;
                                 st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va, gmem_lrz_state.active);
                                 if (st != NM_EMIT_OK) return st;
+                                // Split the existing GMEM interval, never count binning twice.
+                                if (prof_gmem_start != UINT32_MAX && prof_ext_enabled() &&
+                                    t_prof.entries.size() + 1u < 512u && t_prof.next_slot + 2u < t_prof.max_slots) {
+                                    NmPm4PassProfileEntry bin{};
+                                    bin.kind = 6u;
+                                    bin.width = rp.render_width;
+                                    bin.height = rp.render_height;
+                                    bin.draws = static_cast<uint16_t>(std::min<uint32_t>(pass_draw_count, 65535u));
+                                    bin.tiles = static_cast<uint16_t>(gmem_active_tiles);
+                                    bin.ts_start_slot = prof_gmem_start;
+                                    st = emit_prof_ts(writer, bin.ts_end_slot);
+                                    if (st != NM_EMIT_OK) return st;
+                                    prof_gmem_start = bin.ts_end_slot;
+                                    t_prof.entries.push_back(bin);
+                                }
                                 if (gmem_lrz_state.active) {
                                     batch_a840_gmem_lrz_passes += 1ULL;
                                     batch_a840_gmem_lrz_stopped += bin_lrz_result.disable_write_for_rp ? 1ULL : 0ULL;
@@ -6304,6 +6319,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pe.width = gx;
                     pe.height = gy;
                     pe.draws = static_cast<uint16_t>(std::min<uint32_t>(gz, 65535u));
+                    const auto &cs = writer.compute_state();
+                    pe.c0_fmt = static_cast<uint16_t>(local_invocations);
+                    pe.fs_stats = std::min(cs.full_regs, 63u) | ((cs.shared_size_blocks & 63u) << 6u) |
+                                  (cs.pvtmem_size_per_item ? 1u << 12u : 0u) |
+                                  (!cs.thread128 ? 1u << 13u : 0u) | (std::min(cs.instrlen, 1023u) << 17u);
                     pe.ts_start_slot = prof_cs_start;
                     pe.ts_end_slot = prof_cs_end;
                     pe.barriers_before = t_prof.cur_barriers;

@@ -12180,6 +12180,7 @@ fn batch_commit_impl(
             static PROF_MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
             let prof_mode = *PROF_MODE.get_or_init(|| {
                 match std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref() {
+                    Ok("timeline") if gen8 => 3u32,
                     Ok("2") => 2u32,
                     Ok(v) if !v.is_empty() && v != "0" => 1u32,
                     _ => 0u32,
@@ -12245,6 +12246,16 @@ fn batch_commit_impl(
         };
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         let prof_t_plan: Option<std::time::Instant> = None;
+        // Sample contiguous two-second windows. Include compute-only and copy-only
+        // batches. Keep at most one reader of the device's shared timestamp buffer.
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let timeline = if prof_mode == 3 {
+            static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            if ms % 5000 < 2000 && taken_plan.op_count() != 0 {
+                WINDOW.try_lock().ok().map(|guard| (guard, ms))
+            } else { None }
+        } else { None };
         // Lock-free prepare: always on A7XX when submits can leave `inner` (upstream), on A8XX behind
         // `NATIVE_METAL_LOCKFREE_PREP` (see `NmV2Device::w6_stats`).
         let pin_in_phase1 = d.w6_stats.lockfree_prep_on.load(Ordering::Relaxed);
@@ -12768,7 +12779,9 @@ fn batch_commit_impl(
                     Some((lo, hi)) => sub_idx >= lo && sub_idx <= hi,
                     None => false,
                 };
-                let prof_sample_hit = if in_sub_range {
+                let prof_sample_hit = if prof_mode == 3 {
+                    timeline.is_some()
+                } else if in_sub_range {
                     true
                 } else if gen8 {
                     // Every batch with a pass, no sampling: A8XX profiles are taken of short runs.
@@ -14414,9 +14427,16 @@ fn batch_commit_impl(
         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
             if let Some(ptok) = prof_ts_tok {
                 drop(g);
-                let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
+                if nm_v2_wait_fence(dev, fence.value, 5_000_000_000) != NM_V2_OK {
+                    eprintln!("[NM-PROF] dropped sub={prof_submit_id}: fence incomplete");
+                    return NM_V2_OK;
+                }
                 if let Ok(mut g2) = d.inner.lock() {
-                    let _ = g2.backend.make_cpu_visible(ptok);
+                    if g2.profile_ts_bo.is_none_or(|(_, tok, _, cpu, _)| tok != ptok || cpu != prof_ts_cpu)
+                        || g2.backend.make_cpu_visible(ptok).is_err() {
+                        eprintln!("[NM-PROF] dropped sub={prof_submit_id}: timestamp buffer unavailable");
+                        return NM_V2_OK;
+                    }
                     let ts = unsafe { core::slice::from_raw_parts(prof_ts_cpu as *const u64, 2048) };
                     let to_us = |s: u32, e: u32| -> f64 {
                         if (s as usize) < 2048 && (e as usize) < 2048 && ts[e as usize] >= ts[s as usize] {
@@ -14464,6 +14484,32 @@ fn batch_commit_impl(
                     let sum_passes = sum_rp_gmem + sum_rp_sys + sum_cs + sum_cs_ind + sum_blit;
                     let mut report = String::with_capacity(4096);
                     use std::fmt::Write as _;
+                    if let Some((_, ms)) = &timeline {
+                        // No VFS operations under the device lock. Tick values are from the
+                        // same CP counter, unlike the wall clock used to join the app log.
+                        let tick = |slot: u32| ts.get(slot as usize).copied().unwrap_or(0);
+                        let _ = writeln!(report, "B {ms} {prof_submit_id} {} {} {prof_plan_us} {prof_ser_us} {prof_emit_us} {prof_clean_us} {prof_submit_us} {prof_clean_bytes} {prof_cmd_cnt} {total_slots}",
+                                         tick(b_start), tick(b_end));
+                        for e in &entries {
+                            let _ = writeln!(report, "P {} {} {} {} {} {} {} {} {} {} {} {}",
+                                e.kind, tick(e.ts_start_slot), tick(e.ts_end_slot), e.width, e.height,
+                                e.draws, e.mrt, e.tiles, e.flags, e.c0_fmt, e.ds_fmt, e.fs_stats);
+                        }
+                        drop(g2);
+                        use std::io::Write as _;
+                        static TRACE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+                        if let Some(mut file) = TRACE.get_or_init(|| {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            let path = std::env::temp_dir().join(format!("nm-gpu-{}-{ms}.trace", std::process::id()));
+                            std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
+                                .map_err(|err| eprintln!("[NM-PROF] open: {err}")).ok()
+                        }).as_ref() {
+                            if let Err(err) = file.write_all(report.as_bytes()) {
+                                eprintln!("[NM-PROF] write: {err}");
+                            }
+                        }
+                        return NM_V2_OK;
+                    }
                     let ctrs_on = !gen8 && (nm_prof_ctrs_on() || prof_want_ctrs);
                     let ctr_at = |slot: u32| -> Option<[u64; 26]> {
                         if !ctrs_on || (slot as usize) >= 2048 {
