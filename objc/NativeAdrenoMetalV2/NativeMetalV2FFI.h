@@ -1321,6 +1321,7 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
                                       const NmV2ImportSeed *import_seeds,
                                       uint32_t import_seed_count,
                                       uint64_t *out_fence_value);
+int32_t nm_v2_note_compute_resume(NmV2Device *dev, uint64_t fence);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
 
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);

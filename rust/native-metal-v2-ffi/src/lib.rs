@@ -1614,6 +1614,8 @@ pub struct NmV2Device {
     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     wait_fence_handle: Option<(u32, u32)>,
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    resume_flags: u32,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     queue_id: u32,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -2185,6 +2187,14 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         submit_ioctl_lock: Mutex::new(()),
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         wait_fence_handle,
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        resume_flags: if chip_id == native_metal_schema::ADRENO829_CHIP_ID
+            && std::env::var("NM_GPU_WAIT_HINT").as_deref() != Ok("0")
+        {
+            backend.params().flags
+        } else {
+            0
+        },
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         queue_id,
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -14743,6 +14753,31 @@ fn wait_spin_budget_ns() -> u64 {
         parse_wait_spin_budget_ns(val.as_deref())
     })
 }
+
+/// A completed client dependency, not the device retirement worker's wait.
+/// No device mutex, status-page update, resource retirement or retry here.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_note_compute_resume(dev: *mut NmV2Device, fence: u64) -> i32 {
+    guard_ffi(|| {
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        {
+            let Some(d) = (unsafe { dev.as_ref() }) else { return NM_V2_ERR_INVALID_ARG };
+            if let Some((connect, selector)) = d.wait_fence_handle {
+                if let Some(req) = backend_xnu_adreno::abi::NativeAdrenoAbiWaitFence::compute_resume(d.resume_flags, fence) {
+                    return match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+                        connect, selector, req.fence, req.timeout_ns,
+                    ) {
+                        Ok(()) => NM_V2_OK,
+                        Err(_) => NM_V2_ERR_FAULT,
+                    };
+                }
+            }
+        }
+        let _ = (dev, fence);
+        NM_V2_ERR_UNSUPPORTED
+    })
+}
+
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_wait_fence(

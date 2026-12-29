@@ -15506,6 +15506,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
     uint32_t _diagDispatchCount;
+    uint64_t _computeResumeFence;
     uint32_t _diagLastRpW;
     uint32_t _diagLastRpH;
     uint32_t _diagLastRpMrt;
@@ -31917,6 +31918,8 @@ static bool nm_v2_gpu_times_on(void) {
 
     NMV2_LOCK(self) {
         if (_wroteSurface) _surfaceFence = submittedFence ? submittedFence : lastAsyncSegFence;
+        if (_diagDispatchCount && !_diagDrawCount && !hasAnyPresent)
+            _computeResumeFence = submittedFence ? submittedFence : lastAsyncSegFence;
     }
 
     // From PR #74 ade6b0b, BSD-2-Clause-Patent: a capture write (linear non-swapchain IOSurface in WindowServer /
@@ -33314,10 +33317,27 @@ static bool nm_v2_gpu_times_on(void) {
         (void)nm_v2_wait_fence(st->_dev, surfaceFence, nm_v2_fence_wait_timeout_ns());
     }
 }
+// Notify the first actual consumer, outside the completion and queue locks.
+- (void)_noteComputeResume {
+    uint64_t fence;
+    NMV2_LOCK(self) {
+        if (!_computeResumeFence || _status != MTLCommandBufferStatusCompleted) return;
+        fence = _computeResumeFence;
+        _computeResumeFence = 0;
+    }
+    if (!_deviceState || !_deviceState->_dev || nm_v2_is_window_server_proc()) return;
+    // Bound extra calls on tiny synchronous jobs; a lease spans many such jobs.
+    static thread_local uint64_t lastNs = 0;
+    const uint64_t nowNs = nm_v2_uptime_ns();
+    if (lastNs && nowNs - lastNs < 2000000ULL) return;
+    lastNs = nowNs;
+    (void)nm_v2_note_compute_resume(_deviceState->_dev, fence);
+}
 - (void)waitUntilCompleted {
     NM_CPUPROF_SCOPE(kNmProfWaitComp);
     nm_v2_cpuprof_note_wait(2u, _diagDrawCount,
                             (_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u));
+    BOOL blocked = NO;
     [self _waitBegins];
     [self _ensureSubmittedIfOnSubmitQueue];
     NMV2DeviceState *st = nm_v2_state(_device);
@@ -33333,6 +33353,7 @@ static bool nm_v2_gpu_times_on(void) {
             break;
         }
         if (st && st->_dev && !onPresentQ && !reentrant) {
+            blocked = YES;
             uint8_t expected = 1u;
             if (_directWaitState.compare_exchange_strong(expected, 2u, std::memory_order_acq_rel)) {
                 const uint64_t dwFence = _directWaitFence;
@@ -33365,6 +33386,7 @@ static bool nm_v2_gpu_times_on(void) {
         _waitCondWaiters -= 1u;
     }
     [_waitCond unlock];
+    if (blocked) [self _noteComputeResume];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NM_CPUPROF_SCOPE(kNmProfBlitEnc);
@@ -33402,6 +33424,12 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
     NM_CPUPROF_SCOPE(kNmProfCompEnc);
+    if (tNMV2ActiveCompletedCB) {
+        // The drainer's scoped TLS pointer is live for the duration of this callback.
+        NMV2CommandBuffer *prior = (__bridge NMV2CommandBuffer *)tNMV2ActiveCompletedCB;
+        if (prior != self && prior->_deviceState == _deviceState) [prior _noteComputeResume];
+    }
+
     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
     enc->_cmdBuf = self;
     enc->_dispatchType = dispatchType;
