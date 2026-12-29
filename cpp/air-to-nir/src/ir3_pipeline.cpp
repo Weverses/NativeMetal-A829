@@ -7274,9 +7274,29 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     return true;
 }
 
+static bool can_move_fragment_demote(nir_shader *nir) {
+    // Demotion changes which lanes count as helpers. Keep lane observations,
+    // synchronization and externally visible writes in their original control flow.
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                auto *op = nir_instr_as_intrinsic(instr);
+                if (nir_intrinsic_writes_external_memory(op) || op->intrinsic == nir_intrinsic_barrier ||
+                    op->intrinsic == nir_intrinsic_is_helper_invocation ||
+                    op->intrinsic == nir_intrinsic_load_helper_invocation ||
+                    nir_intrinsic_has_semantic(op, NIR_INTRINSIC_SUBGROUP) ||
+                    nir_intrinsic_has_semantic(op, NIR_INTRINSIC_QUADGROUP))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 // The front-end passes for gen8: those its programs were tested with. The ones above were tuned on gen7;
 // NATIVE_METAL_AIR_GEN8_PASSES=1 takes them for gen8 as well (tuned_passes_on).
-bool run_plain_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+bool run_plain_frontend_nir_passes(nir_shader *nir, std::string &budget_err, bool try_demote) {
     nir_lower_atomics(nir, atomic_in_hardware); // The others become a loop around a compare-exchange
     promote_readonly_ssbo_can_reorder(nir, {false, true}, true);
     mark_readonly_global_loads(nir, {false, true});
@@ -7305,6 +7325,11 @@ bool run_plain_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     peephole_opts.limit = 16;
     peephole_opts.indirect_load_ok = true;
     peephole_opts.expensive_alu_ok = true;
+    static const bool allow_demote = [] {
+        const char *e = std::getenv("NM_AIR_NO_EARLY_DISCARD");
+        return !e || !*e || *e == '0';
+    }();
+    peephole_opts.discard_ok = try_demote && allow_demote && can_move_fragment_demote(nir);
 
     // Force unrolling of loops with indirect accesses to function-local arrays so nested tile
     // loops promote to SSA rather than lowering to relative GPR loads (`mov r_full, r<a0.x + K>`),
@@ -7391,6 +7416,16 @@ bool run_plain_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
 
     mark_readonly_global_loads(nir, {false, true});
     peel_global_const_offset(nir, false);
+
+    // Keep helper lanes for implicit derivatives. Mesa only hoists a demote_if
+    // whose condition can be computed without crossing an ordering dependency.
+    if (peephole_opts.discard_ok) nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    if (peephole_opts.discard_ok && nir_opt_move_discards_to_top(nir)) {
+        nir_opt_dce(nir);
+        nir_opt_cse(nir);
+        if (std::getenv("NM_AIR_LOG_EARLY_DISCARD"))
+            std::fprintf(stderr, "[NM-AIR] EARLY-DISCARD hoisted fn=%s\n", nir->info.name ? nir->info.name : "?");
+    }
 
     // Sink constants, copies, and UBO loads into their consuming basic blocks to shorten live
     // ranges and skip cold-branch loads before SSBO sub-16 lowering and ir3_finalize_nir.
@@ -13004,9 +13039,11 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
     std::string budget_err;
     bool used_shfl_deriv = false;
     const BufferReadPolicy policy{res.meta.buffers_no_alias, opts.alias_mode == 0};
+    const bool try_demote = chip_id == NM_AIR_CHIP_ADRENO_829 && entry.stage == AirStage::Fragment &&
+                            res.meta.uses_discard && !res.meta.uses_subgroups && !res.meta.has_imageblock_write;
     const bool frontend_ok = tuned ? run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
                                                              chip_id, &used_shfl_deriv, policy, opts.array_trees, res.meta.arrays_in_registers)
-                                   : run_plain_frontend_nir_passes(nir, budget_err);
+                                   : run_plain_frontend_nir_passes(nir, budget_err, try_demote);
     if (!frontend_ok) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
