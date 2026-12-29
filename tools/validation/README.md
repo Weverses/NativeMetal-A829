@@ -68,9 +68,14 @@ in `report.json` when judging clock changes or outliers.
 
 | Workload | Default policy and reference switch | What must happen |
 |---|---|---|
-| Depth | Early LRZ in a qualifying single-sample D32 MRT pass; `NATIVE_METAL_A829_LRZ_PREFIX=0` disables the prefix. | Both depth directions match readback. LRZ covers two visible and 32 hidden draws, then stops before feedback. |
+| Depth | Early LRZ in a qualifying single-sample D32 MRT pass with at most 16 KiB of command headers; `NATIVE_METAL_A829_LRZ_PREFIX=0` disables the prefix. | Both depth directions match readback. LRZ covers two visible and 32 hidden draws, then stops before feedback. |
 | Feedback | Reuse the immediately preceding full FastSync; `NATIVE_METAL_A829_FBD_REUSE=0` disables reuse. | Keep the barrier and final ME wait. All 7,168 standalone drains disappear without changing the 11,010,048 checked pixels. |
 | Compute | [Fetch-window selection](../nm-gpubench/tests/fetch_window.md); `NM_AIR_FETCH_WINDOW=0` disables the extra trial. | Only the long buffer kernel selects the wider window in the three-kernel workload. The texture, short buffer and high-residency filter controls keep the original schedule. |
+
+The ordinary tablet gate also checks that the 770-draw MRT workload stays on
+the original path. In trials that pass saw higher submit-to-completion p95
+without lower GPU time. The budget limits only the optional mixed-pass scan;
+it does not change LRZ eligibility for ordinary passes without feedback or barriers.
 
 Depth and feedback measure commit through completion; compute measures GPU time
 per dispatch. The ninth run of each workload records a [diagnostic trace](../pass_timeline.md)

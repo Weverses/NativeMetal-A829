@@ -3553,6 +3553,12 @@ void test_lrz_prefix(bool enabled) {
     check("D32 descriptor stencil", {descriptor, descriptor, fetch}, 2, sys);
     check("D32S8 stencil", {descriptor, descriptor, fetch}, 0, {.sysmem = true, .combined_stencil = true});
     check("fetch", {solid, readonly, fetch, solid}, 2, sys);
+    // Three commands per draw plus one viewport: 85 draws use exactly 16 KiB.
+    std::vector<TableDraw> budget(84, solid);
+    budget.push_back(fetch);
+    check("mixed pass at scan budget", budget, 84, sys);
+    budget.insert(budget.begin(), solid);
+    check("mixed pass over scan budget", budget, 0, sys);
     check("reverse", {reverse, reverse, fetch}, 2, sys, 0);
     check("barrier", {solid, solid, solid}, 2, {true, 2});
     check("early barrier", {solid, solid, solid, fetch}, 0, {true, 1});

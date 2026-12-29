@@ -20,10 +20,8 @@ static int run(id<MTLDevice> dev, bool prefix, bool reverse) {
         uint64_t (*lrzPasses)() = nullptr;
 #ifdef MTLCreateSystemDefaultDevice
         // The tablet validation harness supplies the handle of the isolated driver.
-        if (prefix) {
-            lrzPasses = (uint64_t (*)())dlsym(bundleLib, "nm_pm4_a8xx_get_a840_lrz_passes");
-            if (!lrzPasses) return 22;
-        }
+        lrzPasses = (uint64_t (*)())dlsym(bundleLib, "nm_pm4_a8xx_get_a840_lrz_passes");
+        if (!lrzPasses) return 22;
 #endif
         auto q = [dev newCommandQueue];
         NSString *src = @R"(
@@ -197,6 +195,10 @@ fragment F feed(half4 src [[color(1)]]) {return {half4(src.y,src.x,1.0h-src.z,sr
             if (lrzPasses) printf(" lrz=%llu/9", (unsigned long long)used);
             puts("");
             return wrong ? 1 : 0;
+        }
+        if (lrzPasses) {
+            printf("long MRT: lrz=%llu/9\n", (unsigned long long)used);
+            if (used) return 23;
         }
         printf("%dx%d mrt=%d draws=%d layers=%d steps=%d median=%.3f ms min=%.3f max=%.3f wrong=%d\n", w, h, mrt,
                draws, layers, steps, times[3], times.front(), times.back(), wrong);

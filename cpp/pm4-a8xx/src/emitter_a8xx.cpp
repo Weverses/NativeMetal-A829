@@ -1652,6 +1652,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // Stop at the first unproven operation, never resume, and require at least
     // one draw that could benefit from a previous draw's depth.
     auto lrz_prefix_end = [&](uint32_t begin, uint32_t end, uint32_t clear) {
+        // A second walk of a long mixed pass cost submit-tail latency on
+        // A829 without lowering GPU time. Limit this optional preflight to
+        // 16 KiB of command headers. Do not partially scan a longer pass.
+        constexpr uint32_t max_headers = (16u * 1024u) / sizeof(NmCommandRecord);
+        if (end - begin - 1u > max_headers) return UINT32_MAX;
         if (clear != 0u && clear != 0x3f800000u) return UINT32_MAX;
         bool bound = false, wrote = false;
         uint32_t prefix_end = UINT32_MAX;
