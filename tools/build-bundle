@@ -129,13 +129,13 @@ step_fetch() {
     done < manifests/bundle_downloads.txt
     local commit tree remote; commit=$(pin mesa_commit); tree=$(pin mesa_tree); [ ${#commit} = 40 ] && [ ${#tree} = 40 ] || die "no pin of Mesa in manifests/mesa_pin_a8xx.json"
     [ -d "$DL/mesa.git" ] || git init -q --bare "$DL/mesa.git"
-    if [ "$(git -C "$DL/mesa.git" rev-parse -q --verify "$commit^{tree}" 2> /dev/null || true)" != "$tree" ]; then
+    if [ "$(git --git-dir="$DL/mesa.git" rev-parse -q --verify "$commit^{tree}" 2> /dev/null || true)" != "$tree" ]; then
         for remote in ${MESA_REMOTE:-} $MESA_MIRRORS; do
-            git -C "$DL/mesa.git" fetch -q --depth 1 "$remote" "$commit" > "$OUT/logs/fetch-mesa.log" 2>&1 && break
+            git --git-dir="$DL/mesa.git" fetch -q --depth 1 "$remote" "$commit" > "$OUT/logs/fetch-mesa.log" 2>&1 && break
             echo "   $remote: $(tail -1 "$OUT/logs/fetch-mesa.log")" >&2
         done
-        [ "$(git -C "$DL/mesa.git" rev-parse -q --verify "$commit^{tree}" 2> /dev/null || true)" = "$tree" ] || die "Mesa $commit could not be downloaded, or it is not the pinned tree"
-        git -C "$DL/mesa.git" update-ref refs/heads/pin "$commit"; echo "   mesa $commit"
+        [ "$(git --git-dir="$DL/mesa.git" rev-parse -q --verify "$commit^{tree}" 2> /dev/null || true)" = "$tree" ] || die "Mesa $commit could not be downloaded, or it is not the pinned tree"
+        git --git-dir="$DL/mesa.git" update-ref refs/heads/pin "$commit"; echo "   mesa $commit"
     fi
 }
 
@@ -177,7 +177,7 @@ step_tools() {
 step_mesa() {
     need_mac; [ -x "$T/bin/meson" ] || die "the step tools comes first"
     local commit p l; commit=$(pin mesa_commit); rm -rf "$OUT/mesa" "$OUT/mesa-build"; mkdir "$OUT/mesa"
-    git -C "$DL/mesa.git" archive "$commit" | tar -xf - -C "$OUT/mesa"
+    git --git-dir="$DL/mesa.git" archive "$commit" | tar -xf - -C "$OUT/mesa"
     # Mesa asks git for its version; without a repository of its own it would find the one around it
     git init -q "$OUT/mesa"
     for p in patches/*.patch; do git -C "$OUT/mesa" apply "$ROOT/$p" || die "$p does not apply to Mesa $commit"; done
@@ -318,7 +318,7 @@ key() {
             rust) key tools; echo "$PAC_IMPORTS"; cat Cargo.toml Cargo.lock; git ls-files -s rust schema; git diff HEAD -- rust schema;;
             objects) key mesa; git ls-files -s cpp objc schema; git diff HEAD -- cpp objc schema;;
             link) key objects; key rust;;
-            bundle) key link; echo "$BUNDLE_ID";;
+            bundle) key link; source_id; echo "$BUNDLE_ID";;
         esac
     } | shasum -a 256 | cut -c1-16
 }
