@@ -2,16 +2,16 @@
 
 Use separate processes with the same bundle and an otherwise identical environment.
 `NM_AIR_FETCH_WINDOW=0` keeps Mesa's eight-fetch preference (default).
-`NM_AIR_FETCH_WINDOW=1` tries four on register-limited W64 programs below half
-residency. The scheduler defers additional producers; it never inserts a dependency
-or a wait. The compiler keeps a spill-free trial only if it gains a wave pair, adds
-at most one (sy), grows the expanded body by at most 1/32, and lowers
-`(instructions + sstall + systall) / max_waves`. This is a static filter.
-Check elapsed GPU time before enabling it more broadly.
+`NM_AIR_FETCH_WINDOW=1` tries ten on fetch-heavy W64 compute shaders.
+The scheduler changes only the priority of additional producers, not dependencies
+or required waits. The compiler keeps a spill-free trial only if it reduces all
+three: sync flags, estimated stalls and expanded instructions. Neither (sy) nor
+(ss) may increase. Wave residency cannot drop, and code blocks and branch stack
+cannot grow. This is a static filter; compare elapsed GPU time separately.
 
-`NM_IR3_TUNE=max=4` forces Mesa's four-fetch preference for comparison, bypassing
+`NM_IR3_TUNE=max=10` forces Mesa's ten-fetch preference for comparison, bypassing
 the automatic trial. The automatic policy has its own compiler revision suffix
-`-fetch-window`. To see individual accepted trials in a cold run, set
+`-fetch-window10`. To see individual accepted trials in a cold run, set
 `NATIVE_METAL_LOG_W128=1` and look for `FETCH-WINDOW`. Other fallbacks can still
 replace an intermediate program; inspect the final profile.
 
@@ -30,8 +30,9 @@ PYTHONPATH=tools/validation python3 -c 'from air import compile_test; from pathl
 
 The Mac-only export uses the runtime library serializer on macOS 26C5035r.
 The host check compares profiled, cold and warm machine code and reflection in a shared
-cache directory. Both 20-tap kernels should choose the forced variant; the 16-tap
-control should retain the baseline despite the forced variant's register saving.
+cache directory. The 20-tap buffer kernel should choose the forced variant.
+The texture version should reject an extra (ss); the 16-tap buffer control should
+retain the baseline because the shorter program saves no sync.
 
 ## GPU measurement
 

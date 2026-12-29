@@ -14363,41 +14363,41 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
     }
 
 #ifdef IR3_HAS_NM_FETCH_LIMIT
-    // A829 launches W64 waves in pairs from a file of 128 vec4 registers.
-    // Below half residency, try releasing vector results sooner. Use the
-    // exact same NIR, wave size and key, changing only the scheduling priority.
-    // Keep this bounded to one extra compile on fetch-heavy shaders.
-    const unsigned target = compiler->info->max_waves / 2u;
-    const unsigned fetch_limit = 4;
+    // The default scheduler starts deferring further fetches at eight.
+    // A slightly wider window can group independent reads under fewer
+    // waits. Try it only once, on the same NIR, wave size and shader key.
+    constexpr unsigned default_limit = 8;
+    constexpr unsigned trial_limit = 10;
     auto needs_safe_delay = [&](const ir3_shader_variant *variant) {
         return safe_delay_nir && ir3_bin_uses_relgpr_a0(variant->bin, variant->info.sizedwords);
     };
-    if (try_fetch && occ_tight_nir && !v->pvtmem_size && nm_waves(v) < target &&
-        v->info.instrs_per_cat[5] > fetch_limit && v->info.instrs_count <= kLargeOptimizedInstrs &&
-        unsigned(v->info.max_reg + 1) > compiler->reg_size_vec4 / (target / wave_step) &&
+    if (try_fetch && occ_tight_nir && !v->pvtmem_size && v->info.sy > 1 &&
+        v->info.instrs_per_cat[5] > default_limit && v->info.instrs_count <= kLargeOptimizedInstrs &&
         !needs_safe_delay(v)) {
         auto trial_opts = final_sh_opts;
-        trial_opts.nm_fetch_limit = fetch_limit;
+        trial_opts.nm_fetch_limit = trial_limit;
         auto *alt = ir3_shader_from_nir(compiler, occ_tight_nir, &trial_opts);
         occ_tight_nir = nullptr;
         auto *trial = alt ? ir3_shader_get_variant(alt, &key, false, opts.capture_disasm, nullptr, nullptr) : nullptr;
-        // Do not trade occupancy for serialized fetches. Allow one extra
-        // synchronization, but only if the estimated issue + wait cost
-        // per resident wave falls. Count repeats and inserted nops.
-        auto cost = [](const ir3_info &info) {
-            return uint64_t(info.instrs_count) + info.sstall + info.systall;
+        // More resident waves did not compensate for extra (sy) waits
+        // on A829. Require fewer syncs, lower estimated stalls AND fewer
+        // issue slots without increasing either kind of sync or losing
+        // residency. Count repeats and inserted nops.
+        auto fewer_waits = [](const ir3_info &a, const ir3_info &b) {
+            return a.sy <= b.sy && a.ss <= b.ss && (a.sy < b.sy || a.ss < b.ss) &&
+                   uint64_t(a.sstall) + a.systall < uint64_t(b.sstall) + b.systall;
         };
         if (trial && trial->bin && trial->info.size && trial->info.sizedwords &&
             !trial->pvtmem_size && !trial->info.double_threadsize && !needs_safe_delay(trial) &&
-            nm_waves(trial) >= nm_waves(v) + wave_step &&
-            trial->info.instrs_count <= v->info.instrs_count + v->info.instrs_count / 32 &&
-            trial->info.sy <= v->info.sy + 1 &&
-            cost(trial->info) * nm_waves(v) < cost(v->info) * nm_waves(trial)) {
+            nm_waves(trial) >= nm_waves(v) && trial->instrlen <= v->instrlen &&
+            ir3_shader_branchstack_hw(trial) <= ir3_shader_branchstack_hw(v) &&
+            trial->info.instrs_count < v->info.instrs_count && fewer_waits(trial->info, v->info)) {
             if (s_log_w128)
-                std::fprintf(stderr, "[NM-AIR] FETCH-WINDOW fn=%s fr=%d->%d waves=%d->%d instr=%u->%u sy=%u->%u\n",
-                             entry.func_name.c_str(), v->info.max_reg + 1, trial->info.max_reg + 1,
+                std::fprintf(stderr, "[NM-AIR] FETCH-WINDOW cap=%u fn=%s fr=%d->%d waves=%d->%d "
+                             "instr=%u->%u sy=%u->%u ss=%u->%u\n",
+                             trial_limit, entry.func_name.c_str(), v->info.max_reg + 1, trial->info.max_reg + 1,
                              v->info.max_waves, trial->info.max_waves, v->info.instrs_count,
-                             trial->info.instrs_count, v->info.sy, trial->info.sy);
+                             trial->info.instrs_count, v->info.sy, trial->info.sy, v->info.ss, trial->info.ss);
             ir3_shader_destroy(shader);
             shader = alt;
             v = trial;

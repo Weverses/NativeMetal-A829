@@ -581,7 +581,7 @@ const char *nm_air_compiler_revision(void) {
         if (const char *e = std::getenv("NM_AIR_FS_SALU"); e && !std::strcmp(e, "auto")) tag += "-fsauto2";
         if (env_off("NM_AIR_SMALL")) tag += "-nosmall";
         if (env_off("NM_AIR_SAMPLES")) tag += "-nosamples";
-        if (nm::air::fetch_window_on()) tag += "-fetch-window";
+        if (nm::air::fetch_window_on()) tag += "-fetch-window10";
         if (env_off("NM_AIR_SHUFFLE_GROUP")) tag += "-noshflgrp";
         if (env_off("NM_AIR_OPT_LSR")) tag += "-nolsr";
         if (env_off("NM_AIR_OPT_UNROLL4_RO_NOIF")) tag += "-nounr4";

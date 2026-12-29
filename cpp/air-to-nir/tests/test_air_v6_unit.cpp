@@ -1509,7 +1509,7 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     if (fetch && std::strcmp(fetch, "1") == 0) {
         const auto suffix = expected_rev.find("-a750r3-");
         if (suffix == std::string::npos) return false;
-        expected_rev.insert(suffix, "-fetch-window");
+        expected_rev.insert(suffix, "-fetch-window10");
     }
 #endif
     const char *comp_rev = nm_air_compiler_revision();

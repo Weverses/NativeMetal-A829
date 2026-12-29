@@ -43,7 +43,7 @@ kernel void buf_lags(device const float4* in [[buffer(0)]],
                      uint2 g [[thread_position_in_grid]]) {
     CORRELATE(20,in[((g.y+k)&p.y)*(p.x+1)+((g.x+j*7+k*13)&p.x)])
 }
-// A shorter neighborhood: a tighter schedule adds too many waits here.
+// A shorter neighborhood: the alternative saves instructions but no waits.
 kernel void buf_control(device const float4* in [[buffer(0)]],
                         device float4* out [[buffer(1)]], constant uint4& p [[buffer(2)]],
                         uint2 g [[thread_position_in_grid]]) {

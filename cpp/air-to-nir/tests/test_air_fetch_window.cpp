@@ -46,11 +46,11 @@ int main(int argc, char **argv) {
             continue;
         }
         setenv("NM_AIR_FETCH_WINDOW", mode == Base ? "0" : "1", 1);
-        if (mode == Forced) setenv("NM_IR3_TUNE", "max=4", 1);
+        if (mode == Forced) setenv("NM_IR3_TUNE", "max=10", 1);
         else unsetenv("NM_IR3_TUNE");
         NmAirCompiler *compiler = nullptr;
         CHECK(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_829, &compiler) == NM_AIR_OK);
-        CHECK((std::strstr(nm_air_compiler_revision(), "-fetch-window") != nullptr) == (mode == Auto));
+        CHECK((std::strstr(nm_air_compiler_revision(), "-fetch-window10") != nullptr) == (mode == Auto));
         for (unsigned i = 0; i < 3; ++i) {
             NmAirCompileRequest req{};
             req.metallib_bytes = lib.data();
@@ -82,15 +82,21 @@ int main(int argc, char **argv) {
         const auto &base = results->samples[Base][i], &chosen = results->samples[Auto][i];
         const auto &forced = results->samples[Forced][i];
         CHECK(!forced.same(base));
-        if (i < 2) {
-            CHECK(chosen.same(forced) && chosen.p.full_regs < base.p.full_regs);
-            CHECK(chosen.p.max_waves >= base.p.max_waves + 2 && chosen.p.sy <= base.p.sy + 1);
+        if (i == 1) {
+            CHECK(chosen.same(forced) && chosen.p.instructions < base.p.instructions);
+            CHECK(chosen.p.max_waves >= base.p.max_waves);
+            CHECK(chosen.p.sy <= base.p.sy && chosen.p.ss < base.p.ss);
         } else {
-            CHECK(chosen.same(base) && forced.p.sy > base.p.sy + 1);
+            // The texture candidate needs more (ss). The short buffer
+            // candidate cuts instructions but doesn't save a sync.
+            CHECK(chosen.same(base));
+            CHECK(i == 0 ? forced.p.ss > base.p.ss :
+                           forced.p.instructions < base.p.instructions &&
+                           forced.p.sy == base.p.sy && forced.p.ss == base.p.ss);
         }
-        std::printf("PASS %s registers=%u->%u waves=%u->%u instructions=%u->%u sy=%u->%u\n", names[i],
+        std::printf("PASS %s registers=%u->%u waves=%u->%u instructions=%u->%u sy=%u->%u ss=%u->%u\n", names[i],
                     base.p.full_regs, chosen.p.full_regs, base.p.max_waves, chosen.p.max_waves,
-                    base.p.instructions, chosen.p.instructions, base.p.sy, chosen.p.sy);
+                    base.p.instructions, chosen.p.instructions, base.p.sy, chosen.p.sy, base.p.ss, chosen.p.ss);
     }
     munmap(results, sizeof(Results));
 }
