@@ -11099,6 +11099,13 @@ nmv2_ios_root_unlocked:
             //   nmv2-commit offload_at=<nm_v2_commit_offload_ops> inline=<submitted by the thread that committed them>
             //               queued=<submitted by the submit thread>
             if (!nm_v2_is_window_server_proc() && (n == 64u || (n & 1023u) == 0u)) {
+                // Application counters, without profiling waits or per-draw logging.
+                if (self->_devInfo.chip_id == NM_ADRENO829_CHIP_ID) {
+                    NmPm4GenericClearStats clears{};
+                    nm_pm4_a8xx_get_generic_clear_stats(&clears);
+                    os_log(nm_v2_os_log(), "nmv2-app-clear submits=%u hw=%llu fallback=%llu", n,
+                           (unsigned long long)clears.hw_clears, (unsigned long long)clears.fallback_clears);
+                }
                 os_log(nm_v2_os_log(), "nmv2-commit offload_at=%u inline=%llu queued=%llu", nm_v2_commit_offload_ops(NO),
                        (unsigned long long)self->_diagInlineSubmitCount.load(std::memory_order_relaxed),
                        (unsigned long long)self->_diagQueuedSubmitCount.load(std::memory_order_relaxed));

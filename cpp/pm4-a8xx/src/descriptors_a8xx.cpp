@@ -218,7 +218,10 @@ NmEmitStatus nm_a829_pack_tiled_rgba8(const NmA740TextureDescParams *p, const ui
         const auto st = nm_a740_compute_tiled63_mip_layout_ex(p->width, p->height, p->pixel_format,
                                                                p->mip_levels, 1, p->stride_bytes, &chain);
         if (st != NM_EMIT_OK) return st;
-        if (p->array_pitch_bytes != chain.layer_size_bytes) return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        // A level-range view has a rebased VA and a shorter chain but
+        // retains its parent's layer spacing. It still needs TILE_ALL.
+        if ((p->array_pitch_bytes & 4095u) || p->array_pitch_bytes < chain.layer_size_bytes)
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
     } else {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }

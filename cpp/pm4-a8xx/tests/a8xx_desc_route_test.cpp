@@ -155,6 +155,18 @@ static void test_a829_sampled_layouts() {
     CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) == NM_EMIT_OK &&
           (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) && (words[6] >> 28) == 9 &&
           (words[7] & A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK) == 347, "A829 tiled levels");
+    // A sub-range keeps the parent's array pitch, even when its base is level one.
+    auto view = tex2d(NM_FMT_RGBA8_UNORM, 256, 256, 4, p.gpu_va + 1048576);
+    tiled(view, 1);
+    view.mip_levels = 9;
+    view.array_pitch_bytes = p.array_pitch_bytes;
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &view, words) == NM_EMIT_OK &&
+          (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL) && (words[6] >> 28) == 8, "A829 mip view");
+    view = tex2d(NM_FMT_RGBA8_UNORM, 8, 8, 4, p.gpu_va + 1404928);
+    tiled(view, 1);
+    view.array_pitch_bytes = p.array_pitch_bytes;
+    CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &view, words) == NM_EMIT_OK &&
+          (words[4] & A8XX_TEX_MEMOBJ_4_TILE_ALL), "narrow single-level view stays tiled");
     p.mip_levels = 11;
     CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO829_CHIP_ID, &p, words) != NM_EMIT_OK, "excess levels");
     p.mip_levels = 10;

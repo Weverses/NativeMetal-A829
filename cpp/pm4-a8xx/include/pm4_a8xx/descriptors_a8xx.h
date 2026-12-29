@@ -105,7 +105,9 @@ static inline NmEmitStatus nm_chip_pack_texture_descriptor_ex(uint32_t chip_id, 
                                                               uint32_t out_dwords[16]) {
     if (chip_id == NM_ADRENO829_CHIP_ID && params && params->layout == NM_LAYOUT_TILED_6_3 &&
         params->pixel_format == NM_FMT_RGBA8_UNORM &&
-        (params->tex_type == NM_A740_TEX_3D || params->mip_levels > 1u)) {
+        (params->tex_type == NM_A740_TEX_3D || params->mip_levels > 1u ||
+         (params->tex_type == NM_A740_TEX_2D && params->sample_count == 1 && params->width < 16u &&
+          params->depth_or_layers == 1 && params->array_pitch_bytes))) {
         return nm_a829_pack_tiled_rgba8(params, swizzle_rgba, min_lod_clamp, out_dwords);
     }
     return nm_chip_is_gen8(chip_id)
