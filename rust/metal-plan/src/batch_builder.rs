@@ -642,6 +642,7 @@ enum PlannedOp {
         flush_cache: bool,
         invalidate_cache: bool,
         fb_fetch_only: bool,
+        automatic_fb_fetch: bool,
         cs_scope_hint: u8,
         cs_tex_scope: bool,
         src_stages: u32,
@@ -1201,6 +1202,7 @@ impl CommandPlan {
                 flush_cache: true,
                 invalidate_cache: true,
                 fb_fetch_only: false,
+                automatic_fb_fetch: false,
                 cs_scope_hint: 0,
                 cs_tex_scope: false,
                 src_stages: 0,
@@ -3673,6 +3675,22 @@ impl CommandPlan {
         });
     }
 
+    /// Only for the barrier inserted by the encoder's draw bundle. A user-requested
+    /// render-target barrier has the same scope but must never inherit this provenance.
+    pub fn draw_bundle_fb_fetch_barrier(&mut self) {
+        self.ops.push(PlannedOp::ExplicitBarrier {
+            flush_cache: true,
+            invalidate_cache: true,
+            fb_fetch_only: true,
+            automatic_fb_fetch: true,
+            cs_scope_hint: 0,
+            cs_tex_scope: false,
+            src_stages: 0,
+            dst_stages: 0,
+            res_hints: 0,
+        });
+    }
+
     pub fn explicit_barrier(&mut self, flush_cache: bool, invalidate_cache: bool) {
         self.explicit_barrier_ex(flush_cache, invalidate_cache, false);
     }
@@ -3713,6 +3731,7 @@ impl CommandPlan {
             flush_cache,
             invalidate_cache,
             fb_fetch_only,
+            automatic_fb_fetch: false,
             cs_scope_hint: if cs_buf_only { 1 } else { 0 },
             cs_tex_scope,
             src_stages: 0,
@@ -3733,6 +3752,7 @@ impl CommandPlan {
             flush_cache,
             invalidate_cache,
             fb_fetch_only: false,
+            automatic_fb_fetch: false,
             cs_scope_hint: 0,
             cs_tex_scope: false,
             src_stages,
@@ -3752,6 +3772,7 @@ impl CommandPlan {
             flush_cache,
             invalidate_cache,
             fb_fetch_only,
+            automatic_fb_fetch: false,
             cs_scope_hint,
             cs_tex_scope: false,
             src_stages: 0,
@@ -9668,6 +9689,7 @@ impl CommandPlan {
                     flush_cache,
                     invalidate_cache,
                     fb_fetch_only,
+                    automatic_fb_fetch,
                     cs_scope_hint,
                     cs_tex_scope,
                     src_stages,
@@ -9734,7 +9756,14 @@ impl CommandPlan {
                             0,
                         ]
                     } else if fb_fetch_only || !gen8 {
-                        [u64::from(fb_fetch_only), 0, 0, 0, 0]
+                        // Only this standalone command carries the provenance bit. Hoisted,
+                        // merged and explicit barriers leave word 3 zero on every chip.
+                        // Reject known shader writes and aliases. The emitter must still
+                        // check reflection and actual attachment overlap before any elision.
+                        let automatic = automatic_fb_fetch && cur_pass_id != 0
+                            && self.chip_id == native_metal_schema::ADRENO829_CHIP_ID
+                            && !has_pass_flag(pass_flags, cur_pass_id, PASS_FLAG_UAV_WRITES | PASS_FLAG_SELF_FEEDBACK);
+                        [u64::from(fb_fetch_only), 0, 0, u64::from(automatic), 0]
                     } else {
                         // Untracked explicit memoryBarrierWithScope/Resources (no
                         // HazardTracker proof for the specific resource): tag bit 5
@@ -14377,6 +14406,36 @@ mod occlusion_query_tests {
             .iter()
             .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
         assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
+    }
+
+    #[test]
+    fn only_a829_draw_bundle_barriers_carry_fetch_provenance() {
+        use native_metal_schema::{ADRENO829_CHIP_ID, ADRENO840_CHIP_ID};
+        for (chip, extra, marker) in [
+            (ADRENO829_CHIP_ID, 0, 1), (ADRENO840_CHIP_ID, 0, 0), (0, 0, 0),
+            (ADRENO829_CHIP_ID, ACCESS_WRITE, 0), (ADRENO829_CHIP_ID, ACCESS_READ, 0),
+        ] {
+            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+            let rt = reg_rt(&mut reg, 1);
+            let mut plan = CommandPlan::new(30, BackendKind::XnuAdreno, 0, 0);
+            plan.set_chip_id(chip);
+            let rp = RenderPassDescriptor::sysmem_single_color(rt, 256, 256, LoadAction::Load, [0; 4]);
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            if extra == ACCESS_WRITE {
+                plan.use_resource(reg_buf(&mut reg, 2, 4096), ACCESS_WRITE);
+            } else if extra == ACCESS_READ {
+                plan.use_resource(rt, ACCESS_READ);
+            }
+            plan.explicit_barrier_ex(true, true, true);
+            plan.draw_bundle_fb_fetch_barrier();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan.freeze_to_batch_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+            let (cmds, _) = decode_batch(&frozen.batch_bytes);
+            let barriers: Vec<_> = cmds.iter().filter(|c| c.opcode == CommandOpcode::Barrier as u16 && c.inline_args[0] == 1)
+                .map(|c| c.inline_args).collect();
+            assert_eq!(barriers, [[1, 0, 0, 0, 0], [1, 0, 0, marker, 0]]);
+        }
     }
 
     #[test]

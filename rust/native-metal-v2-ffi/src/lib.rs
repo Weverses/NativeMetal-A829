@@ -11532,7 +11532,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 }
             }
             if (f & NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER) != 0 {
-                p.explicit_barrier_ex(true, true, true);
+                p.draw_bundle_fb_fetch_barrier();
             }
             if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 {
                 if p.draw_primitives_in_rect(
