@@ -1646,69 +1646,62 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         }
         return mask;
     };
-    // Only the forward, direct-render prefix can use this table. Before the first
-    // barrier/fetch we know the sole change to depth is a monotone raster write.
-    // A rejected fragment cannot have observable shader or stencil side effects.
-    // Stop at the first unproven operation, never resume, and require at least
-    // one draw that could benefit from a previous draw's depth.
-    auto lrz_prefix_end = [&](uint32_t begin, uint32_t end, uint32_t clear) {
-        // A second walk of a long mixed pass cost submit-tail latency on
-        // A829 without lowering GPU time. Limit this optional preflight to
-        // 16 KiB of command headers. Do not partially scan a longer pass.
-        constexpr uint32_t max_headers = (16u * 1024u) / sizeof(NmCommandRecord);
-        if (end - begin - 1u > max_headers) return UINT32_MAX;
-        if (clear != 0u && clear != 0x3f800000u) return UINT32_MAX;
-        bool bound = false, wrote = false;
-        uint32_t prefix_end = UINT32_MAX;
+    // Fold the monotone-depth proof into the mandatory pass budgeting walk. Once
+    // an operation cannot be proved safe, the last covered draw is final.
+    struct LrzPrefix {
         NmDepthStencilPayload ds{};
-        for (uint32_t j = begin + 1u; j < end; ++j) {
-            const auto &c = commands[j];
-            switch (c.opcode) {
-            case NM_CMD_BIND_RENDER_PIPELINE: {
-                const auto &p = bound_pipeline(c);
-                constexpr uint32_t unsafe = NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_FS_HAS_KILL |
-                                            NM_LINK_FLAG_SAMPLE_SHADING | NM_LINK_FLAG_POST_DEPTH_COVERAGE;
-                if (!p.has_ext2 || (p.pl.fs_flags & 0xff00u) || !(p.link.flags & NM_LINK_FLAG_FS_NO_SIDE_EFFECTS) ||
-                    (p.link.flags & unsafe) || p.mrt.fs_depth_regid != 0xfcu || p.mrt.fs_smask_regid != 0xfcu ||
-                    p.link.fs_stencilref_regid != 0xfcu || p.ext2.masked_samples ||
-                    (p.ext2.ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_RASTER_DISCARD)))
-                    return prefix_end;
-                bound = true;
-                break;
-            }
-            case NM_CMD_SET_DEPTH_STENCIL_STATE:
-                if (c.payload_bytes < sizeof(ds)) return prefix_end;
-                std::memcpy(&ds, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(ds));
-                break;
-            case NM_CMD_DRAW_PRIMITIVES:
-            case NM_CMD_DRAW_INDEXED_PRIMITIVES:
-            case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
-            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
-                const auto cmp = ds.depth_compare_func;
-                const bool same_dir = clear == 0u ? (cmp == NM_COMPARE_GREATER || cmp == NM_COMPARE_GREATER_EQUAL)
-                                                  : (cmp == NM_COMPARE_LESS || cmp == NM_COMPARE_LESS_EQUAL);
-                // The caller excludes every stencil plane. As in SET_DEPTH_STENCIL_STATE,
-                // Metal's descriptor stencil_enable is then masked off before reaching RB.
-                if (!bound || !ds.depth_test_enable || !same_dir) return prefix_end;
-                if (wrote) prefix_end = j + 1u;
-                wrote |= ds.depth_write_enable != 0u;
-                break;
-            }
-            case NM_CMD_NOP:
-            case NM_CMD_SET_VIEWPORT_SCISSOR:
-            case NM_CMD_SET_VERTEX_BUFFERS:
-            case NM_CMD_SET_BLEND_COLOR:
-            case NM_CMD_SET_GRAPHICS_CONSTANTS:
-            case NM_CMD_SET_GRAPHICS_BINDLESS:
-            case NM_CMD_SET_SHADER_UBO:
-            case NM_CMD_SET_FS_PREFETCH:
-            case NM_CMD_SET_DEPTH_BIAS:
-                break;
-            default: // Includes every barrier, fence and visibility operation.
-                return prefix_end;
-            }
+        uint32_t end = UINT32_MAX, indexed = 0;
+        bool bound = false, wrote = false;
+    };
+    auto extend_lrz_prefix = [&](LrzPrefix &scan, uint32_t j, uint32_t clear) {
+        const auto &c = commands[j];
+        switch (c.opcode) {
+        case NM_CMD_BIND_RENDER_PIPELINE: {
+            const auto &p = bound_pipeline(c);
+            constexpr uint32_t unsafe = NM_LINK_FLAG_FORCE_LATE_Z | NM_LINK_FLAG_FS_HAS_KILL |
+                                        NM_LINK_FLAG_SAMPLE_SHADING | NM_LINK_FLAG_POST_DEPTH_COVERAGE;
+            if (!p.has_ext2 || (p.pl.fs_flags & 0xff00u) || !(p.link.flags & NM_LINK_FLAG_FS_NO_SIDE_EFFECTS) ||
+                (p.link.flags & unsafe) || p.mrt.fs_depth_regid != 0xfcu || p.mrt.fs_smask_regid != 0xfcu ||
+                p.link.fs_stencilref_regid != 0xfcu || p.ext2.masked_samples ||
+                (p.ext2.ext2_flags & (NM_EXT2_FLAG_ALPHA_TO_COVERAGE | NM_EXT2_FLAG_RASTER_DISCARD)))
+                return false;
+            scan.bound = true;
+            break;
         }
-        return prefix_end;
+        case NM_CMD_SET_DEPTH_STENCIL_STATE:
+            if (c.payload_bytes < sizeof(scan.ds)) return false;
+            std::memcpy(&scan.ds, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(scan.ds));
+            break;
+        case NM_CMD_DRAW_PRIMITIVES:
+        case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+        case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+        case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
+            const auto cmp = scan.ds.depth_compare_func;
+            const bool same_dir = clear == 0u ? (cmp == NM_COMPARE_GREATER || cmp == NM_COMPARE_GREATER_EQUAL)
+                                              : (cmp == NM_COMPARE_LESS || cmp == NM_COMPARE_LESS_EQUAL);
+            // The caller excludes every stencil plane. As in SET_DEPTH_STENCIL_STATE,
+            // Metal's descriptor stencil_enable is then masked off before reaching RB.
+            if (!scan.bound || !scan.ds.depth_test_enable || !same_dir) return false;
+            if (scan.wrote) scan.end = j + 1u;
+            if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)
+                ++scan.indexed;
+            scan.wrote |= scan.ds.depth_write_enable != 0u;
+            break;
+        }
+        case NM_CMD_NOP:
+        case NM_CMD_SET_VIEWPORT_SCISSOR:
+        case NM_CMD_SET_VERTEX_BUFFERS:
+        case NM_CMD_SET_BLEND_COLOR:
+        case NM_CMD_SET_GRAPHICS_CONSTANTS:
+        case NM_CMD_SET_GRAPHICS_BINDLESS:
+        case NM_CMD_SET_SHADER_UBO:
+        case NM_CMD_SET_FS_PREFETCH:
+        case NM_CMD_SET_DEPTH_BIAS:
+            break;
+        default: // Includes every barrier, fence and visibility operation.
+            return false;
+        }
+        return true;
     };
     uint32_t active_sysmem_resolve_mask = 0u;
     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
@@ -5510,26 +5503,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }();
                     bool sys_has_any_barrier = false;
                     {
-                        uint32_t sys_end = hdr.command_count;
+                        uint32_t sys_end = hdr.command_count, sys_fb_mask = 0u, sys_draws = 0u;
+                        bool sys_has_fb_fetch_barrier = false;
                         for (uint32_t j = ci + 1u; j < hdr.command_count; ++j) {
-                            if (commands[j].opcode == NM_CMD_BEGIN_PASS) break;
-                            if (commands[j].opcode == NM_CMD_END_PASS &&
-                                static_cast<uint32_t>(commands[j].inline_args[0]) == pass_id) {
+                            const auto &op = commands[j];
+                            if (op.opcode == NM_CMD_BEGIN_PASS) break;
+                            if (op.opcode == NM_CMD_END_PASS && static_cast<uint32_t>(op.inline_args[0]) == pass_id) {
                                 sys_end = j;
                                 break;
                             }
+                            if (op.opcode == NM_CMD_BARRIER) {
+                                sys_has_any_barrier = true;
+                                sys_has_fb_fetch_barrier |= op.inline_args[0] == 1ULL && op.inline_args[1] == 0ULL;
+                            } else if (op.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+                                sys_fb_mask |= bind_fb_fetch_mask(op);
+                            } else if (op.opcode == NM_CMD_DRAW_PRIMITIVES || op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                                       op.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                ++sys_draws;
+                            }
                         }
                         if (sys_end < hdr.command_count) {
-                            bool sys_has_fb_fetch_barrier = false;
-                            for (uint32_t j = ci + 1u; j < sys_end; ++j) {
-                                if (commands[j].opcode == NM_CMD_BARRIER) {
-                                    sys_has_any_barrier = true;
-                                    if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
-                                        sys_has_fb_fetch_barrier = true;
-                                    }
-                                }
-                            }
-                            const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
                             // SINGLE_PRIM_MODE governs colour feedback, not ordinary depth/stencil
                             // testing. In a deferred pass only a draw reading its own outputs needs
                             // inter-primitive ordering. Every reading draw still needs CCU/UCHE
@@ -5592,7 +5585,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // A scoped fetch pass starts with the normal sysmem raster mode.
                             // Never run LRZ under pass-wide feedback ordering or a scheduled replay.
                             const auto &depth = rp.depth_stencil;
-                            if (sLrzPrefix && !sDisableLrz && limits.chip_id == NM_ADRENO829_CHIP_ID &&
+                            // Large command streams need evidence of geometry work to amortize
+                            // LRZ setup. Skip small surfaces and non-indexed UI batches; count
+                            // only indexed draws in the proven prefix, never in the suffix.
+                            constexpr auto ccu = nm::a8xx_ccu_config(NM_ADRENO829_CHIP_ID, false);
+                            constexpr auto depth_cache = ccu.color_ccu_offset - ccu.depth_ccu_offset;
+                            const bool compact = sys_end - ci - 1u <= (16u * 1024u) / sizeof(NmCommandRecord);
+                            LrzPrefix prefix;
+                            bool inspecting = sLrzPrefix && !sDisableLrz && limits.chip_id == NM_ADRENO829_CHIP_ID &&
                                 limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u &&
                                 (scope_fetch || (!sys_fb_raster_order && sys_has_any_barrier)) &&
                                 rp.color_count > 1u && rp.has_depth_stencil && !scheduled_end &&
@@ -5600,19 +5600,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 rp.sample_count <= 1u && rp.reserved <= 1u && !need_msaa_gmem_clear_prepass &&
                                 depth.va && depth.pixel_format == NM_FMT_DEPTH32_FLOAT &&
                                 depth.load_action == NM_LOAD_ACTION_CLEAR &&
-                                depth.width == rp.render_width && depth.height == rp.render_height) {
-                                cur_pass_state.lrz_prefix_end =
-                                    lrz_prefix_end(ci, sys_end, depth.clear_value[0]);
-                            }
+                                depth.width == rp.render_width && depth.height == rp.render_height &&
+                                (depth.clear_value[0] == 0u || depth.clear_value[0] == 0x3f800000u) &&
+                                (compact || uint64_t(depth.width) * depth.height >= 8u * depth_cache / sizeof(float));
                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) * pass_layer_count(rp) +
                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
-                            if (cur_pass_state.lrz_prefix_end != UINT32_MAX) est_dw += 6u;
+                            auto budget_command = [&](uint32_t j) {
+                                est_dw += estimate_inner_cmd_dwords(j);
+                                if (inspecting) inspecting = extend_lrz_prefix(prefix, j, depth.clear_value[0]);
+                            };
                             PassTokenList unseen_bos;
                             uint32_t pass_relocs = 0u;
                             if (limits.skip_reloc_tables) {
                                 for (uint32_t j = ci + 1u; j < sys_end; ++j) {
-                                    est_dw += estimate_inner_cmd_dwords(j);
+                                    budget_command(j);
                                 }
                             } else {
                                 auto note_unseen = [&](const NmResourceToken &tok) {
@@ -5621,7 +5623,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 };
                                 for (uint32_t j = ci; j <= sys_end; ++j) {
                                     if (j > ci && j < sys_end) {
-                                        est_dw += estimate_inner_cmd_dwords(j);
+                                        budget_command(j);
                                     }
                                     const auto &c = commands[j];
                                     for (uint32_t r = 0; r < c.resource_count; ++r) {
@@ -5636,30 +5638,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     note_unseen(limits.oq_scratch_token);
                                 }
                             }
-                            if (!cur_pass_oq.slots.empty()) {
-                                for (uint32_t j = ci + 1u; j < sys_end; ++j) {
-                                    const uint16_t dop = commands[j].opcode;
-                                    if (dop == NM_CMD_DRAW_PRIMITIVES ||
-                                        dop == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
-                                        dop == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
-                                        dop == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
-                                        est_dw += 8ULL;
-                                    }
-                                }
+                            if (prefix.end != UINT32_MAX && (compact || prefix.indexed >= 8u)) {
+                                cur_pass_state.lrz_prefix_end = prefix.end;
+                                est_dw += 6u;
                             }
-                            // Room for the framebuffer-fetch drain before every draw of an A840
-                            // pass that may get one (mode 1 drains only after a reading bind; counted for all).
-                            if (nm_chip_is_a8xx_gen2(limits.chip_id) && fbd_mode != 0u && sys_fb_raster_order) {
-                                for (uint32_t j = ci + 1u; j < sys_end; ++j) {
-                                    const uint16_t dop = commands[j].opcode;
-                                    if (dop == NM_CMD_DRAW_PRIMITIVES ||
-                                        dop == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
-                                        dop == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
-                                        dop == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
-                                        est_dw += IbWriter::kA840FbFeedbackDrainDwords;
-                                    }
-                                }
-                            }
+                            if (!cur_pass_oq.slots.empty()) est_dw += uint64_t(sys_draws) * 8u;
+                            if (nm_chip_is_a8xx_gen2(limits.chip_id) && fbd_mode != 0u && sys_fb_raster_order)
+                                est_dw += uint64_t(sys_draws) * IbWriter::kA840FbFeedbackDrainDwords;
                             if (t_prof.armed && t_prof.measure_setup) est_dw += 6u;
                             if (scope_fetch) est_dw += uint64_t(sys_end - ci) * order_transition_dw;
                             if (scheduled_end) {

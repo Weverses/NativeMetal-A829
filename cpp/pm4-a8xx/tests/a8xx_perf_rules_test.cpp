@@ -1994,6 +1994,7 @@ struct TablePass {
     bool sysmem = false;
     uint32_t barrier_before = UINT32_MAX;
     bool raster_feedback = false, depth_load = false, combined_stencil = false;
+    bool indexed = false;
 };
 std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear, TablePass pass = {}) {
     constexpr uint32_t W = 3392, H = 2400;
@@ -2009,6 +2010,8 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
         make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
     };
     ress[2].layout = NM_LAYOUT_TILED_6_3;
+    constexpr uint64_t indices = 0x140000000ULL;
+    if (pass.indexed) ress.push_back(make_res(6, NM_RES_BUFFER, indices, 4096));
     std::vector<uint8_t> payload;
     auto push = [&](const void *v, size_t n) {
         const uint32_t off = static_cast<uint32_t>(payload.size());
@@ -2130,6 +2133,17 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float
             ds.stencil_read_write_mask = 0xFFFFFFFFu;
         }
         cmd(NM_CMD_SET_DEPTH_STENCIL_STATE, push(&ds, sizeof(ds)), sizeof(ds));
+        if (pass.indexed) {
+            auto &idx = cmd(NM_CMD_DRAW_INDEXED_PRIMITIVES, 0, 0);
+            idx.inline_args[0] = indices;
+            idx.inline_args[1] = NM_PRIM_TRIANGLE_STRIP;
+            idx.inline_args[2] = (1ULL << 32u) | 4u;
+            idx.inline_args[4] = 8u;
+            idx.resource_start = 5;
+            idx.resource_count = 1;
+            rels.push_back({static_cast<uint32_t>(cmds.size() - 1), 5, 0, indices, 1, 0});
+            continue;
+        }
         NmCommandRecord &c = cmd(NM_CMD_DRAW_PRIMITIVES, 0, 0);
         c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
         c.inline_args[1] = 0ULL | (4ULL << 32);
@@ -3558,7 +3572,11 @@ void test_lrz_prefix(bool enabled) {
     budget.push_back(fetch);
     check("mixed pass at scan budget", budget, 84, sys);
     budget.insert(budget.begin(), solid);
-    check("mixed pass over scan budget", budget, 0, sys);
+    check("long non-indexed", budget, 0, sys);
+    budget.insert(budget.begin(), 300, solid);
+    check("long indexed", budget, 385, {.sysmem = true, .indexed = true});
+    check("long indexed early barrier", budget, 0, {.sysmem = true, .barrier_before = 7, .indexed = true});
+    check("long indexed mid barrier", budget, 120, {.sysmem = true, .barrier_before = 120, .indexed = true});
     check("reverse", {reverse, reverse, fetch}, 2, sys, 0);
     check("barrier", {solid, solid, solid}, 2, {true, 2});
     check("early barrier", {solid, solid, solid, fetch}, 0, {true, 1});
