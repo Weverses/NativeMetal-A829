@@ -52,36 +52,47 @@ memory study included three other libraries; do not compare its peak directly to
 
 ## Isolate a rendering or scheduling change
 
-After the tablet gate, run the focused A829 checks with the same board and build:
+Use the short A829 suite during development. It uses the same board, SSH
+connection and temporary staging area as the tablet gate. Run the full gate
+separately before promoting a build.
 
 ```sh
 tools/validate tuning build/out --out build/runs/tuning
 ```
 
-Each workload runs in separate processes, in ABBA then BAAB order. A disables the
-change and B enables it on the **same signed driver**. The other two changes stay
-off. This is not a comparison of two releases. The runner forces system memory,
-disables the shader caches and NPU offload, verifies the loaded bundle and checks
-the output before recording times. Each metric compares the median of four run
-medians per mode. A negative change means less time. Keep the individual samples
-in `report.json` when judging clock changes or outliers.
+The runner checks eight adjacent 4 KiB uploads, crossing reads, subsequent
+overwrites and a whole-buffer readback. It checks Tier-2 argument-buffer
+constants in two processes (`NM_AIR_CONST_WINDOWS=0` and `1`), with early exits,
+zero and nonzero loop trips and a dynamic byte offset. For compiler-side
+negative cases and cold/warm cache separation on the host use
+`python3 tools/nm-gpubench/tests/check_constant_window.py build/out`.
 
-| Workload | Default policy and reference switch | What must happen |
+Each timed workload uses one ABBA sequence in separate processes. A disables
+the change and B enables it on the **same signed driver**. Other timed switches
+stay off. The runner forces system memory, disables shader caches and NPU
+offload, checks the loaded bundle and verifies output. Compare the two run
+medians per mode. A negative time delta means less time. A short pair screens
+for regressions; inspect the individual samples in `report.json` before drawing
+conclusions from a small difference.
+
+| Workload | Switch (0 disables) | What must happen |
 |---|---|---|
-| Depth | Early LRZ in a qualifying single-sample D32 MRT pass with at most 16 KiB of command headers; `NATIVE_METAL_A829_LRZ_PREFIX=0` disables the prefix. | Both depth directions match readback. LRZ covers two visible and 32 hidden draws, then stops before feedback. |
-| Feedback | Reuse the immediately preceding full FastSync; `NATIVE_METAL_A829_FBD_REUSE=0` disables reuse. | Keep the barrier and final ME wait. All 7,168 standalone drains disappear without changing the 11,010,048 checked pixels. |
-| Compute | [Fetch-window selection](../nm-gpubench/tests/fetch_window.md); `NM_AIR_FETCH_WINDOW=0` disables the extra trial. | Only the long buffer kernel selects the wider window in the three-kernel workload. The texture, short buffer and high-residency filter controls keep the original schedule. |
+| Small and indexed depth | `NATIVE_METAL_A829_LRZ_PREFIX` | For either depth direction, LRZ covers two visible draws and 32 or 128 occluded draws. It stops before four feedback draws. |
+| Six-target feedback | `NATIVE_METAL_A829_FBD_REUSE` | 7,168 standalone drains disappear. The 255 repeat reads per frame save 3,570 additional FastSync operations. Keep the first dependency, all self-feedback and explicit Metal barriers. Check 11,010,048 pixels. |
+| Fetch scheduling | [`NM_AIR_FETCH_WINDOW`](../nm-gpubench/tests/fetch_window.md) | Only the long buffer kernel selects the wider window. Texture, short buffer and high-residency filters retain the original schedule. |
+| Half selection | `NM_AIR_HALF_SELECT` | Select half lanes before the single FP32 widening, leaving FP32 arithmetic intact. Match all four channels in the lane, branch and shared-value controls. |
 
-The ordinary tablet gate also checks that the 770-draw MRT workload stays on
-the original path. In trials that pass saw higher submit-to-completion p95
-without lower GPU time. The budget limits only the optional mixed-pass scan;
-it does not change LRZ eligibility for ordinary passes without feedback or barriers.
+The optional monotone-depth proof shares the mandatory command-budget walk.
+For mixed passes larger than 16 KiB of command headers, require a large depth
+surface and at least eight direct indexed mesh draws within the proven prefix.
+Long fullscreen-quad passes showed no consistent benefit. The ordinary tablet
+gate checks that its non-indexed 770-draw workload stays on the original path.
 
-Depth and feedback measure commit through completion; compute measures GPU time
-per dispatch. The ninth run of each workload records a [diagnostic trace](../pass_timeline.md)
-outside the timing samples. Inspect the resulting `.timeline` and `.csv` for setup,
-LRZ, barriers, draw counts and compute variants. A passing run validates paths and
-outputs, not a minimum speedup or a game score.
+Depth and feedback time commit through completion. Compute measures GPU time
+per dispatch. The fifth process for each workload records a [diagnostic trace](../pass_timeline.md)
+outside the timing samples. The CSV counts logical barriers, whereas the
+feedback probe counts FastSync calls actually emitted. Passing these checks
+establishes coverage and correctness, not a minimum speedup or a game score.
 
 ## Decide whether a change helped
 
