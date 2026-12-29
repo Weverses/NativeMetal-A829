@@ -8408,10 +8408,28 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
     }
 }
 
-// The last steps before ir3 takes a shader over. Each candidate of the retries needs them too.
-void finish_nir_for_ir3(nir_shader *nir) {
-    mark_nonuniform_bindless_accesses(nir);
-    round_half_conversions(nir);
+// Select the original half bit patterns, then widen the chosen lane once.
+// The loads and the select remain in place. The converted value is still
+// FP32, with exactly the conversion controls of either original arm.
+bool select_before_widening(nir_builder *b, nir_alu_instr *sel, void *) {
+    if (sel->op != nir_op_bcsel || sel->def.bit_size != 32 || sel->def.num_components != 1) return false;
+    auto half_source = [sel](const nir_alu_src &src) -> nir_alu_instr * {
+        auto *cast = nir_def_as_alu_or_null(src.src.ssa);
+        if (!cast || cast->op != nir_op_f2f32 || cast->src[0].src.ssa->bit_size != 16 ||
+            cast->def.num_components != 1 || cast->instr.block != sel->instr.block ||
+            !list_is_singular(&cast->def.uses)) return nullptr;
+        return cast;
+    };
+    auto *yes = half_source(sel->src[1]), *no = half_source(sel->src[2]);
+    if (!yes || !no || yes->fp_math_ctrl != no->fp_math_ctrl) return false;
+
+    b->cursor = nir_before_instr(&sel->instr);
+    auto lane = [b](const nir_alu_src &src) { return nir_channel(b, src.src.ssa, src.swizzle[0]); };
+    auto *half = nir_bcsel(b, lane(sel->src[0]), lane(yes->src[0]), lane(no->src[0]));
+    auto *wide = nir_f2f32(b, half);
+    nir_def_as_alu(wide)->fp_math_ctrl = yes->fp_math_ctrl;
+    nir_def_replace(&sel->def, wide);
+    return true;
 }
 
 // Detect Adreno cat1 relative GPR mov (`mov-relgpr`: `r<a0.x+k>` src or DST_REL dst) in
@@ -12825,6 +12843,19 @@ static LoweringResult compile_air_variant(void *mesa_ir3_compiler,
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
     }
+
+    // Run on the final NIR of each retry, after LICM: don't sink a
+    // conversion back into a loop, or change a live-in phi's precision.
+    const bool fold_half = opts.tune_compute && !legacy_v34_mode() && half_select_on();
+    auto finish_nir_for_ir3 = [fold_half](nir_shader *s) {
+        if (fold_half && (s->info.bit_sizes_float & 16u) &&
+            nir_shader_alu_pass(s, select_before_widening, nir_metadata_control_flow, nullptr)) {
+            nir_opt_copy_prop(s);
+            nir_opt_dce(s);
+        }
+        mark_nonuniform_bindless_accesses(s);
+        round_half_conversions(s);
+    };
 
     // Copies from before a step that can cost registers, for the retries.
     nir_shader *pre_lsr_unroll_nir = nullptr, *pre_licm_nir = nullptr, *pre_f2f32_phi_nir = nullptr;

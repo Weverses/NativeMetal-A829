@@ -51,6 +51,14 @@ inline bool gen8_passes_on() {
     return on;
 }
 
+inline bool half_select_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_AIR_HALF_SELECT");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return on;
+}
+
 // The compiler revision is process-wide; freeze its scheduling policy too.
 // Explicit Mesa experiments must not be replaced by an automatic trial.
 inline bool fetch_window_on() {
