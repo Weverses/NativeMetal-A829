@@ -13423,7 +13423,9 @@ struct NMV2InlineSamplerSlot {
 
 // The textures a shader writes at levels above 0, and the first of the kNMV2LevelSlots descriptors that show those levels one
 // by one NM_AIR_BIND_TEXTURE_LEVELS: a store ignores the level it names and takes the first one its descriptor shows.
-static constexpr uint32_t kNMV2MaxLevelTextures = 4u, kNMV2LevelSlots = 14u;
+static constexpr uint32_t kNMV2LevelSlots = 14u;
+// At most 4 dedicated ranges plus one per 14 unoccupied direct texture slots.
+static constexpr uint32_t kNMV2MaxLevelTextures = 4u + 128u / kNMV2LevelSlots;
 struct NMV2LevelTextures {
     uint32_t count;
     uint8_t texture[kNMV2MaxLevelTextures];
@@ -39976,6 +39978,7 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
             _lastCsBindlessPso->_mipWriteSlotCount != activePipe->_mipWriteSlotCount ||
             _lastCsBindlessPso->_mipWriteTexIndex != activePipe->_mipWriteTexIndex ||
             _lastCsBindlessPso->_mipWriteBaseSlot != activePipe->_mipWriteBaseSlot ||
+            memcmp(&_lastCsBindlessPso->_levelTextures, &activePipe->_levelTextures, sizeof(activePipe->_levelTextures)) != 0 ||
             _lastCsBindlessPso->_hasBindingReflection != activePipe->_hasBindingReflection ||
             _lastCsBindlessPso->_maxBindlessSlot < activePipe->_maxBindlessSlot ||
             _lastCsBindlessPso->_usedBufSlotMask != activePipe->_usedBufSlotMask ||
@@ -40538,6 +40541,11 @@ static uint32_t nm_v2_pair_groups(NMV2ComputePipelineState *pso, MTLSize &groups
 
         BOOL anyBoundTex = NO;
         auto processCsTex = [&](uint32_t t) -> BOOL {
+            // The compiler may use undeclared texture slots for extra mip
+            // ranges. Ignore stale encoder bindings even without skip filtering.
+            if (_pipeline->_levelTextures.count > 4u &&
+                !(((t < 64u ? _pipeline->_usedTexSlotMaskLo : _pipeline->_usedTexSlotMaskHi) >> (t & 63u)) & 1u))
+                return YES;
             __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
             if (!tex) return YES;
             anyBoundTex = YES;

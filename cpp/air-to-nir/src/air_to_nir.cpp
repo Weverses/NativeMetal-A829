@@ -7324,6 +7324,24 @@ private:
         return true;
     }
 
+    // Preserve the four dedicated ranges (also used by graphics). In a compute
+    // stage the direct texture bank is private. All entry arguments, including
+    // array elements, were reserved by bind_single_entry_arg before lowering.
+    uint32_t allocate_level_range() {
+        const uint32_t next = kFirstLevelSlot + static_cast<uint32_t>(level_slots_.size()) * kLevelSlots;
+        if (next + kLevelSlots <= 256u) return next;
+        if (b_.shader->info.stage != MESA_SHADER_COMPUTE) return 0;
+        uint32_t free = 0;
+        for (uint32_t slot = 160u; slot-- > 32u;) {
+            free = is_compact_slot_used(slot) ? 0u : free + 1u;
+            if (free == kLevelSlots) {
+                for (uint32_t n = 0; n < kLevelSlots; ++n) mark_compact_slot_used(slot + n);
+                return slot;
+            }
+        }
+        return 0;
+    }
+
     // The descriptor an image operation uses for a level of a texture. Such a descriptor shows one level, whatever level the
     // operation names, so those above 0 have slots of their own (NM_AIR_BIND_TEXTURE_LEVELS; NM_AIR_FLAG_TEXTURE_LEVELS for
     // the heap of the textures that argument buffers name).
@@ -7341,12 +7359,14 @@ private:
         }
         if (!opts_.texture_level_slots || (is_known && known == 0u) || tex.kind != PtrKind::Texture || tex.desc_slot < 32u || tex.desc_slot >= 160u)
             return make_tex_bindless_handle(tex);
-        auto [it, is_new] = level_slots_.try_emplace(tex.desc_slot, kFirstLevelSlot + static_cast<uint32_t>(level_slots_.size()) * kLevelSlots);
-        const uint32_t first = it->second;
-        if (is_new) {
-            if (first + kLevelSlots > 256u) {
-                level_slots_.erase(it);
-                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "more than 4 textures are written at levels other than 0");
+        auto it = level_slots_.find(tex.desc_slot);
+        uint32_t first;
+        if (it != level_slots_.end()) {
+            first = it->second;
+        } else {
+            first = allocate_level_range();
+            if (!first) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "no contiguous descriptor range for texture levels");
                 return make_tex_bindless_handle(tex);
             }
             AirArgMeta arg{};
@@ -7355,6 +7375,7 @@ private:
             arg.tex_dim = tex.tex_dim;
             arg.tex_array = tex.tex_array;
             arg.arg_name = "levels";
+            level_slots_.emplace(tex.desc_slot, first);
             record_binding(NM_AIR_BIND_TEXTURE_LEVELS, arg, first);
         }
         if (is_known) return make_bindless_handle(stage_desc_set(), first + static_cast<uint32_t>(std::min<uint64_t>(known, kLevelSlots)) - 1u);
