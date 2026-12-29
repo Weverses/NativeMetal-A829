@@ -13202,6 +13202,7 @@ struct NMV2CompressionMetadata {
     NmV2ResourceInfo _rootRes; // Non-zero only when _res is a sub-view of an owned root IOSurface BO
     uint64_t _ownedPoolEpoch;    // nm04a Pillar 3: non-zero when eligible for owned BO pool
     uint64_t _ownedPoolAllocBytes;
+    BOOL _restoreFromUbwcPool; // immutable: set only for eligible A829 single-slice private colour targets
     NMV2SmallBufferSlab *_smallSlab; // Sub-allocated <=64 KiB linear texture slice (zero kernel BO_ALLOC)
     uint64_t _smallSliceOffset;
     uint64_t _smallSliceAllocSize;
@@ -18461,6 +18462,31 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
 @end
 
+// Creation and restoration must agree about layout, clearing, flag reset and CPU visibility.
+// Return the capacity for accounting, but initialise only the logical image of a resized BO.
+static BOOL nm_v2_reuse_ubwc(NMV2DeviceState *st, MTLTextureDescriptor *desc, uint16_t fmt,
+                             uint32_t samples, uint64_t bytes, uint32_t pitch, BOOL requireCpuPtr,
+                             NmV2ResourceInfo &info, uint64_t &epoch) {
+    const uint32_t w = (uint32_t)desc.width, h = (uint32_t)desc.height;
+    if (![st _popOwnedBoForKind:NM_RES_TEXTURE_2D allocBytes:bytes layout:NM_LAYOUT_UBWC_4
+                    pixelFormat:fmt width:w height:h strideBytes:pitch sampleCount:samples
+                  requireCpuPtr:requireCpuPtr outInfo:&info outEpoch:&epoch]) return NO;
+    const uint64_t len = info.size_bytes ? std::min(info.size_bytes, bytes) : bytes;
+    if (info.cpu_ptr) memset(info.cpu_ptr, 0, (size_t)len);
+    if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation, info.token_kind,
+                                       info.token_flags, w, h, fmt, samples, pitch) != NM_V2_OK) {
+        nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation, info.token_kind, info.token_flags);
+        info = {};
+        epoch = 0;
+        return NO;
+    }
+    if (nm_v2_pool_reinit_enabled() && info.cpu_ptr) {
+        nm_v2_pool_reinit_clean_lines(info.cpu_ptr, len);
+        [st _notePoolTextureReuseBytes:len ubwc:YES reinitialised:YES];
+    }
+    return YES;
+}
+
 @implementation NMV2Texture
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
 - (instancetype)init {
@@ -18824,18 +18850,26 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
                     return nm_v2_resource_alloc(dev, NM_RES_TEXTURE_2D, allocBytes, 4096, fmt,
                                                 w, h, bpr, 0, outInfo);
                 };
-                rc = doAlloc(&info);
+                // A retired donor can be larger than this image. Recreate the original
+                // single-slice geometry, never the spare capacity recorded on purge.
+                uint64_t poolEpoch = 0;
+                const bool poolable = _restoreFromUbwcPool && st && st->_dev == dev;
+                if (poolable) allocBytes = _bytesPerImage;
+                const bool reused = poolable && nm_v2_reuse_ubwc(st, _desc, fmt, sampleCount, allocBytes,
+                                                                 bpr, YES, info, poolEpoch);
+                rc = reused ? NM_V2_OK : doAlloc(&info);
                 if (rc != NM_V2_OK && st) {
                     [st _reclaimGpuMemoryForAllocFailure];
                     info = NmV2ResourceInfo{};
                     rc = doAlloc(&info);
                 }
                 if (rc == NM_V2_OK && info.token_id != 0) {
+                    if (poolable && !reused) poolEpoch = [st _currentOwnedBoPoolEpoch];
                     BOOL initOk = YES;
                     if (sampleCount > 1u) {
                         nm_v2_resource_set_sample_count(dev, info.token_id, sampleCount);
                     }
-                    if (_layout == NM_LAYOUT_UBWC_4) {
+                    if (!reused && _layout == NM_LAYOUT_UBWC_4) {
                         // Preserve UBWC 4.0 0x1F flag-plane initialization (NEVER memset(0) over UBWC flags!).
                         rc = nm_v2_resource_reset_ubwc_flags(dev, info.token_id, info.token_generation,
                                                              info.token_kind, info.token_flags,
@@ -18846,7 +18880,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
                                                    info.token_kind, info.token_flags);
                             info = NmV2ResourceInfo{};
                         }
-                    } else if (info.cpu_ptr) {
+                    } else if (!reused && info.cpu_ptr) {
                         // Private/Memoryless render targets are cleared or overwritten by the next GPU
                         // render pass; skip multi-MB CPU memset unless NM_V2_FORCE_PURGE_ZERO=1.
                         static const BOOL sForcePurgeZero = []() -> BOOL {
@@ -18869,6 +18903,10 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
                         NMV2_LOCK_RAW(_purgeLock) {
                             if (_backingPurged) {
                                 _res = info;
+                                if (poolEpoch) {
+                                    _ownedPoolEpoch = poolEpoch;
+                                    _ownedPoolAllocBytes = std::max(info.size_bytes, allocBytes);
+                                }
                                 _backingPurged = NO;
                                 _purgeableState = MTLPurgeableStateNonVolatile;
                                 _cachedA740DescGpuVa = 0ULL;
@@ -47193,48 +47231,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         BOOL gotBo = NO;
         const BOOL ubwcNoCpuMap = isPrivOrMem && !gen8 && (layers == 1);
         const uint32_t ubwcGpuMask = ubwcNoCpuMap ? texGpuMaskNoCpu : texGpuMask;
-        if (poolEligible &&
-            [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
-                        allocBytes:ubwc.total_bo_bytes
-                            layout:NM_LAYOUT_UBWC_4
-                       pixelFormat:fmt
-                             width:(uint32_t)desc.width
-                            height:(uint32_t)desc.height
-                       strideBytes:ubwc.pixel_pitch
-                       sampleCount:(uint32_t)sampleCount
-                     requireCpuPtr:!ubwcNoCpuMap
-                           outInfo:&info
-                          outEpoch:&poolEpoch]) {
-            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0x1F so recycled
-            // textures start clean transparent black with zero ghosting trails.
-            if (info.cpu_ptr) {
-                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
-                    ? info.size_bytes
-                    : ubwc.total_bo_bytes;
-                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-            }
-            // #910 invariant: Re-init UBWC 4.0 flag plane to 0x1F before reusing a pooled UBWC BO!
-            if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
-                                                info.token_kind, info.token_flags,
-                                                (uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {
-                gotBo = YES;
-                // The back end wrote the flag plane (0xFF) and zeroed the pixel area through the
-                // CPU, and cleans those lines only when the kernel says owned memory is not coherent; clean them here
-                // whatever it says (ddfac71 cleans the whole re-initialised range).
-                if (nm_v2_pool_reinit_enabled() && info.cpu_ptr) {
-                    const uint64_t riBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
-                        ? info.size_bytes
-                        : ubwc.total_bo_bytes;
-                    nm_v2_pool_reinit_clean_lines(info.cpu_ptr, riBytes);
-                    [st _notePoolTextureReuseBytes:riBytes ubwc:YES reinitialised:YES];
-                }
-            } else {
-                nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
-                                       info.token_kind, info.token_flags);
-                info = NmV2ResourceInfo{};
-                poolEpoch = 0ULL;
-            }
+        if (poolEligible) {
+            gotBo = nm_v2_reuse_ubwc(st, desc, fmt, (uint32_t)sampleCount, ubwc.total_bo_bytes,
+                                     ubwc.pixel_pitch, !ubwcNoCpuMap, info, poolEpoch);
         }
         if (!gotBo) {
             poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
@@ -47325,6 +47324,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             tex->_nmPixelFormat = fmt;
             tex->_layout = NM_LAYOUT_UBWC_4;
             tex->_hwSampleCount = (uint32_t)sampleCount;
+            tex->_restoreFromUbwcPool = poolEligible && chipId == NM_ADRENO829_CHIP_ID && sampleCount == 1 &&
+                desc.textureType == MTLTextureType2D && desc.storageMode == MTLStorageModePrivate &&
+                (desc.usage & MTLTextureUsageRenderTarget) && !isDepthStencil;
             if (poolEligible && poolEpoch != 0ULL) {
                 tex->_ownedPoolEpoch = poolEpoch;
                 tex->_ownedPoolAllocBytes = (info.size_bytes >= ubwc.total_bo_bytes)
